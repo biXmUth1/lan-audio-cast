@@ -5,6 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +44,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +57,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lanaudiocast.audio.CastSessionState
 import com.lanaudiocast.model.OutputRouteType
 import com.lanaudiocast.model.PlaybackPhase
@@ -396,8 +405,25 @@ private fun HardwareInspectorSheet(
 ) {
     val tel = session.telemetry
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val pm = remember(context) { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
-    val batteryUnrestricted = remember(session.phase) { pm.isIgnoringBatteryOptimizations(context.packageName) }
+    var batteryUnrestricted by remember {
+        mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName))
+    }
+    val batteryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        batteryUnrestricted = pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+    DisposableEffect(lifecycleOwner, pm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryUnrestricted = pm.isIgnoringBatteryOptimizations(context.packageName)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -492,43 +518,49 @@ private fun HardwareInspectorSheet(
             onCheckedChange = onAutoReconnectChange,
         )
 
-        if (!batteryUnrestricted) {
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ObsidianColors.SignalGlow)
-                    .border(1.dp, ObsidianColors.Signal, RoundedCornerShape(12.dp))
-                    .clickable {
-                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:${context.packageName}")
+        AnimatedVisibility(
+            visible = !batteryUnrestricted,
+            exit = fadeOut() + shrinkVertically(),
+        ) {
+            Column {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ObsidianColors.SignalGlow)
+                        .border(1.dp, ObsidianColors.Signal, RoundedCornerShape(12.dp))
+                        .clickable {
+                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                            runCatching { batteryLauncher.launch(intent) }
+                                .onFailure { runCatching { context.startActivity(intent) } }
                         }
-                        runCatching { context.startActivity(intent) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Allow unrestricted background audio",
+                            color = ObsidianColors.Ink,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Prevents phone battery saver from throttling Wi-Fi sync when locked",
+                            color = ObsidianColors.InkSecondary,
+                            fontSize = 11.sp,
+                        )
                     }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
-                        text = "Allow unrestricted background audio",
-                        color = ObsidianColors.Ink,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Prevents phone battery saver from throttling Wi-Fi sync when locked",
-                        color = ObsidianColors.InkSecondary,
-                        fontSize = 11.sp,
+                        text = "Enable",
+                        color = ObsidianColors.Signal,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
-                Text(
-                    text = "Enable",
-                    color = ObsidianColors.Signal,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
             }
         }
 
