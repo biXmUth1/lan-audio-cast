@@ -91,6 +91,13 @@ final class CastViewModel: ObservableObject {
                 self?.telemetry.clockLocked = snap.locked
             }
         }
+        wsClient.onKicked = { [weak self] reason in
+            Task { @MainActor in
+                guard let self else { return }
+                self.stopPlayback()
+                self.statusMessage = "\(reason) — tap Listen to reconnect"
+            }
+        }
         wsClient.onDisconnected = { [weak self] reason in
             Task { @MainActor in
                 self?.handleDisconnect(reason: reason)

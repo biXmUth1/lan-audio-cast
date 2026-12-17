@@ -465,6 +465,24 @@ class AudioCastService : Service() {
             onConnected = {
                 reconnectAttempt = 0
             },
+            onKicked = { reason ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    stopPlaybackInternal()
+                    AudioCastController.updateState {
+                        it.copy(
+                            phase = PlaybackPhase.IDLE,
+                            statusMessage = "$reason — tap Listen to reconnect",
+                            telemetry = it.telemetry.copy(
+                                clockLocked = false,
+                                lockSamples = 0,
+                                syncErrorMs = null,
+                                audioRms = 0f,
+                            ),
+                        )
+                    }
+                    stopSelf()
+                }
+            },
             onDisconnected = { reason ->
                 if (wantsPlayback) {
                     scheduleReconnect(reason)

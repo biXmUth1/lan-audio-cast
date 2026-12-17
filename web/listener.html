@@ -931,6 +931,10 @@
               else if (msg.type === "sync_config" && typeof msg.sync_delay_ms === "number") {
                 syncDelayMs = msg.sync_delay_ms;
                 delayVal.textContent = `${syncDelayMs} ms`;
+              } else if (msg.type === "kicked") {
+                wantsPlay = false;
+                stopTransports();
+                setBadge("", "Disconnected", `${msg.reason || "Disconnected by host"} — tap Listen to reconnect`);
               }
             } catch (_) {}
             return;
@@ -1032,9 +1036,15 @@
           try { socket.close(); } catch (_) {}
         };
 
-        socket.onclose = () => {
+        socket.onclose = (ev) => {
           if (ws !== socket) return;
           ws = null;
+          if (ev && (ev.code === 4000 || ev.reason === "kicked_by_host")) {
+            wantsPlay = false;
+            stopTransports();
+            setBadge("", "Disconnected", "Disconnected by host — tap Listen to reconnect");
+            return;
+          }
           if (wantsPlay) scheduleReconnect("Connection closed");
         };
       }

@@ -4,7 +4,7 @@ pub mod network;
 use axum::{
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, Request, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -361,7 +361,18 @@ async fn handle_ws_audio(
             biased;
 
             _ = &mut kick_rx => {
-                let _ = socket.send(Message::Close(None)).await;
+                let kick_msg = serde_json::json!({
+                    "type": "kicked",
+                    "reason": "Disconnected by host",
+                })
+                .to_string();
+                let _ = socket.send(Message::Text(kick_msg.into())).await;
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4000,
+                        reason: "kicked_by_host".into(),
+                    })))
+                    .await;
                 break;
             }
             _ = shutdown_rx.changed() => {

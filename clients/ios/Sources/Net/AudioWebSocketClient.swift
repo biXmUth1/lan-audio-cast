@@ -13,7 +13,9 @@ final class AudioWebSocketClient {
     var onAudioFrame: ((DecodedAudioFrame) -> Void)?
     var onSyncConfig: ((Int) -> Void)?
     var onClockUpdated: ((NtpClockSync.Snapshot) -> Void)?
+    var onKicked: ((String) -> Void)?
     var onDisconnected: ((String) -> Void)?
+    private var kickedByHost = false
 
     init(clockSync: NtpClockSync) {
         self.clockSync = clockSync
@@ -41,6 +43,7 @@ final class AudioWebSocketClient {
     ) {
         disconnect()
         clockSync.reset()
+        kickedByHost = false
         guard let url = host.wsAudioURL else { return }
 
         var req = URLRequest(url: url)
@@ -115,8 +118,13 @@ final class AudioWebSocketClient {
                 }
                 self.receiveLoop(ws: ws)
             case .failure(let err):
+                let wasKicked = self.kickedByHost || ws.closeCode.rawValue == 4000
                 self.disconnect()
-                self.onDisconnected?(err.localizedDescription)
+                if wasKicked {
+                    self.onKicked?("Disconnected by host")
+                } else {
+                    self.onDisconnected?(err.localizedDescription)
+                }
             }
         }
     }
@@ -138,6 +146,11 @@ final class AudioWebSocketClient {
             onClockUpdated?(snap)
         } else if type == "sync_config", let delayMs = obj["sync_delay_ms"] as? Int {
             onSyncConfig?(delayMs)
+        } else if type == "kicked" {
+            let reason = obj["reason"] as? String ?? "Disconnected by host"
+            kickedByHost = true
+            disconnect()
+            onKicked?(reason)
         }
     }
 

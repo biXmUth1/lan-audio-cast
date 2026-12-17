@@ -25,6 +25,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -39,8 +40,13 @@ class AudioWebSocketClient(
     private val onSyncConfig: (Int) -> Unit,
     private val onClockUpdated: (NtpClockSync.State) -> Unit,
     private val onConnected: () -> Unit,
+    private val onKicked: (String) -> Unit,
     private val onDisconnected: (String) -> Unit,
 ) {
+    companion object {
+        const val CLOSE_CODE_KICKED = 4000
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
@@ -49,6 +55,7 @@ class AudioWebSocketClient(
         .build()
 
     private val activeSocket = AtomicReference<WebSocket?>(null)
+    private val kickedByHost = AtomicBoolean(false)
     private var pingJob: Job? = null
     private var telemetryJob: Job? = null
 
@@ -74,6 +81,7 @@ class AudioWebSocketClient(
     ) {
         disconnect()
         clockSync.reset()
+        kickedByHost.set(false)
 
         val req = Request.Builder()
             .url(host.wsAudioUrl)
@@ -100,10 +108,26 @@ class AudioWebSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == CLOSE_CODE_KICKED || reason == "kicked_by_host") {
+                    if (kickedByHost.compareAndSet(false, true) && activeSocket.compareAndSet(webSocket, null)) {
+                        stopLoops()
+                        webSocket.close(1000, null)
+                        onKicked("Disconnected by host")
+                        return
+                    }
+                }
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == CLOSE_CODE_KICKED || reason == "kicked_by_host" || kickedByHost.get()) {
+                    val wasActive = activeSocket.compareAndSet(webSocket, null)
+                    if (kickedByHost.compareAndSet(false, true) || wasActive) {
+                        stopLoops()
+                        if (wasActive) onKicked("Disconnected by host")
+                    }
+                    return
+                }
                 if (activeSocket.compareAndSet(webSocket, null)) {
                     stopLoops()
                     onDisconnected(reason.ifBlank { "Stream closed" })
@@ -111,6 +135,11 @@ class AudioWebSocketClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (kickedByHost.get()) {
+                    activeSocket.compareAndSet(webSocket, null)
+                    stopLoops()
+                    return
+                }
                 if (activeSocket.compareAndSet(webSocket, null)) {
                     stopLoops()
                     onDisconnected(t.message ?: "Connection lost")
@@ -194,6 +223,15 @@ class AudioWebSocketClient(
             }
             "sync_config" -> {
                 obj["sync_delay_ms"]?.jsonPrimitive?.intOrNull?.let(onSyncConfig)
+            }
+            "kicked" -> {
+                val reason = obj["reason"]?.jsonPrimitive?.content ?: "Disconnected by host"
+                if (kickedByHost.compareAndSet(false, true)) {
+                    val old = activeSocket.getAndSet(null)
+                    stopLoops()
+                    runCatching { old?.close(1000, "kicked") }
+                    onKicked(reason)
+                }
             }
         }
     }
