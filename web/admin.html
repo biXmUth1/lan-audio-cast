@@ -6,21 +6,23 @@
   <title>LAN Audio Cast</title>
   <style>
     :root {
-      --bg: #000000;
-      --bg-title: #060606;
-      --card: #0e0e10;
-      --well: #060607;
-      --surface-btn: #18181b;
-      --surface-hover: #242429;
-      --border: rgba(255, 255, 255, 0.28);
-      --border-soft: rgba(255, 255, 255, 0.18);
-      --border-hi: rgba(255, 255, 255, 0.72);
-      --text: #f4f4f5;
-      --muted: #9ca3af;
-      --accent: #ffffff;
-      --accent-dim: #d4d4d8;
-      --gray-mid: #71717a;
-      --spring: cubic-bezier(0.22, 1.32, 0.36, 1);
+      --chassis: #08090B;
+      --plate: #111317;
+      --plate-hi: #171A20;
+      --well: #050608;
+      --control: #1B1E25;
+      --control-hover: #232730;
+      --hairline: rgba(255, 255, 255, 0.09);
+      --hairline-strong: rgba(255, 255, 255, 0.22);
+      --specular: rgba(255, 255, 255, 0.08);
+      --ink: #F3F1EC;
+      --ink-secondary: #B4B8C2;
+      --ink-muted: #7D8390;
+      --signal: #F56322;
+      --signal-dim: rgba(245, 99, 34, 0.16);
+      --tungsten: #E8A631;
+      --tungsten-dim: rgba(232, 166, 49, 0.16);
+      --spring: cubic-bezier(0.22, 1.28, 0.36, 1);
       --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
 
@@ -32,647 +34,843 @@
       padding: 0;
       height: 100%;
       overflow: hidden;
-      font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, sans-serif;
-      background: var(--bg);
-      color: var(--text);
+      font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, sans-serif;
+      background: var(--chassis);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
     }
 
-    .ambient-bg { display: none; }
-
-    /* Custom Frameless Native Desktop Titlebar */
+    /* ================= CUSTOM FRAMELESS TITLEBAR ================= */
     .titlebar {
       position: relative;
-      z-index: 20;
-      height: 42px;
+      z-index: 40;
+      height: 48px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 8px 0 14px;
-      background: var(--bg-title);
-      border-bottom: 1px solid var(--border);
+      padding: 0 10px 0 16px;
+      background: var(--chassis);
+      border-bottom: 1px solid var(--hairline);
     }
-    .tb-left {
+    .tb-drag {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 11px;
       flex: 1;
       height: 100%;
-      cursor: default;
+      min-width: 0;
     }
-    .app-logo {
-      width: 22px;
-      height: 22px;
-      border-radius: 4px;
-      background: #18181b;
-      border: 1px solid var(--border-hi);
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--plate);
+      border: 1px solid var(--hairline-strong);
       display: grid;
       place-items: center;
-      transition: background 0.2s, border-color 0.2s;
+      flex-shrink: 0;
+      transition: border-color 0.22s var(--ease), background 0.22s var(--ease);
     }
-    body.is-live .app-logo {
-      background: #ffffff;
-      border-color: #ffffff;
+    body.is-live .brand-mark {
+      border-color: var(--signal);
+      background: rgba(245, 99, 34, 0.12);
     }
-    body.is-live .app-logo rect {
-      fill: #000000;
+    .brand-mark .bar-mid { fill: var(--ink-muted); transition: fill 0.22s; }
+    body.is-live .brand-mark .bar-mid { fill: var(--signal); }
+
+    .brand-name {
+      font-size: 0.9rem;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
     }
-    .app-title {
-      font-size: 0.86rem;
-      font-weight: 700;
-      letter-spacing: 0.01em;
-    }
+
     .live-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      font-size: 0.7rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      background: #141416;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      transition: all 0.2s var(--ease);
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      background: var(--plate);
+      border: 1px solid var(--hairline);
+      color: var(--ink-muted);
+      transition: all 0.24s var(--ease);
     }
-    .live-pill .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 2px;
-      background: currentColor;
+    .live-pill .led {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+      transition: background 0.24s, box-shadow 0.24s;
     }
     body.is-live .live-pill {
-      background: #ffffff;
-      border-color: #ffffff;
-      color: #000000;
+      border-color: rgba(245, 99, 34, 0.55);
+      background: var(--signal-dim);
+      color: var(--ink);
     }
-    body.is-live .live-pill .dot {
-      animation: livePulse 1.5s infinite ease-in-out;
+    body.is-live .live-pill .led {
+      background: var(--signal);
+      box-shadow: 0 0 10px var(--signal);
+      animation: ledPulse 1.8s infinite ease-in-out;
     }
-    @keyframes livePulse {
+    @keyframes ledPulse {
       0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.3); opacity: 0.45; }
+      50% { transform: scale(1.28); opacity: 0.6; }
     }
 
-    .tb-right {
+    .tb-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       height: 100%;
     }
-    .close-mode-pill {
+
+    .tb-trigger {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 4px 9px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--accent-dim);
-      font-size: 0.72rem;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline);
+      background: var(--plate);
+      color: var(--ink-secondary);
+      font-size: 0.75rem;
       font-weight: 600;
       cursor: pointer;
-      transition: border-color 0.16s, color 0.16s, background 0.16s;
+      transition: border-color 0.16s, background 0.16s, color 0.16s, transform 0.22s var(--spring);
+      will-change: transform;
     }
-    .close-mode-pill:hover {
-      border-color: var(--border-hi);
-      background: var(--surface-hover);
-      color: #ffffff;
+    .tb-trigger:hover {
+      border-color: var(--hairline-strong);
+      background: var(--plate-hi);
+      color: var(--ink);
     }
-    .close-mode-pill .mode-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 2px;
-      background: #ffffff;
+    .tb-trigger.open {
+      border-color: var(--signal);
+      color: var(--ink);
+      background: var(--signal-dim);
     }
-    .close-mode-pill.exit-mode .mode-dot {
-      background: #71717a;
-    }
+    .tb-trigger svg { width: 14px; height: 14px; opacity: 0.85; }
 
     .win-controls {
       display: flex;
       align-items: center;
       gap: 2px;
-      margin-left: 4px;
+      margin-left: 8px;
+      padding-left: 8px;
+      border-left: 1px solid var(--hairline);
     }
     .win-btn {
       width: 34px;
-      height: 26px;
+      height: 28px;
       border: 1px solid transparent;
-      border-radius: 4px;
+      border-radius: 7px;
       background: transparent;
-      color: var(--muted);
+      color: var(--ink-muted);
       cursor: pointer;
       display: grid;
       place-items: center;
       font-size: 0.84rem;
-      transition: background 0.14s, color 0.14s, border-color 0.14s;
+      transition: background 0.14s, color 0.14s, transform 0.12s var(--spring);
     }
-    .win-btn:hover { background: var(--surface-hover); border-color: var(--border-soft); color: #ffffff; }
-    .win-btn.close:hover { background: #ffffff; border-color: #ffffff; color: #000000; }
-    .win-btn:active { transform: scale(0.94); }
+    .win-btn:hover { background: var(--control); color: var(--ink); }
+    .win-btn.close:hover { background: var(--signal); color: var(--chassis); }
+    .win-btn:active { transform: scale(0.92); }
 
-    /* Main Scrollable Studio Workspace */
+    /* ================= CONSOLE WORKSPACE ================= */
     .workspace {
-      position: relative;
-      z-index: 1;
-      height: calc(100vh - 42px);
+      height: calc(100vh - 48px);
       overflow-y: auto;
-      padding: 14px 16px 20px;
+      padding: 16px 18px 20px;
     }
-    .workspace::-webkit-scrollbar { width: 8px; }
-    .workspace::-webkit-scrollbar-track { background: #000000; }
-    .workspace::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; border: 1px solid rgba(255,255,255,0.18); }
-    .workspace::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+    .workspace::-webkit-scrollbar { width: 7px; }
+    .workspace::-webkit-scrollbar-track { background: transparent; }
+    .workspace::-webkit-scrollbar-thumb { background: #232730; border-radius: 999px; }
 
-    .layout {
-      max-width: 1280px;
+    .console-grid {
+      max-width: 1320px;
       margin: 0 auto;
       display: grid;
-      grid-template-columns: 1.45fr 0.85fr;
-      gap: 14px;
+      grid-template-columns: minmax(0, 1.85fr) minmax(300px, 0.92fr);
+      gap: 16px;
       align-items: start;
     }
-    @media (max-width: 980px) {
-      .layout { grid-template-columns: 1fr; }
+    @media (max-width: 960px) {
+      .console-grid { grid-template-columns: 1fr; }
     }
-    .col { display: flex; flex-direction: column; gap: 14px; }
+    .deck-col { display: flex; flex-direction: column; gap: 16px; }
 
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 15px 16px;
-      transition: border-color 0.2s var(--ease);
+    /* Machined Hardware Plate */
+    .plate {
+      background: var(--plate);
+      border: 1px solid var(--hairline);
+      box-shadow: inset 0 1px 0 var(--specular);
+      border-radius: 16px;
+      padding: 16px 18px;
+      transition: border-color 0.22s var(--ease);
     }
-    .card:hover { border-color: rgba(255, 255, 255, 0.45); }
-    .card-head {
+    .plate-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 12px;
+      gap: 12px;
+      margin-bottom: 13px;
     }
-    .card-title {
-      font-size: 0.88rem;
-      font-weight: 700;
-      letter-spacing: 0.01em;
+    .plate-title {
+      font-size: 0.92rem;
+      font-weight: 650;
+      letter-spacing: -0.015em;
       display: flex;
       align-items: center;
       gap: 8px;
     }
+    .plate-sub {
+      font-size: 0.74rem;
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
 
-    /* Segmented Controls */
-    .seg-group {
+    /* ================= TAP PILL GLIDE SEGMENTED CONTROL ================= */
+    .glide-seg {
+      position: relative;
       display: inline-flex;
+      align-items: center;
       background: var(--well);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      padding: 2px;
+      border: 1px solid var(--hairline);
+      border-radius: 999px;
+      padding: 3px;
       gap: 2px;
     }
-    .seg-btn {
+    .glide-seg .glide-pill {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 0;
+      width: 0;
+      border-radius: 999px;
+      background: var(--ink);
+      transition: transform 0.32s var(--spring), width 0.32s var(--spring);
+      pointer-events: none;
+      z-index: 0;
+    }
+    .glide-seg .seg-btn {
+      position: relative;
+      z-index: 1;
       border: none;
       background: transparent;
-      color: var(--muted);
+      color: var(--ink-muted);
       font-size: 0.72rem;
       font-weight: 600;
-      padding: 4px 10px;
-      border-radius: 3px;
+      padding: 5px 11px;
+      border-radius: 999px;
       cursor: pointer;
-      transition: background 0.16s, color 0.16s;
+      transition: color 0.18s;
+      white-space: nowrap;
     }
-    .seg-btn:hover { color: #ffffff; background: var(--surface-btn); }
-    .seg-btn.active {
-      background: #ffffff;
-      color: #000000;
-    }
+    .glide-seg .seg-btn:hover { color: var(--ink); }
+    .glide-seg .seg-btn.active { color: var(--chassis); }
 
-    /* 60fps Audio Spectrum & Waveform Canvas */
-    .canvas-stage {
+    /* Recessed Oscilloscope / Tape Cavity */
+    .well-stage {
       width: 100%;
-      border-radius: 5px;
+      border-radius: 10px;
       background: var(--well);
-      border: 1px solid var(--border);
+      border: 1px solid var(--hairline);
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.7);
       overflow: hidden;
       position: relative;
     }
-    #vizCanvas {
-      width: 100%;
-      height: 150px;
-      display: block;
-    }
-    #tapeCanvas {
-      width: 100%;
-      height: 146px;
-      display: block;
-    }
+    #vizCanvas { width: 100%; height: 158px; display: block; }
+    #tapeCanvas { width: 100%; height: 148px; display: block; }
 
-    /* Stereo VU Bars & Master Gain */
-    .vu-stack { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
-    .vu-row { display: flex; align-items: center; gap: 8px; }
-    .vu-lbl { width: 14px; font-size: 0.72rem; font-weight: 700; color: var(--muted); }
+    /* Stereo VU Meters */
+    .vu-stack { display: flex; flex-direction: column; gap: 7px; margin-top: 13px; }
+    .vu-row { display: flex; align-items: center; gap: 10px; }
+    .vu-lbl {
+      width: 14px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      color: var(--ink-muted);
+      font-family: ui-monospace, Consolas, monospace;
+    }
     .vu-track {
       flex: 1;
-      height: 8px;
-      border-radius: 2px;
+      height: 7px;
+      border-radius: 999px;
       background: var(--well);
-      border: 1px solid var(--border-soft);
+      border: 1px solid var(--hairline);
       overflow: hidden;
       position: relative;
     }
     .vu-fill {
       height: 100%;
       width: 0%;
-      border-radius: 1px;
-      background: #d4d4d8;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #B4B8C2 0%, #F3F1EC 76%, #F56322 100%);
     }
     .vu-peak {
       position: absolute;
       top: 0; bottom: 0;
-      width: 2px;
-      background: #ffffff;
+      width: 2.5px;
+      background: var(--signal);
       left: 0%;
       opacity: 0;
     }
+
+    /* Tactile Fader with Velocity Tilt Thumb */
+    .fader-shell {
+      position: relative;
+      flex: 1;
+      height: 28px;
+      display: flex;
+      align-items: center;
+    }
+    .fader-track {
+      position: relative;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--well);
+      border: 1px solid var(--hairline);
+      overflow: hidden;
+    }
+    .fader-fill {
+      position: absolute;
+      top: 0; left: 0; bottom: 0;
+      width: 50%;
+      background: var(--ink);
+      border-radius: 999px;
+      pointer-events: none;
+    }
+    .fader-fill.signal { background: var(--signal); }
+    .fader-thumb {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 16px;
+      height: 22px;
+      margin-left: -8px;
+      margin-top: -11px;
+      border-radius: 5px;
+      background: var(--ink);
+      border: 1px solid var(--chassis);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+      pointer-events: none;
+      display: grid;
+      place-items: center;
+      transition: transform 0.24s var(--spring);
+      will-change: transform;
+    }
+    .fader-thumb::after {
+      content: "";
+      width: 2px;
+      height: 10px;
+      border-radius: 1px;
+      background: rgba(8, 9, 11, 0.65);
+    }
+    .fader-input {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      opacity: 0;
+      cursor: ew-resize;
+      z-index: 2;
+    }
+
     .gain-bar {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-top: 10px;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .mono-val {
+      font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-weight: 650;
     }
     .gain-val {
-      min-width: 48px;
+      min-width: 52px;
       text-align: right;
       font-size: 0.8rem;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      color: #ffffff;
+      color: var(--ink);
     }
 
-    /* Tape-Glide Delay Studio Controls */
-    .delay-readout-row {
+    /* Keycaps & Chips */
+    .keycap {
+      border: 1px solid var(--hairline-strong);
+      background: var(--control);
+      color: var(--ink-secondary);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.14s var(--spring), background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .keycap:hover { background: var(--control-hover); color: var(--ink); border-color: rgba(255,255,255,0.34); }
+    .keycap:active { transform: scale(0.94); }
+    .keycap.active-signal {
+      background: var(--signal);
+      border-color: var(--signal);
+      color: var(--chassis);
+    }
+
+    /* Tape-Glide Controls */
+    .delay-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 10px;
-      margin-top: 12px;
+      margin-top: 13px;
     }
-    .delay-big {
+    .delay-readout {
       display: flex;
-      align-items: baseline;
-      gap: 6px;
+      align-items: center;
+      gap: 8px;
     }
     .delay-input {
-      width: 94px;
+      width: 90px;
       background: var(--well);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      color: #ffffff;
-      font-size: 1.3rem;
-      font-weight: 800;
+      border: 1px solid var(--hairline-strong);
+      border-radius: 8px;
+      color: var(--ink);
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 1.18rem;
+      font-weight: 700;
       font-variant-numeric: tabular-nums;
-      padding: 4px 9px;
+      padding: 5px 10px;
       text-align: right;
       outline: none;
       transition: border-color 0.16s;
     }
-    .delay-input:focus {
-      border-color: #ffffff;
-    }
-    .delay-unit { font-size: 0.84rem; color: var(--muted); font-weight: 700; }
-    .rate-badge {
+    .delay-input:focus { border-color: var(--signal); }
+    .delay-unit { font-size: 0.78rem; color: var(--ink-muted); font-weight: 600; }
+
+    .rate-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 4px 9px;
-      border-radius: 4px;
-      font-size: 0.74rem;
-      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 650;
+      font-family: ui-monospace, Consolas, monospace;
       font-variant-numeric: tabular-nums;
-      background: #141416;
-      color: #d4d4d8;
-      border: 1px solid var(--border);
-      transition: background 0.18s, border-color 0.18s, color 0.18s;
+      background: var(--well);
+      border: 1px solid var(--hairline);
+      color: var(--ink-secondary);
+      transition: all 0.2s var(--ease);
     }
-    .rate-badge.gliding {
-      background: #ffffff;
-      color: #000000;
-      border-color: #ffffff;
+    .rate-pill.gliding {
+      background: var(--tungsten-dim);
+      border-color: var(--tungsten);
+      color: var(--tungsten);
     }
 
-    .nudge-row {
+    .nudge-row { display: flex; align-items: center; gap: 5px; }
+    .preset-strip { margin-top: 10px; width: 100%; justify-content: space-between; }
+    .preset-strip .seg-btn { flex: 1; text-align: center; padding: 5px 6px; }
+
+    /* ================= MAGNETIC + BUTTON-TO-PROGRESS ACTUATOR ================= */
+    .broadcast-btn {
+      position: relative;
+      width: 100%;
+      height: 54px;
+      border-radius: 999px;
+      border: 1.5px solid var(--ink);
+      background: var(--ink);
+      color: var(--chassis);
+      font-size: 0.94rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      cursor: pointer;
       display: flex;
       align-items: center;
-      gap: 5px;
-      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      overflow: hidden;
+      transition: background 0.22s var(--ease), color 0.22s var(--ease), border-color 0.22s var(--ease),
+                  transform 0.24s var(--spring), box-shadow 0.24s var(--ease);
+      will-change: transform;
     }
-    .preset-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-      margin-top: 10px;
+    .broadcast-btn:hover { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+    .broadcast-btn:active { transform: scale(0.97) !important; }
+    .broadcast-btn.stop {
+      background: var(--plate-hi);
+      color: var(--ink);
+      border-color: var(--signal);
+      box-shadow: 0 0 0 1px rgba(245, 99, 34, 0.25);
     }
-    .chip-btn {
-      border: 1px solid var(--border);
-      background: var(--surface-btn);
-      color: var(--text);
-      border-radius: 4px;
-      padding: 5px 10px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: transform 0.12s var(--spring), border-color 0.15s, background 0.15s, color 0.15s;
+    .broadcast-btn.stop:hover { background: #1E222A; }
+    .broadcast-btn.busy {
+      background: var(--well);
+      color: var(--tungsten);
+      border-color: var(--tungsten);
+      pointer-events: none;
     }
-    .chip-btn:hover { border-color: var(--border-hi); background: var(--surface-hover); color: #ffffff; }
-    .chip-btn:active { transform: scale(0.95); }
-    .chip-btn.active {
-      background: #ffffff;
-      border-color: #ffffff;
-      color: #000000;
+    .broadcast-btn .btn-progress {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: rgba(232, 166, 49, 0.22);
+      transition: width 0.4s var(--ease);
     }
-    .chip-btn.danger {
-      border-color: rgba(255, 255, 255, 0.4);
-      background: #18181b;
-      color: #e4e4e7;
+    .broadcast-btn.busy .btn-progress {
+      width: 85%;
+      animation: armSweep 1.1s infinite ease-in-out;
     }
-    .chip-btn.danger:hover { background: #ffffff; border-color: #ffffff; color: #000000; }
+    @keyframes armSweep {
+      0% { transform: translateX(-30%); }
+      100% { transform: translateX(40%); }
+    }
+    .broadcast-btn .btn-led {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--chassis);
+      transition: background 0.2s, box-shadow 0.2s;
+    }
+    .broadcast-btn.stop .btn-led {
+      background: var(--signal);
+      box-shadow: 0 0 10px var(--signal);
+    }
+    .broadcast-btn.busy .btn-led { background: var(--tungsten); }
 
-    /* Custom Range Sliders */
-    input[type="range"] {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 100%;
-      height: 5px;
-      border-radius: 2px;
-      background: #18181b;
-      border: 1px solid var(--border-soft);
-      outline: none;
-      cursor: pointer;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 14px;
-      height: 18px;
-      border-radius: 3px;
-      background: #ffffff;
-      border: 1px solid #000000;
-      transition: transform 0.14s var(--spring), background 0.14s;
-    }
-    input[type="range"]::-webkit-slider-thumb:hover {
-      background: #e4e4e7;
-      transform: scale(1.08);
-    }
-    input[type="range"]::-webkit-slider-thumb:active {
-      transform: scale(0.95);
-    }
-
-    /* Animated Connected Phone Nodes */
-    .phone-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-    .phone-card {
+    /* ================= TOGGLE SQUASH SWITCH ================= */
+    .setting-row {
+      margin-top: 14px;
+      padding: 12px 13px;
+      border-radius: 12px;
+      background: var(--well);
+      border: 1px solid var(--hairline);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 9px 11px;
-      border-radius: 5px;
-      background: var(--well);
-      border: 1px solid var(--border);
-      animation: nodePopIn 0.28s var(--spring) both;
-      transition: border-color 0.18s, transform 0.18s var(--spring);
     }
-    .phone-card:hover {
-      border-color: var(--border-hi);
-      transform: translateX(2px);
-    }
-    @keyframes nodePopIn {
-      from { opacity: 0; transform: translateY(6px) scale(0.98); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
-    .phone-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .sync-ring {
-      width: 30px;
-      height: 30px;
-      border-radius: 5px;
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
+    .setting-row strong { display: block; font-size: 0.82rem; font-weight: 600; }
+    .setting-row small { display: block; font-size: 0.72rem; color: var(--ink-muted); margin-top: 2px; line-height: 1.38; }
+
+    .squash-switch {
       position: relative;
-      background: #18181b;
-      border: 1.5px solid #ffffff;
-      color: #ffffff;
-      font-size: 0.85rem;
-    }
-    .sync-ring::after {
-      content: "";
-      position: absolute;
-      inset: -4px;
-      border-radius: 7px;
-      border: 1px solid rgba(255, 255, 255, 0.7);
-      opacity: 0.4;
-      animation: ringBreathe 2.1s infinite ease-out;
-    }
-    .sync-ring.locking {
-      background: #18181b;
-      border-color: #a1a1aa;
-      color: #a1a1aa;
-    }
-    .sync-ring.mp3 {
-      background: #141416;
-      border-color: #71717a;
-      color: #d4d4d8;
-    }
-    @keyframes ringBreathe {
-      0% { transform: scale(0.94); opacity: 0.55; }
-      75% { transform: scale(1.18); opacity: 0; }
-      100% { transform: scale(1.18); opacity: 0; }
-    }
-    .phone-meta { min-width: 0; }
-    .phone-name { font-size: 0.84rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .phone-sub { font-size: 0.72rem; color: var(--muted); font-family: ui-monospace, Consolas, monospace; margin-top: 2px; }
-    .phone-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-    .mode-pill {
-      font-size: 0.69rem;
-      font-weight: 700;
-      padding: 3px 7px;
-      border-radius: 4px;
-      background: #18181b;
-      border: 1px solid var(--border);
-      color: #e4e4e7;
-    }
-    .mode-pill.mp3 { background: #141416; border-color: var(--border-soft); color: #a1a1aa; }
-    .empty-phones {
-      text-align: center;
-      padding: 18px 12px;
-      color: var(--muted);
-      font-size: 0.8rem;
-      border: 1px dashed var(--border);
-      border-radius: 5px;
-    }
-
-    /* Primary Broadcast Button & Right Column Controls */
-    .btn-broadcast {
-      width: 100%;
-      padding: 12px 16px;
-      border-radius: 5px;
-      border: 1px solid #ffffff;
-      color: #000000;
-      font-size: 0.92rem;
-      font-weight: 700;
+      width: 48px;
+      height: 26px;
+      flex-shrink: 0;
       cursor: pointer;
-      background: #f4f4f5;
-      transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.12s var(--spring);
     }
-    .btn-broadcast:hover { background: #ffffff; }
-    .btn-broadcast:active { transform: scale(0.985); }
-    .btn-broadcast.stop {
-      background: #141416;
-      color: #ffffff;
-      border: 1.5px solid #ffffff;
+    .squash-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+    .squash-track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--control);
+      border: 1px solid var(--hairline-strong);
+      transition: background 0.22s var(--ease), border-color 0.22s var(--ease);
     }
-    .btn-broadcast.stop:hover { background: #222226; }
+    .squash-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: var(--ink);
+      transition: transform 0.30s var(--spring), background 0.22s;
+      transform-origin: center;
+    }
+    .squash-switch input:checked ~ .squash-track {
+      background: var(--signal);
+      border-color: var(--signal);
+    }
+    .squash-switch input:checked ~ .squash-thumb {
+      transform: translateX(22px);
+      background: var(--chassis);
+    }
+    .squash-switch:active .squash-thumb {
+      transform: scaleX(1.28) scaleY(0.84);
+    }
+    .squash-switch:active input:checked ~ .squash-thumb {
+      transform: translateX(22px) scaleX(1.28) scaleY(0.84);
+    }
 
-    .toggle-box {
-      margin-top: 12px;
-      padding: 10px 11px;
-      border-radius: 5px;
+    .status-note {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border-radius: 10px;
+      font-size: 0.74rem;
+      line-height: 1.42;
       background: var(--well);
-      border: 1px solid var(--border);
+      border: 1px solid var(--hairline);
+      color: var(--ink-secondary);
+    }
+    .status-note.warn { border-color: rgba(232, 166, 49, 0.45); color: var(--tungsten); }
+    .status-note.err { border-color: var(--signal); color: var(--ink); background: var(--signal-dim); }
+
+    /* ================= CONNECTED MONITORS + LIQUID LOCK DROPLET ================= */
+    .monitor-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+    .liquid-drop {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+      transition: background 0.2s, transform 0.16s var(--spring);
+    }
+    body.is-live .liquid-drop { background: var(--signal); }
+
+    .phone-list { display: flex; flex-direction: column; gap: 8px; }
+    .phone-card {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      padding: 11px 12px;
+      border-radius: 12px;
+      background: var(--well);
+      border: 1px solid var(--hairline);
+      animation: cardEnter 0.28s var(--spring) both;
+      transition: border-color 0.18s, transform 0.22s var(--spring);
+      will-change: transform;
     }
-    .toggle-box strong { display: block; font-size: 0.81rem; }
-    .toggle-box small { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; line-height: 1.35; }
-    .switch { position: relative; width: 40px; height: 20px; flex-shrink: 0; }
-    .switch input { opacity: 0; width: 0; height: 0; }
-    .sw-slider {
-      position: absolute; inset: 0;
-      background: #18181b;
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      cursor: pointer;
-      transition: background 0.18s, border-color 0.18s;
+    .phone-card:hover { border-color: var(--hairline-strong); }
+    @keyframes cardEnter {
+      from { opacity: 0; transform: translateY(6px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
     }
-    .sw-slider::before {
-      content: "";
-      position: absolute; width: 12px; height: 12px; left: 3px; top: 3px;
-      background: #a1a1aa; border-radius: 2px;
-      transition: transform 0.18s var(--spring), background 0.18s;
+    .phone-info { min-width: 0; flex: 1; }
+    .phone-top { display: flex; align-items: center; gap: 7px; }
+    .phone-name {
+      font-size: 0.84rem;
+      font-weight: 650;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .switch input:checked + .sw-slider { background: #ffffff; border-color: #ffffff; }
-    .switch input:checked + .sw-slider::before { transform: translateX(20px); background: #000000; }
+    .kind-tag {
+      font-size: 0.65rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--control);
+      color: var(--ink-secondary);
+      border: 1px solid var(--hairline);
+      flex-shrink: 0;
+    }
+    .kind-tag.native {
+      background: var(--signal-dim);
+      border-color: rgba(245, 99, 34, 0.5);
+      color: var(--signal);
+    }
+    .phone-meta {
+      margin-top: 3px;
+      font-size: 0.71rem;
+      color: var(--ink-muted);
+      font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .empty-monitors {
+      padding: 20px 14px;
+      border-radius: 12px;
+      background: var(--well);
+      border: 1px dashed var(--hairline-strong);
+      color: var(--ink-muted);
+      font-size: 0.78rem;
+      line-height: 1.5;
+      text-align: center;
+    }
 
-    .field { margin-top: 11px; }
+    /* ================= HOLD TO CONFIRM BUTTON ================= */
+    .hold-btn {
+      position: relative;
+      overflow: hidden;
+      border: 1px solid var(--hairline-strong);
+      background: var(--control);
+      color: var(--ink-secondary);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: border-color 0.16s, color 0.16s;
+    }
+    .hold-btn:hover { color: var(--ink); border-color: rgba(245, 99, 34, 0.55); }
+    .hold-btn.holding { border-color: var(--signal); color: var(--ink); }
+    .hold-btn .hold-fill {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: rgba(245, 99, 34, 0.36);
+      pointer-events: none;
+    }
+    .hold-btn span { position: relative; z-index: 1; }
+
+    /* ================= SKELETON HANDOFF ================= */
+    .skeleton-block {
+      height: 54px;
+      border-radius: 12px;
+      background: linear-gradient(100deg, var(--well) 25%, #161920 50%, var(--well) 75%);
+      background-size: 200% 100%;
+      border: 1px solid var(--hairline);
+      animation: shimmer 1.25s infinite linear;
+    }
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    /* ================= ORIGIN-AWARE POPOVERS ================= */
+    .popover-backdrop {
+      position: fixed;
+      inset: 48px 0 0 0;
+      z-index: 50;
+      background: rgba(4, 5, 7, 0.55);
+      backdrop-filter: blur(4px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s var(--ease);
+    }
+    .popover-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .popover-sheet {
+      position: fixed;
+      z-index: 60;
+      top: 56px;
+      width: 360px;
+      max-width: calc(100vw - 24px);
+      background: var(--plate);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 16px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72), inset 0 1px 0 var(--specular);
+      padding: 16px 18px;
+      opacity: 0;
+      transform: scale(0.92) translateY(-6px);
+      pointer-events: none;
+      transition: opacity 0.2s var(--ease), transform 0.28s var(--spring);
+      transform-origin: top right;
+    }
+    .popover-sheet.open {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+      pointer-events: auto;
+    }
+    .pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .pop-title { font-size: 0.9rem; font-weight: 650; }
+    .field { margin-top: 12px; }
     .field label {
-      display: block; font-size: 0.74rem; font-weight: 600; color: var(--muted); margin-bottom: 5px;
+      display: block;
+      font-size: 0.73rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
     }
     select {
       width: 100%;
       background: var(--well);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 5px;
+      color: var(--ink);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 9px;
       padding: 8px 10px;
-      font-size: 0.81rem;
+      font-size: 0.8rem;
       outline: none;
     }
-    select:focus { border-color: #ffffff; }
+    select:focus { border-color: var(--signal); }
 
-    .banner {
-      margin-top: 10px;
-      padding: 9px 11px;
-      border-radius: 5px;
-      font-size: 0.75rem;
-      line-height: 1.4;
-      background: #141416;
-      border: 1px solid var(--border);
-      color: #d4d4d8;
-    }
-    .banner.warn { background: #18181b; border-color: rgba(255,255,255,0.45); color: #f4f4f5; }
-    .banner.err { background: #1c1c1f; border-color: #ffffff; color: #ffffff; }
-
-    /* QR Panel */
-    .qr-center {
+    .qr-wrap {
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 10px;
+      gap: 11px;
     }
     .qr-frame {
       background: #ffffff;
-      padding: 9px;
-      border-radius: 5px;
-      border: 1px solid #ffffff;
-      transition: transform 0.2s var(--spring);
+      padding: 10px;
+      border-radius: 12px;
+      transition: transform 0.22s var(--spring);
     }
-    .qr-frame:hover { transform: scale(1.015); }
-    .qr-frame svg { width: 176px; height: 176px; display: block; }
+    .qr-frame:hover { transform: scale(1.02); }
+    .qr-frame svg { width: 174px; height: 174px; display: block; }
     .url-row { width: 100%; display: flex; gap: 6px; }
     .url-box {
       flex: 1;
       background: var(--well);
-      border: 1px solid var(--border);
-      border-radius: 5px;
+      border: 1px solid var(--hairline-strong);
+      border-radius: 8px;
       padding: 7px 10px;
       font-family: ui-monospace, Consolas, monospace;
-      font-size: 0.79rem;
-      color: #ffffff;
+      font-size: 0.76rem;
+      color: var(--ink);
       overflow-x: auto;
       white-space: nowrap;
     }
-
-    details {
-      margin-top: 12px;
-      border-top: 1px solid var(--border-soft);
-      padding-top: 10px;
-      font-size: 0.75rem;
-      color: var(--muted);
-    }
-    details summary { cursor: pointer; font-weight: 600; color: var(--text); outline: none; }
     pre {
       background: var(--well);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 8px;
+      border: 1px solid var(--hairline);
+      border-radius: 8px;
+      padding: 9px;
       overflow-x: auto;
-      font-size: 0.72rem;
-      color: #d4d4d8;
+      font-size: 0.7rem;
+      color: var(--ink-secondary);
       margin: 8px 0;
     }
     .hidden { display: none !important; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    }
   </style>
 </head>
 <body>
-  <div class="ambient-bg"></div>
-
   <!-- Custom Frameless Desktop Window Titlebar -->
   <header class="titlebar">
-    <div id="dragRegion" class="tb-left">
-      <div class="app-logo" aria-hidden="true">
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-          <rect x="2" y="6" width="2.4" height="4" rx="1.2" fill="#fff"/>
-          <rect x="6.8" y="2.5" width="2.4" height="11" rx="1.2" fill="#fff"/>
-          <rect x="11.6" y="4.5" width="2.4" height="7" rx="1.2" fill="#fff"/>
+    <div id="dragRegion" class="tb-drag">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <rect x="2" y="5.5" width="2.5" height="5" rx="1.2" fill="#F3F1EC"/>
+          <rect class="bar-mid" x="6.75" y="2" width="2.5" height="12" rx="1.2"/>
+          <rect x="11.5" y="4" width="2.5" height="8" rx="1.2" fill="#F3F1EC"/>
         </svg>
       </div>
-      <span class="app-title">LAN Audio Cast</span>
-      <span id="livePill" class="live-pill"><span class="dot"></span><span id="liveText">Idle</span></span>
+      <span class="brand-name">LAN Audio Cast</span>
+      <span id="livePill" class="live-pill"><span class="led"></span><span id="liveText">Standby</span></span>
     </div>
 
-    <div class="tb-right">
-      <button id="closeModeBtn" class="close-mode-pill" type="button" title="Toggle what happens when you click the Close (X) button">
-        <span class="mode-dot"></span>
-        <span id="closeModeLabel">On Close: Tray</span>
+    <div class="tb-actions">
+      <button id="btnPopAudio" class="tb-trigger" data-pop="popAudio" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4"/></svg>
+        Audio routing
       </button>
+      <button id="btnPopPair" class="tb-trigger magnetic" data-pop="popPair" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v7M14 20h3"/></svg>
+        Pair phones
+      </button>
+      <button id="btnPopSettings" class="tb-trigger" data-pop="popSettings" type="button" title="Settings & Firewall">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Settings
+      </button>
+
       <div class="win-controls">
         <button id="btnMin" class="win-btn" type="button" title="Minimize">&#8211;</button>
         <button id="btnMax" class="win-btn" type="button" title="Maximize">&#9633;</button>
@@ -681,22 +879,24 @@
     </div>
   </header>
 
-  <div class="workspace">
-    <div class="layout">
-      <!-- Left Studio Column: Live Spectrum, Tape-Glide Delay & Phone Nodes -->
-      <div class="col">
-        <!-- 1. 60fps Audio Spectrum & Flowing Stereo Waveform -->
-        <section class="card">
-          <div class="card-head">
-            <div class="card-title">Live Audio Visualizer</div>
-            <div class="seg-group" role="tablist">
+  <!-- Main Unified Hardware Console -->
+  <main class="workspace">
+    <div class="console-grid">
+      <!-- Primary Instrument Deck (68%) -->
+      <div class="deck-col">
+        <!-- 1. Live Acoustic Stage -->
+        <section class="plate">
+          <div class="plate-head">
+            <div class="plate-title">Live stage <span class="plate-sub">48 kHz stereo</span></div>
+            <div class="glide-seg" id="vizSeg" role="tablist">
+              <div class="glide-pill"></div>
               <button class="seg-btn active" data-viz="both" type="button">Both</button>
               <button class="seg-btn" data-viz="spectrum" type="button">Spectrum</button>
               <button class="seg-btn" data-viz="wave" type="button">Waveform</button>
             </div>
           </div>
 
-          <div class="canvas-stage">
+          <div class="well-stage">
             <canvas id="vizCanvas"></canvas>
           </div>
 
@@ -712,148 +912,201 @@
           </div>
 
           <div class="gain-bar">
-            <button id="masterMuteBtn" class="chip-btn" type="button">Mute</button>
-            <input id="gainSlider" type="range" min="0" max="200" value="100" />
-            <span id="gainLabel" class="gain-val">100%</span>
-            <button id="gainResetBtn" class="chip-btn" type="button">100%</button>
+            <button id="masterMuteBtn" class="keycap" type="button">Mute</button>
+            <div class="fader-shell" id="gainFaderShell">
+              <div class="fader-track"><div id="gainFill" class="fader-fill"></div></div>
+              <div id="gainThumb" class="fader-thumb"></div>
+              <input id="gainSlider" class="fader-input" type="range" min="0" max="200" value="100" />
+            </div>
+            <span id="gainLabel" class="mono-val gain-val">100%</span>
+            <button id="gainResetBtn" class="keycap" type="button">100%</button>
           </div>
         </section>
 
-        <!-- 2. Analog Tape-Glide Master Delay Studio (0 - 5,000 ms) -->
-        <section class="card">
-          <div class="card-head">
-            <div class="card-title">Master Tape-Glide Delay <span style="font-size:0.74rem;color:var(--muted);font-weight:500;">(All Phones)</span></div>
-            <div class="seg-group" id="glideGroup" role="tablist" aria-label="Tape Glide Speed">
+        <!-- 2. Tape-Glide Master Delay -->
+        <section class="plate">
+          <div class="plate-head">
+            <div class="plate-title">Tape-glide delay <span class="plate-sub">All monitors</span></div>
+            <div class="glide-seg" id="glideGroup" role="tablist" aria-label="Tape Glide Speed">
+              <div class="glide-pill"></div>
               <button class="seg-btn" data-speed="fast" type="button">Fast</button>
               <button class="seg-btn active" data-speed="classic" type="button">Classic</button>
               <button class="seg-btn" data-speed="slow" type="button">Slow</button>
             </div>
           </div>
 
-          <div class="canvas-stage">
+          <div class="well-stage">
             <canvas id="tapeCanvas"></canvas>
           </div>
 
-          <div class="delay-readout-row">
-            <div class="delay-big">
+          <div class="delay-bar">
+            <div class="delay-readout">
               <input id="delayInput" class="delay-input" type="number" min="0" max="5000" step="1" value="0" />
               <span class="delay-unit">ms</span>
-              <span id="rateBadge" class="rate-badge">1.00x &#9679; Locked</span>
+              <span id="rateBadge" class="rate-pill">1.00x Locked</span>
             </div>
             <div class="nudge-row">
-              <button class="chip-btn" data-nudge="-10" type="button">-10</button>
-              <button class="chip-btn" data-nudge="-1" type="button">-1</button>
-              <button class="chip-btn" data-nudge="1" type="button">+1</button>
-              <button class="chip-btn" data-nudge="10" type="button">+10</button>
-              <button class="chip-btn" id="resetDelayBtn" type="button">Reset</button>
+              <button class="keycap" data-nudge="-10" type="button">-10</button>
+              <button class="keycap" data-nudge="-1" type="button">-1</button>
+              <button class="keycap" data-nudge="1" type="button">+1</button>
+              <button class="keycap" data-nudge="10" type="button">+10</button>
+              <button class="keycap" id="resetDelayBtn" type="button">Reset</button>
             </div>
           </div>
 
-          <div style="margin-top:10px;">
-            <input id="delaySlider" type="range" min="0" max="5000" step="1" value="0" />
+          <div class="fader-shell" id="delayFaderShell" style="margin-top:10px;">
+            <div class="fader-track"><div id="delayFill" class="fader-fill signal"></div></div>
+            <div id="delayThumb" class="fader-thumb"></div>
+            <input id="delaySlider" class="fader-input" type="range" min="0" max="5000" step="1" value="0" />
           </div>
 
-          <div class="preset-row" id="presetRow">
-            <button class="chip-btn active" data-preset="0" type="button">0 ms</button>
-            <button class="chip-btn" data-preset="100" type="button">100 ms</button>
-            <button class="chip-btn" data-preset="250" type="button">250 ms</button>
-            <button class="chip-btn" data-preset="500" type="button">500 ms</button>
-            <button class="chip-btn" data-preset="1000" type="button">1.0 s</button>
-            <button class="chip-btn" data-preset="2500" type="button">2.5 s</button>
-            <button class="chip-btn" data-preset="5000" type="button">5.0 s</button>
-          </div>
-        </section>
-
-        <!-- 3. Connected Phone Nodes -->
-        <section class="card">
-          <div class="card-head">
-            <div class="card-title">Connected Phones</div>
-            <span id="clientCountText" style="font-size:0.78rem;color:var(--accent);font-weight:700;">0 active</span>
-          </div>
-          <div id="phoneGrid" class="phone-grid">
-            <div class="empty-phones">No phones connected yet — scan the QR code on the right to start synchronized playback.</div>
+          <div class="glide-seg preset-strip" id="presetRow">
+            <div class="glide-pill"></div>
+            <button class="seg-btn active" data-preset="0" type="button">0 ms</button>
+            <button class="seg-btn" data-preset="100" type="button">100 ms</button>
+            <button class="seg-btn" data-preset="250" type="button">250 ms</button>
+            <button class="seg-btn" data-preset="500" type="button">500 ms</button>
+            <button class="seg-btn" data-preset="1000" type="button">1.0 s</button>
+            <button class="seg-btn" data-preset="2500" type="button">2.5 s</button>
+            <button class="seg-btn" data-preset="5000" type="button">5.0 s</button>
           </div>
         </section>
       </div>
 
-      <!-- Right Column: Broadcast Control & QR Connect -->
-      <div class="col">
-        <section class="card">
-          <div class="card-head">
-            <div class="card-title">Broadcast Control</div>
-            <button id="refreshBtn" class="chip-btn" type="button">Refresh Devices</button>
-          </div>
+      <!-- Console Utility Rail (32%) -->
+      <div class="deck-col">
+        <!-- Broadcast Actuator -->
+        <section class="plate">
+          <button id="toggleBroadcastBtn" class="broadcast-btn magnetic" type="button">
+            <div class="btn-progress"></div>
+            <span class="btn-led"></span>
+            <span id="broadcastBtnLabel">Start broadcast</span>
+          </button>
 
-          <button id="toggleBroadcastBtn" class="btn-broadcast" type="button">Start Broadcast</button>
-
-          <div class="toggle-box">
+          <div class="setting-row">
             <div>
-              <strong>Silent Laptop Mode</strong>
-              <small>Switches Windows default output to a virtual sink while live, and automatically restores your real speakers on Stop or Exit.</small>
+              <strong>Silent laptop mode</strong>
+              <small>Routes Windows output to a silent virtual sink while live and restores speakers on stop.</small>
             </div>
-            <label class="switch">
+            <label class="squash-switch">
               <input id="silentToggle" type="checkbox" checked />
-              <span class="sw-slider"></span>
+              <span class="squash-track"></span>
+              <span class="squash-thumb"></span>
             </label>
           </div>
 
-          <div id="virtualSinkField" class="field">
-            <label for="virtualSinkSelect">Silent Virtual Audio Device</label>
-            <select id="virtualSinkSelect"></select>
+          <div id="activeInfoBanner" class="status-note hidden"></div>
+          <div id="ffmpegWarnBanner" class="status-note warn hidden">
+            FFmpeg was not found on PATH — native &amp; WebSocket sync works normally; MP3 fallback is disabled.
           </div>
-
-          <div id="manualDeviceField" class="field hidden">
-            <label for="deviceSelect">Capture Source (Loopback / Mic)</label>
-            <select id="deviceSelect"></select>
-          </div>
-
-          <div id="activeInfoBanner" class="banner info hidden"></div>
-          <div id="ffmpegWarnBanner" class="banner warn hidden">
-            FFmpeg was not found on PATH — Synced Mode works normally, while MP3 Radio fallback is unavailable.
-          </div>
-          <div id="errorBanner" class="banner err hidden"></div>
-
-          <details>
-            <summary>Advanced Network Sync Buffer (<span id="syncDelaySummary">280 ms</span>)</summary>
-            <div class="field">
-              <label for="syncDelaySlider" style="display:flex;justify-content:space-between;">
-                <span>Wi-Fi NTP Jitter Headroom</span>
-                <span id="syncDelayLabel" style="color:var(--accent);">280 ms</span>
-              </label>
-              <input id="syncDelaySlider" type="range" min="120" max="800" step="10" value="280" />
-              <small style="display:block;margin-top:5px;line-height:1.4;">
-                Separate from Master Tape Delay. Raise this slightly (300–400 ms) on crowded 2.4 GHz Wi-Fi so slower phones stay tightly locked together.
-              </small>
-            </div>
-          </details>
+          <div id="errorBanner" class="status-note err hidden"></div>
         </section>
 
-        <section class="card">
-          <div class="card-head">
-            <div class="card-title">Connect Phones (Zero Install)</div>
-            <button id="quitAppBtn" class="chip-btn danger" type="button" title="Stop broadcast, restore speakers, and exit completely">Exit App</button>
-          </div>
-
-          <div class="qr-center">
-            <div id="qrBox" class="qr-frame"></div>
-            <div class="url-row">
-              <div id="listenerUrl" class="url-box">http://...</div>
-              <button id="copyUrlBtn" class="chip-btn" type="button">Copy</button>
+        <!-- Connected Monitors -->
+        <section class="plate">
+          <div class="plate-head">
+            <div class="plate-title">Connected monitors</div>
+            <div class="monitor-badge">
+              <span id="liquidDrop" class="liquid-drop"></span>
+              <span id="clientCountText">0 active</span>
             </div>
           </div>
 
-          <div class="field">
-            <label for="ipSelect">Router Network Adapter</label>
-            <select id="ipSelect"></select>
+          <div id="phoneGrid" class="phone-list">
+            <div class="skeleton-block"></div>
+            <div class="skeleton-block"></div>
           </div>
-
-          <details>
-            <summary>Phones can't connect? Windows Firewall Setup</summary>
-            <p style="margin:6px 0 4px;">Run <code>setup-firewall.ps1</code> or paste in an Administrator PowerShell:</p>
-            <pre id="fwCmd"></pre>
-            <button id="copyFwBtn" class="chip-btn" type="button">Copy Firewall Command</button>
-          </details>
         </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- Origin-Aware Popover Backdrop -->
+  <div id="popoverBackdrop" class="popover-backdrop"></div>
+
+  <!-- Popover 1: Audio Routing -->
+  <div id="popAudio" class="popover-sheet" role="dialog" aria-label="Audio routing">
+    <div class="pop-head">
+      <span class="pop-title">Audio routing</span>
+      <button id="refreshBtn" class="keycap" type="button">Refresh devices</button>
+    </div>
+    <div id="virtualSinkField" class="field">
+      <label for="virtualSinkSelect">Silent virtual audio device</label>
+      <select id="virtualSinkSelect"></select>
+    </div>
+    <div id="manualDeviceField" class="field hidden">
+      <label for="deviceSelect">Capture source (loopback or mic)</label>
+      <select id="deviceSelect"></select>
+    </div>
+    <div class="status-note" style="margin-top:12px;">
+      Changes apply on the next broadcast start. Switch Silent laptop mode on the main rail to toggle between virtual sink and manual capture.
+    </div>
+  </div>
+
+  <!-- Popover 2: Pair Phones & QR -->
+  <div id="popPair" class="popover-sheet" role="dialog" aria-label="Pair phones">
+    <div class="pop-head">
+      <span class="pop-title">Pair phones</span>
+      <span class="plate-sub">UDP auto-discovery active</span>
+    </div>
+    <div class="qr-wrap">
+      <div id="qrBox" class="qr-frame"></div>
+      <div class="url-row">
+        <div id="listenerUrl" class="url-box">http://...</div>
+        <button id="copyUrlBtn" class="keycap" type="button">Copy</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="ipSelect">Router network adapter</label>
+      <select id="ipSelect"></select>
+    </div>
+    <div class="status-note">
+      Open the native Android or iOS app on the same Wi-Fi to connect with one tap (zero QR needed), or scan this code for instant pairing or browser fallback.
+    </div>
+  </div>
+
+  <!-- Popover 3: Settings, NTP Buffer & Firewall -->
+  <div id="popSettings" class="popover-sheet" role="dialog" aria-label="Settings">
+    <div class="pop-head">
+      <span class="pop-title">Studio settings</span>
+    </div>
+
+    <div class="setting-row" style="margin-top:0;">
+      <div>
+        <strong>Minimize to tray on close</strong>
+        <small id="closeModeDesc">Clicking × hides the window and keeps audio live.</small>
+      </div>
+      <label class="squash-switch">
+        <input id="closeToTrayToggle" type="checkbox" checked />
+        <span class="squash-track"></span>
+        <span class="squash-thumb"></span>
+      </label>
+    </div>
+
+    <div class="field">
+      <label for="syncDelaySlider" style="display:flex;justify-content:space-between;">
+        <span>Wi-Fi NTP jitter buffer</span>
+        <span id="syncDelayLabel" class="mono-val" style="color:var(--ink);">280 ms</span>
+      </label>
+      <div class="fader-shell" id="syncFaderShell">
+        <div class="fader-track"><div id="syncFill" class="fader-fill"></div></div>
+        <div id="syncThumb" class="fader-thumb"></div>
+        <input id="syncDelaySlider" class="fader-input" type="range" min="120" max="800" step="10" value="280" />
+      </div>
+      <small style="display:block;margin-top:4px;font-size:0.71rem;color:var(--ink-muted);line-height:1.4;">
+        Separate from master tape delay. Raise slightly on crowded 2.4 GHz routers.
+      </small>
+    </div>
+
+    <div class="field">
+      <label>Windows Defender Firewall (Admin PowerShell)</label>
+      <pre id="fwCmd"></pre>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;">
+        <button id="copyFwBtn" class="keycap" type="button">Copy command</button>
+        <button id="quitAppBtn" class="hold-btn" type="button" title="Hold to stop broadcast, restore speakers, and quit">
+          <div class="hold-fill"></div>
+          <span>Hold to exit app</span>
+        </button>
       </div>
     </div>
   </div>
@@ -873,14 +1126,14 @@
         return fetch(path, Object.assign({}, opts, { headers, cache: "no-store" }));
       }
 
-      // DOM References
+      // DOM refs
       const dragRegion = document.getElementById("dragRegion");
       const liveText = document.getElementById("liveText");
-      const closeModeBtn = document.getElementById("closeModeBtn");
-      const closeModeLabel = document.getElementById("closeModeLabel");
       const btnMin = document.getElementById("btnMin");
       const btnMax = document.getElementById("btnMax");
       const btnClose = document.getElementById("btnClose");
+      const closeToTrayToggle = document.getElementById("closeToTrayToggle");
+      const closeModeDesc = document.getElementById("closeModeDesc");
       const quitAppBtn = document.getElementById("quitAppBtn");
 
       const vizCanvas = document.getElementById("vizCanvas");
@@ -893,18 +1146,24 @@
       const peakL = document.getElementById("peakL");
       const peakR = document.getElementById("peakR");
       const gainSlider = document.getElementById("gainSlider");
+      const gainFill = document.getElementById("gainFill");
+      const gainThumb = document.getElementById("gainThumb");
       const gainLabel = document.getElementById("gainLabel");
       const masterMuteBtn = document.getElementById("masterMuteBtn");
       const gainResetBtn = document.getElementById("gainResetBtn");
 
       const delaySlider = document.getElementById("delaySlider");
+      const delayFill = document.getElementById("delayFill");
+      const delayThumb = document.getElementById("delayThumb");
       const delayInput = document.getElementById("delayInput");
       const rateBadge = document.getElementById("rateBadge");
       const resetDelayBtn = document.getElementById("resetDelayBtn");
       const glideGroup = document.getElementById("glideGroup");
       const presetRow = document.getElementById("presetRow");
+      const vizSeg = document.getElementById("vizSeg");
 
       const toggleBroadcastBtn = document.getElementById("toggleBroadcastBtn");
+      const broadcastBtnLabel = document.getElementById("broadcastBtnLabel");
       const refreshBtn = document.getElementById("refreshBtn");
       const silentToggle = document.getElementById("silentToggle");
       const virtualSinkField = document.getElementById("virtualSinkField");
@@ -916,8 +1175,9 @@
       const errorBanner = document.getElementById("errorBanner");
 
       const syncDelaySlider = document.getElementById("syncDelaySlider");
+      const syncFill = document.getElementById("syncFill");
+      const syncThumb = document.getElementById("syncThumb");
       const syncDelayLabel = document.getElementById("syncDelayLabel");
-      const syncDelaySummary = document.getElementById("syncDelaySummary");
 
       const qrBox = document.getElementById("qrBox");
       const listenerUrlEl = document.getElementById("listenerUrl");
@@ -928,6 +1188,150 @@
 
       const phoneGrid = document.getElementById("phoneGrid");
       const clientCountText = document.getElementById("clientCountText");
+      const liquidDrop = document.getElementById("liquidDrop");
+      const popoverBackdrop = document.getElementById("popoverBackdrop");
+
+      // ============================================================
+      // MICRO-INTERACTION HELPERS
+      // ============================================================
+
+      // 1. Tap Pill Glide helper
+      function syncGlidePill(container) {
+        if (!container) return;
+        const pill = container.querySelector(".glide-pill");
+        const active = container.querySelector(".seg-btn.active");
+        if (!pill) return;
+        if (!active) {
+          pill.style.opacity = "0";
+          return;
+        }
+        pill.style.opacity = "1";
+        pill.style.width = `${active.offsetWidth}px`;
+        pill.style.transform = `translateX(${active.offsetLeft}px)`;
+      }
+
+      // 2. Magnetic Button (damped ±5px pull toward pointer on desktop)
+      document.querySelectorAll(".magnetic").forEach((el) => {
+        el.addEventListener("mousemove", (ev) => {
+          const rect = el.getBoundingClientRect();
+          const relX = (ev.clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
+          const relY = (ev.clientY - (rect.top + rect.height / 2)) / (rect.height / 2);
+          el.style.transform = `translate(${(relX * 5).toFixed(2)}px, ${(relY * 3.5).toFixed(2)}px)`;
+        });
+        el.addEventListener("mouseleave", () => {
+          el.style.transform = "";
+        });
+      });
+
+      // 3. Velocity Tilt Fader binding
+      function bindVelocityFader(inputEl, fillEl, thumbEl) {
+        let lastVal = parseFloat(inputEl.value);
+        let resetTimer = null;
+
+        function updateVisual(tiltDeg) {
+          const min = parseFloat(inputEl.min);
+          const max = parseFloat(inputEl.max);
+          const val = parseFloat(inputEl.value);
+          const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+          fillEl.style.width = `${pct}%`;
+          thumbEl.style.left = `${pct}%`;
+          thumbEl.style.transform = `rotate(${tiltDeg.toFixed(1)}deg)`;
+        }
+
+        inputEl.addEventListener("input", () => {
+          const cur = parseFloat(inputEl.value);
+          const delta = cur - lastVal;
+          const span = parseFloat(inputEl.max) - parseFloat(inputEl.min);
+          const tilt = Math.max(-7, Math.min(7, (delta / Math.max(1, span)) * 160));
+          lastVal = cur;
+          updateVisual(tilt);
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(() => updateVisual(0), 110);
+        });
+        inputEl.addEventListener("change", () => updateVisual(0));
+        updateVisual(0);
+        return () => updateVisual(0);
+      }
+
+      const syncGainVisual = bindVelocityFader(gainSlider, gainFill, gainThumb);
+      const syncDelayVisual = bindVelocityFader(delaySlider, delayFill, delayThumb);
+      const syncBufferVisual = bindVelocityFader(syncDelaySlider, syncFill, syncThumb);
+
+      // 4. Hold-to-Confirm helper (600ms smooth progress fill)
+      function attachHoldToConfirm(btn, onConfirm, defaultText, holdingText = "Keep holding…") {
+        let raf = null;
+        let startTs = 0;
+        const fill = btn.querySelector(".hold-fill");
+        const lbl = btn.querySelector("span");
+        const DURATION = 600;
+
+        function cancel() {
+          if (raf) { cancelAnimationFrame(raf); raf = null; }
+          btn.classList.remove("holding");
+          if (fill) fill.style.width = "0%";
+          if (lbl) lbl.textContent = defaultText;
+        }
+
+        btn.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0) return;
+          btn.setPointerCapture(ev.pointerId);
+          startTs = performance.now();
+          btn.classList.add("holding");
+          if (lbl) lbl.textContent = holdingText;
+
+          const tick = (now) => {
+            const frac = Math.min(1, (now - startTs) / DURATION);
+            if (fill) fill.style.width = `${(frac * 100).toFixed(1)}%`;
+            if (frac >= 1) {
+              cancel();
+              onConfirm();
+            } else {
+              raf = requestAnimationFrame(tick);
+            }
+          };
+          raf = requestAnimationFrame(tick);
+        });
+
+        btn.addEventListener("pointerup", cancel);
+        btn.addEventListener("pointercancel", cancel);
+      }
+
+      attachHoldToConfirm(quitAppBtn, () => sendIpc("quit"), "Hold to exit app", "Exiting…");
+
+      // 5. Origin-Aware Popover Controller
+      let openPopId = null;
+      function closeAllPopovers() {
+        openPopId = null;
+        popoverBackdrop.classList.remove("open");
+        document.querySelectorAll(".popover-sheet").forEach((el) => el.classList.remove("open"));
+        document.querySelectorAll(".tb-trigger").forEach((el) => el.classList.remove("open"));
+      }
+
+      function togglePopover(popId, triggerEl) {
+        if (openPopId === popId) {
+          closeAllPopovers();
+          return;
+        }
+        closeAllPopovers();
+        const sheet = document.getElementById(popId);
+        if (!sheet) return;
+        const rect = triggerEl.getBoundingClientRect();
+        const rightOffset = Math.max(12, window.innerWidth - rect.right);
+        sheet.style.right = `${rightOffset}px`;
+        sheet.style.transformOrigin = `${Math.min(340, sheet.offsetWidth - 28)}px 0px`;
+        popoverBackdrop.classList.add("open");
+        sheet.classList.add("open");
+        triggerEl.classList.add("open");
+        openPopId = popId;
+      }
+
+      document.querySelectorAll("[data-pop]").forEach((btn) => {
+        btn.addEventListener("click", () => togglePopover(btn.getAttribute("data-pop"), btn));
+      });
+      popoverBackdrop.addEventListener("click", closeAllPopovers);
+      window.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") closeAllPopovers();
+      });
 
       // Frameless Window Titlebar IPC Controls
       dragRegion.addEventListener("mousedown", (ev) => {
@@ -937,7 +1341,6 @@
       btnMin.addEventListener("click", () => sendIpc("minimize"));
       btnMax.addEventListener("click", () => sendIpc("toggle_maximize"));
       btnClose.addEventListener("click", () => sendIpc("close"));
-      quitAppBtn.addEventListener("click", () => sendIpc("quit"));
 
       // App & Animation State
       let currentStatus = {
@@ -952,12 +1355,13 @@
         close_to_tray: true,
       };
       let currentClients = [];
+      let stateLoaded = false;
       let closeToTray = localStorage.getItem("lac_close_to_tray") !== "false";
       let vizMode = localStorage.getItem("lac_viz_mode") || "both";
       let adminWs = null;
       let rafId = null;
 
-      // Real-time audio viz targets & smoothed 60fps spring values
+      // 60fps Audio Viz State
       const BANDS = 32;
       const targetSpec = new Float32Array(BANDS);
       const smoothSpec = new Float32Array(BANDS);
@@ -968,19 +1372,21 @@
       let vizLevels = { lRms: 0, rRms: 0, lPeak: 0, rPeak: 0, inRms: 0 };
       let smoothBass = 0;
 
-      // Tape-Glide visualizer state
+      // Tape-Glide Visualizer State
       let animCurrentDelayMs = 0;
       let targetDelayMs = 0;
       let liveTapeRate = 1.0;
       let reelAngle = 0;
-      let wavePulses = []; // { bornMs, travelMs, strength }
+      let wavePulses = [];
       let lastPulseSpawnMs = 0;
       let prevInputRms = 0;
       let lastFrameTime = performance.now();
 
       function applyCloseModeUI(persist = false) {
-        closeModeBtn.classList.toggle("exit-mode", !closeToTray);
-        closeModeLabel.textContent = closeToTray ? "On Close: Tray" : "On Close: Exit";
+        closeToTrayToggle.checked = closeToTray;
+        closeModeDesc.textContent = closeToTray
+          ? "Clicking × hides to System Tray and keeps audio live."
+          : "Clicking × stops broadcast, restores speakers, and exits.";
         sendIpc(`set_close_to_tray:${closeToTray}`);
         if (persist) {
           localStorage.setItem("lac_close_to_tray", String(closeToTray));
@@ -991,20 +1397,20 @@
           }).catch(() => {});
         }
       }
-
-      closeModeBtn.addEventListener("click", () => {
-        closeToTray = !closeToTray;
+      closeToTrayToggle.addEventListener("change", () => {
+        closeToTray = closeToTrayToggle.checked;
         applyCloseModeUI(true);
       });
 
       function setVizMode(m) {
         vizMode = m;
         localStorage.setItem("lac_viz_mode", m);
-        document.querySelectorAll("[data-viz]").forEach((btn) => {
+        vizSeg.querySelectorAll("[data-viz]").forEach((btn) => {
           btn.classList.toggle("active", btn.getAttribute("data-viz") === m);
         });
+        syncGlidePill(vizSeg);
       }
-      document.querySelectorAll("[data-viz]").forEach((btn) => {
+      vizSeg.querySelectorAll("[data-viz]").forEach((btn) => {
         btn.addEventListener("click", () => setVizMode(btn.getAttribute("data-viz")));
       });
       setVizMode(vizMode);
@@ -1027,16 +1433,20 @@
 
       function highlightDelayControls(ms, speed) {
         delaySlider.value = String(ms);
+        syncDelayVisual();
         if (document.activeElement !== delayInput) {
           delayInput.value = String(ms);
         }
         presetRow.querySelectorAll("[data-preset]").forEach((btn) => {
           btn.classList.toggle("active", parseInt(btn.getAttribute("data-preset"), 10) === ms);
         });
+        syncGlidePill(presetRow);
+
         if (speed) {
           glideGroup.querySelectorAll("[data-speed]").forEach((btn) => {
             btn.classList.toggle("active", btn.getAttribute("data-speed") === speed);
           });
+          syncGlidePill(glideGroup);
         }
       }
 
@@ -1045,28 +1455,29 @@
         const gliding = currentStatus.live && (diff > 1.0 || Math.abs(rate - 1.0) > 0.008);
         rateBadge.classList.toggle("gliding", gliding);
         if (!gliding) {
-          rateBadge.innerHTML = `1.00x &#9679; Locked`;
+          rateBadge.textContent = "1.00x Locked";
         } else if (rate < 1.0) {
-          rateBadge.innerHTML = `${rate.toFixed(2)}x &#9660; Gliding (${Math.round(curMs)} ms)`;
+          rateBadge.textContent = `${rate.toFixed(2)}x Gliding (${Math.round(curMs)} ms)`;
         } else {
-          rateBadge.innerHTML = `${rate.toFixed(2)}x &#9650; Catching Up (${Math.round(curMs)} ms)`;
+          rateBadge.textContent = `${rate.toFixed(2)}x Catching up (${Math.round(curMs)} ms)`;
         }
       }
 
       function applyStatus(status) {
         currentStatus = status;
         document.body.classList.toggle("is-live", !!status.live);
-        liveText.textContent = status.live ? "Live" : "Idle";
-        toggleBroadcastBtn.textContent = status.live ? "Stop Broadcast" : "Start Broadcast";
+        liveText.textContent = status.live ? "Live" : "Standby";
+        broadcastBtnLabel.textContent = status.live ? "Stop broadcast" : "Start broadcast";
         toggleBroadcastBtn.classList.toggle("stop", !!status.live);
 
         ffmpegWarnBanner.classList.toggle("hidden", !!status.mp3_available);
 
         const pct = Math.round((status.gain ?? 1.0) * 100);
         gainSlider.value = String(pct);
-        gainLabel.textContent = status.muted ? "MUTED" : `${pct}%`;
+        syncGainVisual();
+        gainLabel.textContent = status.muted ? "Muted" : `${pct}%`;
         masterMuteBtn.textContent = status.muted ? "Unmute" : "Mute";
-        masterMuteBtn.classList.toggle("danger", !!status.muted);
+        masterMuteBtn.classList.toggle("active-signal", !!status.muted);
 
         if (typeof status.master_delay_ms === "number") {
           targetDelayMs = status.master_delay_ms;
@@ -1080,16 +1491,16 @@
 
         if (typeof status.sync_delay_ms === "number") {
           syncDelaySlider.value = String(status.sync_delay_ms);
+          syncBufferVisual();
           syncDelayLabel.textContent = `${status.sync_delay_ms} ms`;
-          syncDelaySummary.textContent = `${status.sync_delay_ms} ms`;
         }
 
         if (status.live && status.active_device_name) {
-          let txt = `Capturing: ${status.active_device_name}`;
+          let txt = `Capturing ${status.active_device_name}`;
           if (status.silent_mode) {
             txt += status.restored_device_name
-              ? ` · Silent Mode (restores "${status.restored_device_name}" on Stop)`
-              : " · Silent Mode active";
+              ? ` (restores "${status.restored_device_name}" on stop)`
+              : " (silent sink active)";
           }
           activeInfoBanner.textContent = txt;
           activeInfoBanner.classList.remove("hidden");
@@ -1111,39 +1522,68 @@
         return m > 0 ? `${m}m ${s}s` : `${s}s`;
       }
 
+      function routeBadgeText(route) {
+        if (route === "bluetooth") return "Bluetooth";
+        if (route === "wired") return "Wired";
+        if (route === "usb") return "USB DAC";
+        if (route === "speaker") return "Speaker";
+        return "Audio";
+      }
+
       function renderClients(clients) {
         currentClients = clients;
-        clientCountText.textContent = `${clients.length} ${clients.length === 1 ? "phone" : "phones"} active`;
+        if (!stateLoaded) return;
+        clientCountText.textContent = `${clients.length} ${clients.length === 1 ? "active" : "active"}`;
 
         if (!clients.length) {
-          phoneGrid.innerHTML = `<div class="empty-phones">No phones connected yet — scan the QR code on the right to start synchronized playback.</div>`;
+          phoneGrid.innerHTML = `<div class="empty-monitors">No phones connected yet. Open the Android or iOS app on the same Wi-Fi, or open Pair phones above.</div>`;
           return;
         }
 
-        const nowSec = Math.floor(Date.now() / 1000);
-        phoneGrid.innerHTML = clients.map((c) => {
+        phoneGrid.innerHTML = "";
+        clients.forEach((c) => {
+          const card = document.createElement("div");
+          card.className = "phone-card";
+          card.setAttribute("data-phone-card", "1");
+
+          const tel = c.telemetry;
+          const isNative = tel && (tel.client_kind === "android_native" || tel.client_kind === "ios_native");
           const isMp3 = c.mode === "pocket_mp3";
-          const age = Math.max(0, nowSec - c.connected_at_unix);
-          const ringClass = isMp3 ? "mp3" : (age < 2 ? "locking" : "");
-          const modePill = isMp3
-            ? `<span class="mode-pill mp3">MP3</span>`
-            : `<span class="mode-pill">Synced WS</span>`;
-          return `
-            <div class="phone-card" data-phone-card>
-              <div class="phone-left">
-                <div class="sync-ring ${ringClass}">&#128241;</div>
-                <div class="phone-meta">
-                  <div class="phone-name">${escapeHtml(c.device_label)}</div>
-                  <div class="phone-sub">${escapeHtml(c.ip)} · ${formatDuration(c.connected_at_unix)}</div>
-                </div>
+
+          const tagLabel = isNative
+            ? (tel.client_kind === "ios_native" ? "iOS App" : "Android App")
+            : (isMp3 ? "MP3" : "Web Sync");
+
+          let metaLine = `${c.ip}  ${formatDuration(c.connected_at_unix)}`;
+          if (tel) {
+            const errSign = tel.sync_error_ms >= 0 ? "+" : "";
+            const routeStr = tel.output_name || routeBadgeText(tel.output_route);
+            metaLine = `${routeStr}  ${Math.round(tel.hw_latency_ms)}ms hw  ${errSign}${tel.sync_error_ms.toFixed(1)}ms`;
+          }
+
+          card.innerHTML = `
+            <div class="phone-info">
+              <div class="phone-top">
+                <span class="phone-name">${escapeHtml(c.device_label)}</span>
+                <span class="kind-tag ${isNative ? "native" : ""}">${tagLabel}</span>
               </div>
-              <div class="phone-right">
-                ${modePill}
-                <button class="chip-btn danger" data-kick="${escapeHtml(c.id)}" type="button">Kick</button>
-              </div>
+              <div class="phone-meta">${escapeHtml(metaLine)}</div>
             </div>
+            <button class="hold-btn" type="button"><div class="hold-fill"></div><span>Hold kick</span></button>
           `;
-        }).join("");
+
+          const kickBtn = card.querySelector(".hold-btn");
+          attachHoldToConfirm(
+            kickBtn,
+            async () => {
+              kickBtn.disabled = true;
+              await apiFetch(`/api/admin/kick/${encodeURIComponent(c.id)}`, { method: "POST" });
+            },
+            "Hold kick",
+            "Kicking…"
+          );
+          phoneGrid.appendChild(card);
+        });
       }
 
       // Send Master Delay updates to Rust TapeDelayLine
@@ -1167,16 +1607,11 @@
         };
 
         clearTimeout(delayDebounce);
-        if (immediate) {
-          send();
-        } else {
-          delayDebounce = setTimeout(send, 20);
-        }
+        if (immediate) send();
+        else delayDebounce = setTimeout(send, 20);
       }
 
-      delaySlider.addEventListener("input", () => {
-        setMasterDelay(parseInt(delaySlider.value, 10));
-      });
+      delaySlider.addEventListener("input", () => setMasterDelay(parseInt(delaySlider.value, 10)));
       delayInput.addEventListener("change", () => {
         const v = parseInt(delayInput.value, 10);
         setMasterDelay(Number.isFinite(v) ? v : 0, null, true);
@@ -1185,23 +1620,16 @@
 
       document.querySelectorAll("[data-nudge]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const delta = parseInt(btn.getAttribute("data-nudge"), 10);
-          setMasterDelay(targetDelayMs + delta, null, true);
+          setMasterDelay(targetDelayMs + parseInt(btn.getAttribute("data-nudge"), 10), null, true);
         });
       });
 
       presetRow.querySelectorAll("[data-preset]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const ms = parseInt(btn.getAttribute("data-preset"), 10);
-          setMasterDelay(ms, null, true);
-        });
+        btn.addEventListener("click", () => setMasterDelay(parseInt(btn.getAttribute("data-preset"), 10), null, true));
       });
 
       glideGroup.querySelectorAll("[data-speed]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const speed = btn.getAttribute("data-speed");
-          setMasterDelay(targetDelayMs, speed, true);
-        });
+        btn.addEventListener("click", () => setMasterDelay(targetDelayMs, btn.getAttribute("data-speed"), true));
       });
 
       // Gain & Mute
@@ -1230,7 +1658,6 @@
       syncDelaySlider.addEventListener("input", () => {
         const ms = parseInt(syncDelaySlider.value, 10);
         syncDelayLabel.textContent = `${ms} ms`;
-        syncDelaySummary.textContent = `${ms} ms`;
         clearTimeout(syncDebounce);
         syncDebounce = setTimeout(() => {
           apiFetch("/api/admin/sync-delay", {
@@ -1244,10 +1671,11 @@
         }, 60);
       });
 
-      // Broadcast Start/Stop
+      // Broadcast Start/Stop (Button-to-Progress morph)
       async function toggleBroadcast() {
         showError("");
-        toggleBroadcastBtn.disabled = true;
+        toggleBroadcastBtn.classList.add("busy");
+        broadcastBtnLabel.textContent = currentStatus.live ? "Restoring speakers…" : "Arming audio engine…";
         try {
           if (currentStatus.live) {
             const res = await apiFetch("/api/admin/stop", { method: "POST" });
@@ -1272,7 +1700,8 @@
         } catch (err) {
           showError(err.message);
         } finally {
-          toggleBroadcastBtn.disabled = false;
+          toggleBroadcastBtn.classList.remove("busy");
+          broadcastBtnLabel.textContent = currentStatus.live ? "Stop broadcast" : "Start broadcast";
         }
       }
 
@@ -1292,25 +1721,12 @@
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).catch(() => {});
         }
-        btn.textContent = "Copied!";
+        btn.textContent = "Copied";
         setTimeout(() => { btn.textContent = defaultLabel; }, 1200);
       }
 
-      copyUrlBtn.addEventListener("click", () =>
-        copyWithFeedback(listenerUrlEl.textContent, copyUrlBtn, "Copy")
-      );
-      copyFwBtn.addEventListener("click", () =>
-        copyWithFeedback(fwCmdEl.textContent, copyFwBtn, "Copy Firewall Command")
-      );
-
-      phoneGrid.addEventListener("click", async (ev) => {
-        const btn = ev.target.closest("[data-kick]");
-        if (!btn) return;
-        btn.disabled = true;
-        await apiFetch(`/api/admin/kick/${encodeURIComponent(btn.getAttribute("data-kick"))}`, {
-          method: "POST",
-        });
-      });
+      copyUrlBtn.addEventListener("click", () => copyWithFeedback(listenerUrlEl.textContent, copyUrlBtn, "Copy"));
+      copyFwBtn.addEventListener("click", () => copyWithFeedback(fwCmdEl.textContent, copyFwBtn, "Copy command"));
 
       async function loadState() {
         showError("");
@@ -1326,16 +1742,12 @@
             const tag = d.is_virtual_sink ? " [Virtual]" : "";
             return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${tag}</option>`;
           }).join("");
-          if (data.preferred_virtual_sink_id) {
-            virtualSinkSelect.value = data.preferred_virtual_sink_id;
-          }
-          if (!sinks.length && !data.status.live) {
-            silentToggle.checked = false;
-          }
+          if (data.preferred_virtual_sink_id) virtualSinkSelect.value = data.preferred_virtual_sink_id;
+          if (!sinks.length && !data.status.live) silentToggle.checked = false;
 
           deviceSelect.innerHTML = data.devices.map((d) => {
             const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
-            const def = d.is_default ? " ★ Default" : "";
+            const def = d.is_default ? " (Default)" : "";
             return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
           }).join("");
           const defaultRender = data.devices.find((d) => d.kind === "render" && d.is_default);
@@ -1351,11 +1763,13 @@
           listenerUrlEl.textContent = data.listener_url;
           fwCmdEl.textContent = data.firewall_command;
 
+          stateLoaded = true;
           updateSilentVisibility();
           applyStatus(data.status);
           applyCloseModeUI(true);
           renderClients(data.clients || []);
         } catch (err) {
+          stateLoaded = true;
           showError(`Failed to load studio state: ${err.message}`);
         }
       }
@@ -1377,24 +1791,15 @@
               vizLevels.inRms = msg.input_rms || 0;
 
               if (Array.isArray(msg.spectrum)) {
-                for (let i = 0; i < BANDS; i++) {
-                  targetSpec[i] = (msg.spectrum[i] || 0) / 255;
-                }
+                for (let i = 0; i < BANDS; i++) targetSpec[i] = (msg.spectrum[i] || 0) / 255;
               }
               if (Array.isArray(msg.waveform) && msg.waveform.length === 64) {
                 waveSamples = msg.waveform;
               }
-              if (typeof msg.current_delay_ms === "number") {
-                animCurrentDelayMs = msg.current_delay_ms;
-              }
-              if (typeof msg.target_delay_ms === "number") {
-                targetDelayMs = msg.target_delay_ms;
-              }
-              if (typeof msg.tape_rate === "number") {
-                liveTapeRate = msg.tape_rate;
-              }
+              if (typeof msg.current_delay_ms === "number") animCurrentDelayMs = msg.current_delay_ms;
+              if (typeof msg.target_delay_ms === "number") targetDelayMs = msg.target_delay_ms;
+              if (typeof msg.tape_rate === "number") liveTapeRate = msg.tape_rate;
 
-              // Spawn traveling delay-wave pulse on pre-delay musical beats / transients
               const now = performance.now();
               const deltaIn = vizLevels.inRms - prevInputRms;
               if (
@@ -1402,17 +1807,15 @@
                 ((vizLevels.inRms > 0.06 && deltaIn > 0.025 && now - lastPulseSpawnMs > 130) ||
                   (vizLevels.inRms > 0.14 && now - lastPulseSpawnMs > 340))
               ) {
-                const travelMs = Math.max(180, animCurrentDelayMs);
                 wavePulses.push({
                   bornMs: now,
-                  travelMs,
+                  travelMs: Math.max(180, animCurrentDelayMs),
                   strength: Math.min(1.0, 0.35 + vizLevels.inRms * 2.1),
                 });
                 if (wavePulses.length > 28) wavePulses.shift();
                 lastPulseSpawnMs = now;
               }
               prevInputRms = vizLevels.inRms;
-
               updateRateBadge(liveTapeRate, animCurrentDelayMs, targetDelayMs);
             } else if (msg.type === "status") {
               applyStatus(msg);
@@ -1441,7 +1844,7 @@
       }
 
       // ============================================================
-      // 60FPS ANIMATION LOOP (Auto-pauses to 0% GPU when hidden)
+      // 60FPS HARDWARE OSCILLOSCOPE & TAPE TRANSPORT ANIMATION LOOP
       // ============================================================
       function drawVisualizer(dtSec) {
         const { w, h, dpr } = resizeCanvas(vizCanvas);
@@ -1450,18 +1853,17 @@
         ctx.scale(dpr, dpr);
         ctx.clearRect(0, 0, w, h);
 
-        // Subtle studio grid lines
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
+        // Fine oscilloscope graticule
+        ctx.strokeStyle = "rgba(243, 241, 236, 0.055)";
         ctx.lineWidth = 1;
         for (let i = 1; i <= 3; i++) {
-          const y = (h / 4) * i;
+          const y = Math.round((h / 4) * i) + 0.5;
           ctx.beginPath();
           ctx.moveTo(0, y);
           ctx.lineTo(w, y);
           ctx.stroke();
         }
 
-        // Smooth spectrum bars & gravity peak-hold physics
         let bassSum = 0;
         for (let i = 0; i < BANDS; i++) {
           const tgt = currentStatus.live ? targetSpec[i] : 0;
@@ -1479,37 +1881,32 @@
         }
         smoothBass += (bassSum / 6 - smoothBass) * Math.min(1, dtSec * 14);
 
-        // Subtle bass-reactive white border pulse on connected phone cards
-        if (currentStatus.live && currentClients.length > 0) {
-          const highlight = smoothBass > 0.25 ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.28)";
-          document.querySelectorAll("[data-phone-card]").forEach((el) => {
-            el.style.borderColor = highlight;
-          });
-        }
+        // Liquid sync droplet pulse in Connected Monitors header
+        const dropScale = currentStatus.live ? 1 + smoothBass * 0.55 : 1;
+        liquidDrop.style.transform = `scale(${dropScale.toFixed(2)})`;
 
-        // 1. Spectrum Bars (monochrome gray & white levels)
+        // 1. Spectrum Bars (Optical white -> Braun Orange peak energy)
         if (vizMode === "both" || vizMode === "spectrum") {
-          const padX = 12;
+          const padX = 14;
           const usableW = w - padX * 2;
-          const gap = 3;
+          const gap = 3.5;
           const barW = Math.max(3, (usableW - gap * (BANDS - 1)) / BANDS);
-          const maxH = h - 22;
+          const maxH = h - 24;
 
           for (let i = 0; i < BANDS; i++) {
             const x = padX + i * (barW + gap);
             const val = smoothSpec[i];
             const barH = Math.max(2, val * maxH);
-            const y = h - 8 - barH;
+            const y = h - 10 - barH;
 
-            ctx.fillStyle = val > 0.82 ? "#ffffff" : val > 0.55 ? "#d4d4d8" : "#71717a";
+            ctx.fillStyle = val > 0.78 ? "#F56322" : val > 0.48 ? "#F3F1EC" : "#4A4F5B";
             ctx.beginPath();
-            ctx.roundRect(x, y, barW, barH, [2, 2, 0, 0]);
+            ctx.roundRect(x, y, barW, barH, [3, 3, 1, 1]);
             ctx.fill();
 
-            // Floating Peak Cap
-            if (peakCaps[i] > 0.02) {
-              const py = h - 8 - peakCaps[i] * maxH;
-              ctx.fillStyle = "#ffffff";
+            if (peakCaps[i] > 0.025) {
+              const py = h - 10 - peakCaps[i] * maxH;
+              ctx.fillStyle = peakCaps[i] > 0.72 ? "#F56322" : "#F3F1EC";
               ctx.fillRect(x, py - 2, barW, 2);
             }
           }
@@ -1522,13 +1919,12 @@
             smoothWave[i] += (tgt - smoothWave[i]) * Math.min(1, dtSec * 22);
           }
 
-          const midY = vizMode === "wave" ? h * 0.5 : h * 0.34;
-          const amp = vizMode === "wave" ? h * 0.42 : h * 0.24;
+          const midY = vizMode === "wave" ? h * 0.5 : h * 0.32;
+          const amp = vizMode === "wave" ? h * 0.42 : h * 0.22;
 
           ctx.save();
           ctx.lineWidth = 2;
-          ctx.strokeStyle = currentStatus.live ? "#ffffff" : "#52525b";
-
+          ctx.strokeStyle = currentStatus.live ? "#F3F1EC" : "#343844";
           ctx.beginPath();
           for (let i = 0; i < 64; i++) {
             const x = (i / 63) * w;
@@ -1540,7 +1936,7 @@
           ctx.restore();
         }
 
-        // Update stereo VU bars smoothly
+        // Smooth Stereo VU meters
         const lPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.lRms : 0, 0.55) * 100);
         const rPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.rRms : 0, 0.55) * 100);
         const lpPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.lPeak : 0, 0.55) * 100);
@@ -1549,8 +1945,8 @@
         vuR.style.width = `${rPct.toFixed(1)}%`;
         peakL.style.left = `${lpPct.toFixed(1)}%`;
         peakR.style.left = `${rpPct.toFixed(1)}%`;
-        peakL.style.opacity = lpPct > 2 ? "0.9" : "0";
-        peakR.style.opacity = rpPct > 2 ? "0.9" : "0";
+        peakL.style.opacity = lpPct > 2 ? "0.95" : "0";
+        peakR.style.opacity = rpPct > 2 ? "0.95" : "0";
 
         ctx.restore();
       }
@@ -1562,14 +1958,13 @@
 
         ctx.beginPath();
         ctx.arc(0, 0, r, 0, Math.PI * 2);
-        ctx.fillStyle = "#0d0d0f";
+        ctx.fillStyle = "#111317";
         ctx.fill();
         ctx.lineWidth = 1.6;
-        ctx.strokeStyle = isGliding ? "#ffffff" : "#a1a1aa";
+        ctx.strokeStyle = isGliding ? "#E8A631" : "rgba(243, 241, 236, 0.42)";
         ctx.stroke();
 
-        // 3 analog reel spokes
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.72)";
+        ctx.strokeStyle = "rgba(243, 241, 236, 0.72)";
         ctx.lineWidth = 2;
         for (let k = 0; k < 3; k++) {
           const a = (k * Math.PI * 2) / 3;
@@ -1581,7 +1976,7 @@
 
         ctx.beginPath();
         ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = "#ffffff";
+        ctx.fillStyle = isGliding ? "#E8A631" : "#F56322";
         ctx.fill();
         ctx.restore();
       }
@@ -1597,45 +1992,39 @@
           currentStatus.live &&
           (Math.abs(targetDelayMs - animCurrentDelayMs) > 1.2 || Math.abs(liveTapeRate - 1.0) > 0.01);
 
-        // Advance analog tape reel rotation proportional to live varispeed rate
-        if (currentStatus.live) {
-          reelAngle += dtSec * 3.2 * liveTapeRate;
-        }
+        if (currentStatus.live) reelAngle += dtSec * 3.2 * liveTapeRate;
 
-        // Top section: Analog Tape Reels + Glide Scale Bar (0 .. 5,000 ms)
-        const padX = 52;
+        const padX = 54;
         const trackW = Math.max(80, w - padX * 2);
         const trackY = 46;
 
-        // Twin reels flanking the upper delay bar
-        drawTapeReel(ctx, 26, trackY, 15, reelAngle, isGliding);
-        drawTapeReel(ctx, w - 26, trackY, 15, reelAngle * 0.92, isGliding);
+        drawTapeReel(ctx, 27, trackY, 15, reelAngle, isGliding);
+        drawTapeReel(ctx, w - 27, trackY, 15, reelAngle * 0.92, isGliding);
 
-        // Tape track rail (monochrome)
-        ctx.lineCap = "butt";
+        // Recessed tape rail
+        ctx.lineCap = "round";
         ctx.lineWidth = 5;
-        ctx.strokeStyle = "#27272a";
+        ctx.strokeStyle = "#1B1E25";
         ctx.beginPath();
         ctx.moveTo(padX, trackY);
         ctx.lineTo(padX + trackW, trackY);
         ctx.stroke();
 
-        // Active delay fill bar (neutral white/gray)
         const curFrac = Math.max(0, Math.min(1, animCurrentDelayMs / 5000));
         const tgtFrac = Math.max(0, Math.min(1, targetDelayMs / 5000));
         const curX = padX + curFrac * trackW;
         const tgtX = padX + tgtFrac * trackW;
 
-        ctx.strokeStyle = isGliding ? "#ffffff" : "#d4d4d8";
+        ctx.strokeStyle = isGliding ? "#E8A631" : "#F56322";
         ctx.beginPath();
         ctx.moveTo(padX, trackY);
         ctx.lineTo(curX, trackY);
         ctx.stroke();
 
-        // Target pin (dashed marker)
+        // Target pin
         ctx.save();
         ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = "#a1a1aa";
+        ctx.strokeStyle = "#848A96";
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.moveTo(tgtX, trackY - 13);
@@ -1643,38 +2032,34 @@
         ctx.stroke();
         ctx.restore();
 
-        // Gliding Playhead Marker
-        ctx.save();
-        ctx.fillStyle = "#ffffff";
+        // Playhead block
+        ctx.fillStyle = "#F3F1EC";
         ctx.beginPath();
-        ctx.roundRect(curX - 4.5, trackY - 9, 9, 18, 2);
+        ctx.roundRect(curX - 4.5, trackY - 9, 9, 18, 3);
         ctx.fill();
-        ctx.restore();
 
-        // Scale labels
-        ctx.fillStyle = "#a1a1aa";
-        ctx.font = "600 10px 'Segoe UI', sans-serif";
+        // Scale legends
+        ctx.fillStyle = "#7D8390";
+        ctx.font = "600 10px ui-monospace, Consolas, monospace";
         ctx.textAlign = "center";
         for (const sec of [0, 1, 2, 3, 4, 5]) {
           const sx = padX + (sec / 5) * trackW;
-          ctx.fillText(sec === 0 ? "0 ms" : `${sec}s`, sx, trackY - 17);
+          ctx.fillText(sec === 0 ? "0" : `${sec}s`, sx, trackY - 17);
         }
 
-        // Bottom section: Live Wave-Travel Propagation (Laptop ---> Phones)
+        // Wave-travel propagation conduit
         const waveY = 108;
-        const leftX = 56;
-        const rightX = w - 56;
+        const leftX = 58;
+        const rightX = w - 58;
         const span = Math.max(60, rightX - leftX);
 
-        // Propagation conduit
         ctx.lineWidth = 1.5;
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+        ctx.strokeStyle = "rgba(243, 241, 236, 0.16)";
         ctx.beginPath();
         ctx.moveTo(leftX + 18, waveY);
         ctx.lineTo(rightX - 18, waveY);
         ctx.stroke();
 
-        // Traveling wave pulses spawned by pre-delay laptop beats
         wavePulses = wavePulses.filter((p) => now - p.bornMs <= p.travelMs + 60);
         for (const p of wavePulses) {
           const prog = Math.min(1, (now - p.bornMs) / p.travelMs);
@@ -1682,74 +2067,59 @@
           const alpha = Math.sin(prog * Math.PI) * 0.95;
           const r = 4 + p.strength * 7;
 
-          ctx.save();
           ctx.beginPath();
           ctx.arc(px, waveY, r, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.25).toFixed(2)})`;
+          ctx.fillStyle = `rgba(245, 99, 34, ${(alpha * 0.28).toFixed(2)})`;
           ctx.fill();
           ctx.beginPath();
           ctx.arc(px, waveY, 3, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
+          ctx.fillStyle = `rgba(243, 241, 236, ${alpha.toFixed(2)})`;
           ctx.fill();
-          ctx.restore();
         }
 
-        // Left Node: Laptop Input (black/gray with white boundary)
+        // Laptop Node
         const inGlow = currentStatus.live ? Math.min(1, vizLevels.inRms * 3.5) : 0;
-        ctx.save();
         const lSize = 26 + inGlow * 4;
         ctx.beginPath();
-        ctx.roundRect(leftX - lSize / 2, waveY - lSize / 2, lSize, lSize, 4);
-        ctx.fillStyle = inGlow > 0.2 ? "#27272a" : "#0e0e10";
+        ctx.roundRect(leftX - lSize / 2, waveY - lSize / 2, lSize, lSize, 7);
+        ctx.fillStyle = inGlow > 0.2 ? "rgba(245, 99, 34, 0.22)" : "#111317";
         ctx.fill();
         ctx.lineWidth = 1.5;
-        ctx.strokeStyle = "#ffffff";
+        ctx.strokeStyle = currentStatus.live ? "#F56322" : "rgba(243, 241, 236, 0.35)";
         ctx.stroke();
-        ctx.fillStyle = "#f4f4f5";
-        ctx.font = "700 10px 'Segoe UI', sans-serif";
+        ctx.fillStyle = "#B4B8C2";
+        ctx.font = "600 10px 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText("LAPTOP", leftX, waveY + 29);
-        ctx.restore();
+        ctx.fillText("Host", leftX, waveY + 29);
 
-        // Right Node: Phones Output (black/gray with white boundary)
+        // Monitors Node
         const outEnergy = Math.max(vizLevels.lRms, vizLevels.rRms);
         const outGlow = currentStatus.live ? Math.min(1, outEnergy * 3.5) : 0;
-        ctx.save();
         const rSize = 26 + outGlow * 4;
         ctx.beginPath();
-        ctx.roundRect(rightX - rSize / 2, waveY - rSize / 2, rSize, rSize, 4);
-        ctx.fillStyle = outGlow > 0.2 ? "#3f3f46" : "#0e0e10";
+        ctx.roundRect(rightX - rSize / 2, waveY - rSize / 2, rSize, rSize, 7);
+        ctx.fillStyle = outGlow > 0.2 ? "rgba(245, 99, 34, 0.22)" : "#111317";
         ctx.fill();
         ctx.lineWidth = 1.5;
-        ctx.strokeStyle = "#ffffff";
+        ctx.strokeStyle = currentClients.length > 0 && currentStatus.live ? "#F56322" : "rgba(243, 241, 236, 0.35)";
         ctx.stroke();
-        ctx.fillStyle = "#f4f4f5";
-        ctx.font = "700 10px 'Segoe UI', sans-serif";
-        ctx.textAlign = "center";
-        ctx.fillText(`PHONES (${currentClients.length})`, rightX, waveY + 29);
-        ctx.restore();
+        ctx.fillStyle = "#B4B8C2";
+        ctx.fillText(`Monitors (${currentClients.length})`, rightX, waveY + 29);
 
-        // Center live travel caption
-        ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+        ctx.fillStyle = "#7D8390";
         ctx.font = "600 11px ui-monospace, Consolas, monospace";
-        ctx.textAlign = "center";
-        const caption =
-          animCurrentDelayMs < 0.5
-            ? "Direct Pass-Through (0 ms added delay)"
-            : `Audio Delay Travel: ${animCurrentDelayMs.toFixed(0)} ms`;
-        ctx.fillText(caption, w / 2, waveY - 16);
+        const caption = animCurrentDelayMs < 0.5
+          ? "Direct pass-through (0 ms)"
+          : `Delay propagation ${animCurrentDelayMs.toFixed(0)} ms`;
+        ctx.fillText(caption, w / 2, waveY - 15);
 
         ctx.restore();
       }
 
       function animLoop(now) {
-        if (document.hidden) {
-          rafId = null;
-          return;
-        }
+        if (document.hidden) { rafId = null; return; }
         const dtSec = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
         lastFrameTime = now;
-
         drawVisualizer(dtSec);
         drawTapeDelayVisualizer(now, dtSec);
         rafId = requestAnimationFrame(animLoop);
@@ -1762,24 +2132,30 @@
         }
       }
 
-      // Smart Idle: halt GPU animation frames when hidden to tray
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
-          if (rafId) {
-            cancelAnimationFrame(rafId);
-            rafId = null;
-          }
+          if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
         } else {
           startAnimLoop();
         }
       });
 
-      // Keep phone durations ticking every second
+      window.addEventListener("resize", () => {
+        syncGlidePill(vizSeg);
+        syncGlidePill(glideGroup);
+        syncGlidePill(presetRow);
+      });
+
       setInterval(() => {
         if (currentClients.length && !document.hidden) renderClients(currentClients);
       }, 1000);
 
       applyCloseModeUI(false);
+      requestAnimationFrame(() => {
+        syncGlidePill(vizSeg);
+        syncGlidePill(glideGroup);
+        syncGlidePill(presetRow);
+      });
       loadState();
       connectAdminWs();
       startAnimLoop();

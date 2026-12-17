@@ -3,253 +3,414 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="theme-color" content="#000000" />
+  <meta name="theme-color" content="#08090B" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <title>LAN Audio Cast — Synced Listener</title>
+  <title>LAN Audio Cast — Synced Receiver</title>
   <style>
     :root {
-      --bg: #000000;
-      --card: #0e0e10;
-      --well: #060607;
-      --card-border: rgba(255, 255, 255, 0.28);
-      --border-hi: rgba(255, 255, 255, 0.75);
-      --text: #f4f4f5;
-      --muted: #9ca3af;
-      --accent: #ffffff;
+      --chassis: #08090B;
+      --plate: #111317;
+      --plate-hi: #171A20;
+      --well: #050608;
+      --control: #1B1E25;
+      --hairline: rgba(255, 255, 255, 0.09);
+      --hairline-strong: rgba(255, 255, 255, 0.22);
+      --ink: #F3F1EC;
+      --ink-secondary: #B4B8C2;
+      --ink-muted: #7D8390;
+      --signal: #F56322;
+      --signal-dim: rgba(245, 99, 34, 0.16);
+      --tungsten: #E8A631;
+      --spring: cubic-bezier(0.22, 1.28, 0.36, 1);
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
+
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
     body {
       margin: 0;
       min-height: 100dvh;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: var(--bg);
-      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--chassis);
+      color: var(--ink);
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 18px;
+      padding: 16px;
+      -webkit-font-smoothing: antialiased;
     }
+
     .shell {
       width: 100%;
       max-width: 420px;
-      background: var(--card);
-      border: 1px solid var(--card-border);
-      border-radius: 6px;
-      padding: 20px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
+
+    /* Header */
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 18px;
+      padding: 2px 2px;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
-      font-weight: 700;
+      gap: 9px;
+      font-weight: 650;
       font-size: 1rem;
-      letter-spacing: 0.01em;
+      letter-spacing: -0.015em;
     }
     .brand-dot {
       width: 9px;
       height: 9px;
-      border-radius: 2px;
-      background: #52525b;
-      transition: background 0.2s;
+      border-radius: 50%;
+      background: var(--ink-muted);
+      transition: background 0.22s, box-shadow 0.22s;
     }
-    .brand-dot.live { background: #ffffff; }
-    .brand-dot.wait { background: #a1a1aa; }
-    .brand-dot.err { background: #71717a; }
-    .pill {
-      font-size: 0.74rem;
-      font-weight: 700;
-      padding: 4px 9px;
-      border-radius: 4px;
-      background: #141416;
-      border: 1px solid var(--card-border);
-      color: var(--muted);
-    }
-    .pill.live { background: #ffffff; border-color: #ffffff; color: #000000; }
-    .pill.wait { background: #18181b; border-color: rgba(255,255,255,0.45); color: #e4e4e7; }
+    .brand-dot.live { background: var(--signal); box-shadow: 0 0 10px var(--signal); }
+    .brand-dot.wait { background: var(--tungsten); }
+    .brand-dot.err { background: var(--ink-muted); }
 
+    .pill {
+      font-size: 0.72rem;
+      font-weight: 650;
+      font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--plate);
+      border: 1px solid var(--hairline-strong);
+      color: var(--ink-secondary);
+      transition: all 0.22s var(--ease);
+    }
+    .pill.live {
+      background: var(--signal-dim);
+      border-color: var(--signal);
+      color: var(--ink);
+    }
+    .pill.wait {
+      background: rgba(232, 166, 49, 0.14);
+      border-color: var(--tungsten);
+      color: var(--tungsten);
+    }
+
+    /* Hero Liquid Sync Lock Orb + Button-to-Progress Actuator */
+    .hero-stage {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 6px 0 4px;
+    }
+    .orb-wrap {
+      position: relative;
+      width: 224px;
+      height: 224px;
+      display: grid;
+      place-items: center;
+    }
+    #orbCanvas {
+      position: absolute;
+      inset: 0;
+      width: 224px;
+      height: 224px;
+      pointer-events: none;
+    }
+    .play-btn {
+      position: relative;
+      z-index: 2;
+      width: 152px;
+      height: 58px;
+      border-radius: 999px;
+      border: 1.5px solid var(--ink);
+      background: var(--ink);
+      color: var(--chassis);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      font-weight: 700;
+      font-size: 0.98rem;
+      transition: width 0.3s var(--spring), background 0.2s, color 0.2s, border-color 0.2s, transform 0.14s var(--spring);
+    }
+    .play-btn:active { transform: scale(0.94); }
+    .play-btn.playing {
+      width: 132px;
+      background: var(--plate-hi);
+      color: var(--ink);
+      border-color: var(--signal);
+    }
+    .play-btn.locking {
+      width: 142px;
+      background: var(--plate-hi);
+      color: var(--tungsten);
+      border-color: var(--tungsten);
+    }
+    .play-icon { font-size: 1.05rem; line-height: 1; }
+    .play-btn.playing .play-icon { color: var(--signal); }
+
+    .status-msg {
+      margin-top: 6px;
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+      text-align: center;
+      min-height: 20px;
+    }
+
+    /* Tap Pill Glide Mode Switcher */
     .mode-switch {
+      position: relative;
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 4px;
       background: var(--well);
       padding: 4px;
-      border-radius: 5px;
-      border: 1px solid var(--card-border);
-      margin-bottom: 18px;
+      border-radius: 14px;
+      border: 1px solid var(--hairline);
+    }
+    .mode-pill {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 0;
+      width: 0;
+      border-radius: 10px;
+      background: var(--ink);
+      transition: transform 0.32s var(--spring), width 0.32s var(--spring);
+      pointer-events: none;
+      z-index: 0;
     }
     .mode-btn {
+      position: relative;
+      z-index: 1;
       border: none;
       background: transparent;
-      color: var(--muted);
-      padding: 9px 8px;
-      border-radius: 3px;
+      color: var(--ink-muted);
+      padding: 10px 8px;
+      border-radius: 10px;
       cursor: pointer;
       text-align: center;
-      transition: background 0.16s, color 0.16s;
+      transition: color 0.18s;
     }
-    .mode-btn strong { display: block; font-size: 0.86rem; color: inherit; }
-    .mode-btn span { display: block; font-size: 0.71rem; margin-top: 2px; opacity: 0.82; }
-    .mode-btn.active {
-      background: #ffffff;
-      color: #000000;
-    }
-    .mode-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .mode-btn strong { display: block; font-size: 0.84rem; font-weight: 650; color: inherit; }
+    .mode-btn span { display: block; font-size: 0.69rem; margin-top: 2px; opacity: 0.78; }
+    .mode-btn.active { color: var(--chassis); }
+    .mode-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
-    .play-area {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      margin: 10px 0 18px;
-    }
-    .play-btn {
-      width: 100%;
-      height: 74px;
-      border-radius: 5px;
-      border: 1px solid #ffffff;
-      background: #f4f4f5;
-      color: #000000;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 12px;
-      font-weight: 700;
-      font-size: 1.05rem;
-      transition: transform 0.12s ease, background 0.16s ease, color 0.16s ease;
-    }
-    .play-btn:active { transform: scale(0.98); }
-    .play-btn.playing {
-      background: #141416;
-      color: #ffffff;
-      border: 1.5px solid #ffffff;
-    }
-    .play-icon { font-size: 1.45rem; line-height: 1; }
-    .status-msg {
-      margin-top: 12px;
-      font-size: 0.84rem;
-      color: var(--muted);
-      text-align: center;
-      min-height: 20px;
-    }
-
-    .panel {
-      background: var(--well);
-      border: 1px solid var(--card-border);
-      border-radius: 5px;
-      padding: 13px 14px;
-      margin-top: 10px;
+    /* Hardware Plate */
+    .plate {
+      background: var(--plate);
+      border: 1px solid var(--hairline);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      border-radius: 16px;
+      padding: 15px 16px;
     }
     .control-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 8px;
-      font-size: 0.83rem;
+      margin-bottom: 10px;
+      font-size: 0.84rem;
+      font-weight: 500;
     }
-    .control-row:last-child { margin-bottom: 0; }
-    .val { font-variant-numeric: tabular-nums; color: #ffffff; font-weight: 600; }
-    .val.good { color: #ffffff; }
-    .val.warn { color: #a1a1aa; }
-    input[type="range"] {
+    .val {
+      font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      font-weight: 650;
+      font-size: 0.82rem;
+    }
+    .val.good { color: var(--signal); }
+    .val.warn { color: var(--tungsten); }
+
+    /* Velocity Tilt Fader */
+    .fader-shell {
+      position: relative;
       width: 100%;
-      accent-color: #ffffff;
-      cursor: pointer;
+      height: 30px;
+      display: flex;
+      align-items: center;
     }
+    .fader-track {
+      position: relative;
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--well);
+      border: 1px solid var(--hairline);
+      overflow: hidden;
+    }
+    .fader-fill {
+      position: absolute;
+      top: 0; bottom: 0; left: 0;
+      width: 100%;
+      background: var(--ink);
+      border-radius: 999px;
+    }
+    .fader-fill.signal { background: var(--signal); }
+    .fader-thumb {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 18px;
+      height: 24px;
+      margin-left: -9px;
+      margin-top: -12px;
+      border-radius: 6px;
+      background: var(--ink);
+      border: 1px solid var(--chassis);
+      pointer-events: none;
+      display: grid;
+      place-items: center;
+      transition: transform 0.24s var(--spring);
+    }
+    .fader-thumb::after {
+      content: "";
+      width: 2px;
+      height: 10px;
+      background: rgba(8, 9, 11, 0.65);
+    }
+    .fader-input {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      opacity: 0;
+      cursor: pointer;
+      z-index: 2;
+    }
+
     .chip-btn {
-      border: 1px solid var(--card-border);
-      background: #18181b;
-      color: var(--text);
-      border-radius: 4px;
-      padding: 4px 10px;
-      font-size: 0.75rem;
+      border: 1px solid var(--hairline-strong);
+      background: var(--control);
+      color: var(--ink-secondary);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.74rem;
       font-weight: 600;
       cursor: pointer;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
     }
-    .chip-btn.muted { background: #ffffff; border-color: #ffffff; color: #000000; }
+    .chip-btn.muted {
+      background: var(--signal);
+      border-color: var(--signal);
+      color: var(--chassis);
+    }
+
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px solid rgba(255, 255, 255, 0.18);
+      margin-top: 12px;
+      padding: 11px 10px;
+      border-radius: 10px;
+      background: var(--well);
+      border: 1px solid var(--hairline);
       text-align: center;
     }
-    .metric-label { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .metric-value { font-size: 0.85rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-    .hint {
-      margin-top: 14px;
+    .metric-label { font-size: 0.68rem; color: var(--ink-muted); }
+    .metric-value {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.84rem;
+      font-weight: 650;
+      margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-value.good { color: var(--signal); }
+    .metric-value.warn { color: var(--tungsten); }
+
+    .native-tip {
+      background: var(--plate);
+      border: 1px solid var(--hairline);
+      border-radius: 12px;
+      padding: 11px 13px;
       font-size: 0.74rem;
-      color: var(--muted);
+      color: var(--ink-muted);
       line-height: 1.45;
       text-align: center;
     }
-    .hidden { display: none; }
+    .native-tip strong { color: var(--ink-secondary); font-weight: 600; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <main class="shell">
-    <div class="header">
+    <header class="header">
       <div class="brand">
         <span id="statusDot" class="brand-dot"></span>
         <span>LAN Audio Cast</span>
       </div>
-      <span id="statusPill" class="pill">Ready</span>
-    </div>
+      <span id="statusPill" class="pill">Standby</span>
+    </header>
 
-    <div class="mode-switch" role="tablist" aria-label="Streaming Mode">
+    <!-- Hero Liquid Sync Lock Orb + Button-to-Progress -->
+    <section class="hero-stage">
+      <div class="orb-wrap">
+        <canvas id="orbCanvas"></canvas>
+        <button id="playBtn" class="play-btn" type="button" aria-label="Listen or Stop">
+          <span id="playIcon" class="play-icon">&#9654;</span>
+          <span id="playLabel">Listen</span>
+        </button>
+      </div>
+      <div id="statusMsg" class="status-msg">Tap Listen to lock onto laptop audio</div>
+    </section>
+
+    <!-- Tap Pill Glide Switcher -->
+    <div id="modeSwitch" class="mode-switch" role="tablist" aria-label="Streaming Mode">
+      <div id="modePill" class="mode-pill"></div>
       <button id="btnSync" class="mode-btn active" type="button">
-        <strong>Synced Mode</strong>
-        <span>All phones in lockstep</span>
+        <strong>Synced mode</strong>
+        <span>NTP clock lock</span>
       </button>
       <button id="btnPocket" class="mode-btn" type="button">
-        <strong>MP3 Radio</strong>
+        <strong>MP3 radio</strong>
         <span>Unsynced fallback</span>
       </button>
     </div>
 
-    <section class="play-area">
-      <button id="playBtn" class="play-btn" type="button" aria-label="Play or Stop">
-        <span id="playIcon" class="play-icon">&#9654;</span>
-        <span id="playLabel">Listen</span>
-      </button>
-      <div id="statusMsg" class="status-msg">Tap Listen to sync with laptop audio</div>
-    </section>
-
-    <section class="panel">
+    <!-- Volume Control Plate -->
+    <section class="plate">
       <div class="control-row">
-        <span>Phone Volume</span>
+        <span>Phone volume</span>
         <div style="display:flex;align-items:center;gap:8px;">
           <span id="volVal" class="val">100%</span>
           <button id="muteBtn" class="chip-btn" type="button">Mute</button>
         </div>
       </div>
-      <input id="volSlider" type="range" min="0" max="100" value="100" />
+      <div class="fader-shell">
+        <div class="fader-track"><div id="volFill" class="fader-fill"></div></div>
+        <div id="volThumb" class="fader-thumb"></div>
+        <input id="volSlider" class="fader-input" type="range" min="0" max="100" value="100" />
+      </div>
     </section>
 
-    <section id="syncPanel" class="panel">
+    <!-- Fine-Tune & Sync Telemetry Plate -->
+    <section id="syncPanel" class="plate">
       <div class="control-row">
-        <span>Speaker Fine-Tune</span>
+        <span>Speaker fine-tune</span>
         <div style="display:flex;align-items:center;gap:8px;">
           <span id="offsetVal" class="val">0 ms</span>
           <button id="resetOffsetBtn" class="chip-btn" type="button">Reset</button>
         </div>
       </div>
-      <input id="offsetSlider" type="range" min="-150" max="150" step="1" value="0" />
-      <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--muted);margin-top:2px;">
-        <span>-150 ms (Earlier / Bluetooth)</span>
-        <span>+150 ms (Later)</span>
+      <div class="fader-shell">
+        <div class="fader-track"><div id="offsetFill" class="fader-fill signal"></div></div>
+        <div id="offsetThumb" class="fader-thumb"></div>
+        <input id="offsetSlider" class="fader-input" type="range" min="-150" max="150" step="1" value="0" />
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--ink-muted);margin-top:4px;">
+        <span>-150 ms earlier (Bluetooth)</span>
+        <span>+150 ms later</span>
       </div>
       <div class="metrics-grid">
         <div>
-          <div class="metric-label">Sync Error</div>
+          <div class="metric-label">Phase error</div>
           <div id="syncErrVal" class="metric-value">--</div>
         </div>
         <div>
@@ -257,15 +418,15 @@
           <div id="rttVal" class="metric-value">--</div>
         </div>
         <div>
-          <div class="metric-label">Sync Delay</div>
+          <div class="metric-label">Sync buffer</div>
           <div id="delayVal" class="metric-value">280 ms</div>
         </div>
       </div>
     </section>
 
-    <p id="modeHint" class="hint">
-      Synced Mode locks all phones to the laptop's master clock using NTP timing so every device plays simultaneously. Use Speaker Fine-Tune if using Bluetooth headphones.
-    </p>
+    <div id="modeHint" class="native-tip">
+      <strong>Browser fallback mode.</strong> For automatic Bluetooth hardware latency removal and background playback with the screen off, use the native Android or iOS app.
+    </div>
   </main>
 
   <audio id="pocketAudio" playsinline preload="none"></audio>
@@ -275,6 +436,8 @@
     (() => {
       const pocketAudio = document.getElementById("pocketAudio");
       const keepaliveAudio = document.getElementById("keepaliveAudio");
+      const modeSwitch = document.getElementById("modeSwitch");
+      const modePill = document.getElementById("modePill");
       const btnSync = document.getElementById("btnSync");
       const btnPocket = document.getElementById("btnPocket");
       const playBtn = document.getElementById("playBtn");
@@ -284,18 +447,68 @@
       const statusPill = document.getElementById("statusPill");
       const statusMsg = document.getElementById("statusMsg");
       const volSlider = document.getElementById("volSlider");
+      const volFill = document.getElementById("volFill");
+      const volThumb = document.getElementById("volThumb");
       const volVal = document.getElementById("volVal");
       const muteBtn = document.getElementById("muteBtn");
       const syncPanel = document.getElementById("syncPanel");
       const offsetSlider = document.getElementById("offsetSlider");
+      const offsetFill = document.getElementById("offsetFill");
+      const offsetThumb = document.getElementById("offsetThumb");
       const offsetVal = document.getElementById("offsetVal");
       const resetOffsetBtn = document.getElementById("resetOffsetBtn");
       const syncErrVal = document.getElementById("syncErrVal");
       const rttVal = document.getElementById("rttVal");
       const delayVal = document.getElementById("delayVal");
       const modeHint = document.getElementById("modeHint");
+      const orbCanvas = document.getElementById("orbCanvas");
+      const orbCtx = orbCanvas.getContext("2d");
 
-      // Use v2 key so any phones that previously cached old Pocket default upgrade immediately to Synced Mode.
+      // Tactile Fader binding (Velocity Tilt)
+      function bindFader(inputEl, fillEl, thumbEl, centerZero = false) {
+        let prev = parseFloat(inputEl.value);
+        let tmr = null;
+        function render(tilt) {
+          const min = parseFloat(inputEl.min);
+          const max = parseFloat(inputEl.max);
+          const val = parseFloat(inputEl.value);
+          const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+          if (centerZero) {
+            const zeroPct = ((0 - min) / (max - min)) * 100;
+            fillEl.style.left = `${Math.min(zeroPct, pct)}%`;
+            fillEl.style.width = `${Math.abs(pct - zeroPct)}%`;
+          } else {
+            fillEl.style.left = "0%";
+            fillEl.style.width = `${pct}%`;
+          }
+          thumbEl.style.left = `${pct}%`;
+          thumbEl.style.transform = `rotate(${tilt.toFixed(1)}deg)`;
+        }
+        inputEl.addEventListener("input", () => {
+          const cur = parseFloat(inputEl.value);
+          const span = parseFloat(inputEl.max) - parseFloat(inputEl.min);
+          const tilt = Math.max(-7, Math.min(7, ((cur - prev) / Math.max(1, span)) * 150));
+          prev = cur;
+          render(tilt);
+          clearTimeout(tmr);
+          tmr = setTimeout(() => render(0), 110);
+        });
+        inputEl.addEventListener("change", () => render(0));
+        render(0);
+        return () => render(0);
+      }
+
+      const syncVolVisual = bindFader(volSlider, volFill, volThumb, false);
+      const syncOffsetVisual = bindFader(offsetSlider, offsetFill, offsetThumb, true);
+
+      function syncModePill() {
+        const active = modeSwitch.querySelector(".mode-btn.active");
+        if (!active) return;
+        modePill.style.width = `${active.offsetWidth}px`;
+        modePill.style.transform = `translateX(${active.offsetLeft}px)`;
+      }
+
+      // Use v2 key so phones upgrade immediately to Synced Mode.
       let mode = localStorage.getItem("lac_mode_v2") || "sync";
       let wantsPlay = false;
       let muted = false;
@@ -305,7 +518,7 @@
       let syncDelayMs = 280;
       let mp3Available = true;
 
-      // Synced WebSocket + Web Audio PLL state
+      // Synced WebSocket + Web Audio PLL state (intact core engine)
       let ws = null;
       let audioCtx = null;
       let gainNode = null;
@@ -331,14 +544,18 @@
       let smoothedErrorMs = 0;
       let lastReportedErrorMs = null;
 
+      // Visual state for Liquid Sync Orb
+      let liveAudioRms = 0;
+      let smoothAudioRms = 0;
+      let badgeState = "";
+
       offsetSlider.value = String(manualOffsetMs);
       offsetVal.textContent = `${manualOffsetMs > 0 ? "+" : ""}${manualOffsetMs} ms`;
+      syncOffsetVisual();
 
-      // Generate a tiny 1-second near-silent WAV blob in memory so iOS/Android keep
-      // the browser audio session active when locked or when iOS mute switch is on.
       function initSilentKeepaliveWav() {
         const sr = 8000;
-        const numSamples = sr; // 1 second
+        const numSamples = sr;
         const buf = new ArrayBuffer(44 + numSamples * 2);
         const view = new DataView(buf);
         const writeStr = (off, str) => {
@@ -349,15 +566,14 @@
         writeStr(8, "WAVE");
         writeStr(12, "fmt ");
         view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true); // PCM
-        view.setUint16(22, 1, true); // mono
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
         view.setUint32(24, sr, true);
         view.setUint32(28, sr * 2, true);
         view.setUint16(32, 2, true);
         view.setUint16(34, 16, true);
         writeStr(36, "data");
         view.setUint32(40, numSamples * 2, true);
-        // Write imperceptible ±1 LSB dither so mobile OS does not treat track as dead silence
         for (let i = 0; i < numSamples; i++) {
           view.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
         }
@@ -368,21 +584,31 @@
       initSilentKeepaliveWav();
 
       function setBadge(kind, pillText, message) {
+        badgeState = kind;
         statusDot.className = `brand-dot ${kind}`;
         statusPill.className = `pill ${kind}`;
         statusPill.textContent = pillText;
         if (message !== undefined) statusMsg.textContent = message;
+        updatePlayButton();
       }
 
       function updatePlayButton() {
-        if (wantsPlay) {
+        playBtn.classList.remove("playing", "locking");
+        if (!wantsPlay) {
+          playIcon.innerHTML = "&#9654;";
+          playLabel.textContent = "Listen";
+          return;
+        }
+        if (badgeState === "live") {
           playBtn.classList.add("playing");
           playIcon.innerHTML = "&#9632;";
           playLabel.textContent = "Stop";
         } else {
-          playBtn.classList.remove("playing");
-          playIcon.innerHTML = "&#9654;";
-          playLabel.textContent = "Listen";
+          playBtn.classList.add("locking");
+          playIcon.innerHTML = "";
+          playLabel.textContent = mode === "sync" && clockSamples.length > 0
+            ? `Lock ${Math.min(8, clockSamples.length)}/8`
+            : "Syncing…";
         }
       }
 
@@ -395,21 +621,21 @@
         volVal.textContent = muted ? "Muted" : `${Math.round(volume * 100)}%`;
         muteBtn.classList.toggle("muted", muted);
         muteBtn.textContent = muted ? "Unmute" : "Mute";
+        syncVolVisual();
       }
 
       function selectMode(newMode, persist = true) {
-        if (newMode === "pocket" && !mp3Available) {
-          newMode = "sync";
-        }
+        if (newMode === "pocket" && !mp3Available) newMode = "sync";
         mode = newMode;
         if (persist) localStorage.setItem("lac_mode_v2", mode);
 
         btnSync.classList.toggle("active", mode === "sync");
         btnPocket.classList.toggle("active", mode === "pocket");
+        syncModePill();
         syncPanel.classList.toggle("hidden", mode !== "sync");
-        modeHint.textContent = mode === "sync"
-          ? "Synced Mode locks all phones to the laptop's master clock using NTP timing so every device plays simultaneously. Use Speaker Fine-Tune if using Bluetooth headphones."
-          : "MP3 Radio Mode uses native browser streaming as a fallback, but phones will NOT stay synchronized with each other.";
+        modeHint.innerHTML = mode === "sync"
+          ? "<strong>Browser fallback mode.</strong> For automatic Bluetooth hardware latency removal and background playback with the screen off, use the native Android or iOS app."
+          : "<strong>MP3 radio fallback.</strong> Uses standard browser streaming, but phones will not remain phase-locked together.";
 
         if (wantsPlay) {
           stopTransports();
@@ -435,6 +661,7 @@
         syncedStarted = false;
         nextPlayTime = 0;
         smoothedErrorMs = 0;
+        liveAudioRms = 0;
       }
 
       function stopTransports() {
@@ -487,15 +714,9 @@
               artist: mode === "sync" ? "Synced Multi-Phone Audio" : "Laptop Live Radio",
               album: window.location.host
             });
-            navigator.mediaSession.setActionHandler("play", () => {
-              if (!wantsPlay) togglePlay();
-            });
-            navigator.mediaSession.setActionHandler("pause", () => {
-              if (wantsPlay) togglePlay();
-            });
-            navigator.mediaSession.setActionHandler("stop", () => {
-              if (wantsPlay) togglePlay();
-            });
+            navigator.mediaSession.setActionHandler("play", () => { if (!wantsPlay) togglePlay(); });
+            navigator.mediaSession.setActionHandler("pause", () => { if (wantsPlay) togglePlay(); });
+            navigator.mediaSession.setActionHandler("stop", () => { if (wantsPlay) togglePlay(); });
           } catch (_) {}
         }
       }
@@ -511,9 +732,7 @@
             syncDelayMs = data.sync_delay_ms;
             delayVal.textContent = `${syncDelayMs} ms`;
           }
-          if (!mp3Available && mode === "pocket") {
-            selectMode("sync", false);
-          }
+          if (!mp3Available && mode === "pocket") selectMode("sync", false);
           return data;
         } catch (_) {
           return null;
@@ -525,20 +744,11 @@
         const status = await checkHostStatus();
         if (!wantsPlay) return;
 
-        if (!status) {
-          scheduleReconnect("Cannot reach laptop");
-          return;
-        }
-        if (!status.live) {
-          scheduleReconnect("Host is paused");
-          return;
-        }
+        if (!status) { scheduleReconnect("Cannot reach laptop"); return; }
+        if (!status.live) { scheduleReconnect("Host is paused"); return; }
 
-        if (mode === "pocket") {
-          startPocketMode();
-        } else {
-          startSyncedMode();
-        }
+        if (mode === "pocket") startPocketMode();
+        else startSyncedMode();
       }
 
       function startPocketMode() {
@@ -552,18 +762,16 @@
           playPromise
             .then(() => {
               reconnectAttempt = 0;
-              setBadge("live", "Live · MP3", "Playing (unsynced fallback mode)");
+              setBadge("live", "Live MP3", "Playing unsynced fallback stream");
             })
-            .catch(() => {
-              scheduleReconnect("Playback interrupted");
-            });
+            .catch(() => scheduleReconnect("Playback interrupted"));
         }
       }
 
       pocketAudio.addEventListener("playing", () => {
         if (!wantsPlay || mode !== "pocket") return;
         reconnectAttempt = 0;
-        setBadge("live", "Live · MP3", "Playing (unsynced fallback mode)");
+        setBadge("live", "Live MP3", "Playing unsynced fallback stream");
       });
       pocketAudio.addEventListener("error", () => {
         if (!wantsPlay || mode !== "pocket") return;
@@ -582,13 +790,9 @@
           gainNode.connect(audioCtx.destination);
           applyVolume();
         }
-        if (audioCtx.state === "suspended") {
-          audioCtx.resume().catch(() => {});
-        }
+        if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
       }
 
-      // Compute smoothed speaker-clock anchor:
-      // contextTimeAtPhysicalSpeaker = anchorSec + (performance.now() / 1000)
       function getSpeakerAnchorSec() {
         const nowPerf = performance.now();
         let ctxAtSpk = null;
@@ -625,7 +829,6 @@
         if (anchorSec === null || Math.abs(measuredAnchor - anchorSec) > 0.025) {
           anchorSec = measuredAnchor;
         } else {
-          // Gently filter OS render-block quantization jitter while tracking real DAC crystal drift
           anchorSec = anchorSec * 0.85 + measuredAnchor * 0.15;
         }
         return anchorSec;
@@ -644,14 +847,12 @@
         if (!Number.isFinite(offset)) return;
 
         clockSamples.push({ rtt, offset, ts: t4 });
-        // Keep last 20 samples and expire stale samples > 45s old so clock drift stays tracked
         while (clockSamples.length > 20) clockSamples.shift();
         if (clockSamples.length > 6) {
           const cutoff = t4 - 45000;
           clockSamples = clockSamples.filter((s, idx) => s.ts >= cutoff || idx >= clockSamples.length - 6);
         }
 
-        // Minimum-RTT filtering: pick the lowest-RTT cluster (immune to one-way Wi-Fi spikes)
         const byRtt = [...clockSamples].sort((a, b) => a.rtt - b.rtt);
         minRttMs = byRtt[0].rtt;
         const clusterSize = Math.min(5, Math.max(1, Math.ceil(byRtt.length / 3)));
@@ -663,6 +864,8 @@
           if (clockSamples.length >= 3) {
             clockLocked = true;
             setBadge("live", "Synced", "Locked to laptop master clock");
+          } else {
+            updatePlayButton();
           }
         } else if (Math.abs(medianOffset - clockOffsetMs) > 25) {
           clockOffsetMs = medianOffset;
@@ -675,7 +878,7 @@
         ensureAudioContext();
         setupMediaSession();
         keepaliveAudio.play().catch(() => {});
-        setBadge("wait", "Syncing", "Locking phone clock to laptop…");
+        setBadge("wait", "Syncing", "Locking clock to laptop…");
 
         clockSamples = [];
         clockLocked = false;
@@ -693,11 +896,8 @@
         let burstCount = 0;
         const sendPing = () => {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
-          try {
-            socket.send(JSON.stringify({ type: "sync_ping", t1: performance.now() }));
-          } catch (_) {}
+          try { socket.send(JSON.stringify({ type: "sync_ping", t1: performance.now() })); } catch (_) {}
           burstCount++;
-          // Rapid 8-ping burst (every 100ms) on connect for fast <0.5s lock, then every 1.5s
           const nextMs = burstCount < 8 ? 100 : 1500;
           pingTimer = setTimeout(sendPing, nextMs);
         };
@@ -709,9 +909,7 @@
           sendPing();
 
           metricsTimer = setInterval(() => {
-            if (minRttMs !== null) {
-              rttVal.textContent = `${minRttMs.toFixed(1)} ms`;
-            }
+            if (minRttMs !== null) rttVal.textContent = `${minRttMs.toFixed(1)} ms`;
             if (lastReportedErrorMs !== null && syncedStarted) {
               const absErr = Math.abs(lastReportedErrorMs);
               syncErrVal.textContent = `${lastReportedErrorMs >= 0 ? "+" : ""}${lastReportedErrorMs.toFixed(1)} ms`;
@@ -726,13 +924,11 @@
         socket.onmessage = (ev) => {
           if (ws !== socket) return;
 
-          // Text messages: NTP sync_pong or live sync_config updates
           if (typeof ev.data === "string") {
             try {
               const msg = JSON.parse(ev.data);
-              if (msg.type === "sync_pong") {
-                handleSyncPong(msg);
-              } else if (msg.type === "sync_config" && typeof msg.sync_delay_ms === "number") {
+              if (msg.type === "sync_pong") handleSyncPong(msg);
+              else if (msg.type === "sync_config" && typeof msg.sync_delay_ms === "number") {
                 syncDelayMs = msg.sync_delay_ms;
                 delayVal.textContent = `${syncDelayMs} ms`;
               }
@@ -740,7 +936,6 @@
             return;
           }
 
-          // Binary messages: 16-byte header + interleaved i16 stereo PCM
           if (!(ev.data instanceof ArrayBuffer) || !audioCtx || !clockLocked) return;
           if (ev.data.byteLength <= 16) return;
 
@@ -748,7 +943,6 @@
             audioCtx.resume().catch(() => {});
             return;
           }
-          // Wait until the hardware audio clock actually starts ticking before locking anchor
           if (audioCtx.currentTime <= 0) return;
 
           const header = new DataView(ev.data, 0, 16);
@@ -764,12 +958,10 @@
 
           const chunkDurSec = frames / sampleRate;
 
-          // Detect packet loss or host stream restart cleanly
           if (lastSeq !== null) {
             const seqDelta = (seq - lastSeq) >>> 0;
             if (seqDelta === 0) return;
             if (syncedStarted && seqDelta > 1 && seqDelta <= 25) {
-              // Advance timeline across lost packets so sync does not shift early
               nextPlayTime += (seqDelta - 1) * chunkDurSec;
             } else if (seqDelta > 25) {
               stopScheduledAudio();
@@ -777,7 +969,6 @@
           }
           lastSeq = seq;
 
-          // Universal target physical-speaker playback time for ALL phones
           const targetPerfMs = (captureTsMs + syncDelayMs) - clockOffsetMs + manualOffsetMs;
           const idealAudioTime = getSpeakerAnchorSec() + (targetPerfMs / 1000);
           const nowAudio = audioCtx.currentTime;
@@ -786,10 +977,7 @@
           let hardSnap = !syncedStarted || nextPlayTime < nowAudio + 0.012 || Math.abs(rawErrorMs) > 35;
 
           if (hardSnap) {
-            // If frame arrived too late to hit the synchronized target time, drop cleanly
-            if (idealAudioTime < nowAudio + 0.015) {
-              return;
-            }
+            if (idealAudioTime < nowAudio + 0.015) return;
             stopScheduledAudio();
             nextPlayTime = idealAudioTime;
             syncedStarted = true;
@@ -804,12 +992,16 @@
           const left = buffer.getChannelData(0);
           const right = buffer.getChannelData(1);
           const inv = 1 / 32768;
+          let sumSq = 0;
           for (let i = 0; i < frames; i++) {
-            left[i] = pcm[i * 2] * inv;
-            right[i] = pcm[i * 2 + 1] * inv;
+            const l = pcm[i * 2] * inv;
+            const r = pcm[i * 2 + 1] * inv;
+            left[i] = l;
+            right[i] = r;
+            sumSq += (l * l + r * r) * 0.5;
           }
+          liveAudioRms = Math.min(1, Math.sqrt(sumSq / frames) * 2.2);
 
-          // Micro 3ms fade-in on hard-snap to prevent any click/pop
           if (hardSnap) {
             const fadeLen = Math.min(frames, Math.floor(sampleRate * 0.003));
             for (let i = 0; i < fadeLen; i++) {
@@ -819,9 +1011,6 @@
             }
           }
 
-          // Click-free PLL micro-slewing:
-          // errorMs > 0 => playing slightly early => slow down slightly (< 1.0)
-          // errorMs < 0 => playing slightly late  => speed up slightly (> 1.0)
           let rate = 1.0;
           if (!hardSnap && Math.abs(smoothedErrorMs) > 1.5) {
             rate = Math.max(0.985, Math.min(1.015, 1.0 - smoothedErrorMs * 0.0008));
@@ -832,9 +1021,7 @@
           src.playbackRate.value = rate;
           src.connect(gainNode);
           scheduledSources.add(src);
-          src.onended = () => {
-            scheduledSources.delete(src);
-          };
+          src.onended = () => scheduledSources.delete(src);
 
           src.start(nextPlayTime);
           nextPlayTime += buffer.duration / rate;
@@ -848,9 +1035,7 @@
         socket.onclose = () => {
           if (ws !== socket) return;
           ws = null;
-          if (wantsPlay) {
-            scheduleReconnect("Connection closed");
-          }
+          if (wantsPlay) scheduleReconnect("Connection closed");
         };
       }
 
@@ -866,7 +1051,7 @@
           startActiveTransport();
         } else {
           stopTransports();
-          setBadge("", "Ready", "Tap Listen to sync with laptop audio");
+          setBadge("", "Standby", "Tap Listen to lock onto laptop audio");
         }
       }
 
@@ -885,7 +1070,6 @@
         if (muted && volume > 0) muted = false;
         applyVolume();
       });
-
       muteBtn.addEventListener("click", () => {
         muted = !muted;
         applyVolume();
@@ -895,21 +1079,15 @@
         manualOffsetMs = val;
         offsetSlider.value = String(val);
         offsetVal.textContent = `${val > 0 ? "+" : ""}${val} ms`;
+        syncOffsetVisual();
         localStorage.setItem("lac_manual_offset", String(val));
       }
-
-      offsetSlider.addEventListener("input", () => {
-        updateManualOffset(parseInt(offsetSlider.value, 10));
-      });
-
+      offsetSlider.addEventListener("input", () => updateManualOffset(parseInt(offsetSlider.value, 10)));
       resetOffsetBtn.addEventListener("click", () => updateManualOffset(0));
 
-      // Re-kick NTP sync if phone wakes from sleep/tab-switch so it snaps back in lockstep instantly
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && wantsPlay && mode === "sync") {
-          if (audioCtx && audioCtx.state === "suspended") {
-            audioCtx.resume().catch(() => {});
-          }
+          if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
           anchorSec = null;
           if (ws && ws.readyState === WebSocket.OPEN) {
             try { ws.send(JSON.stringify({ type: "sync_ping", t1: performance.now() })); } catch (_) {}
@@ -917,15 +1095,91 @@
         }
       });
 
-      // Initial state
+      // 60fps Liquid Sync Lock Orb Canvas
+      function drawOrb(now) {
+        if (!document.hidden) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const size = 224;
+          if (orbCanvas.width !== size * dpr) {
+            orbCanvas.width = size * dpr;
+            orbCanvas.height = size * dpr;
+          }
+          const ctx = orbCtx;
+          ctx.save();
+          ctx.scale(dpr, dpr);
+          ctx.clearRect(0, 0, size, size);
+
+          const cx = size / 2;
+          const cy = size / 2;
+          const baseR = 78;
+          const t = now * 0.0018;
+          const targetRms = wantsPlay && badgeState === "live" ? liveAudioRms : 0;
+          smoothAudioRms += (targetRms - smoothAudioRms) * 0.14;
+
+          const accent = badgeState === "live"
+            ? "#F56322"
+            : (wantsPlay ? "#E8A631" : "#F3F1EC");
+
+          // Subtle reticle
+          ctx.beginPath();
+          ctx.arc(cx, cy, baseR + 18, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          // Liquid harmonic ring
+          const layers = wantsPlay ? 2 : 1;
+          for (let layer = 0; layer < layers; layer++) {
+            const amp = badgeState === "live"
+              ? (2.8 + smoothAudioRms * 15) * (layer === 0 ? 1 : 0.6)
+              : (wantsPlay ? 5.5 : 2);
+            const rBase = baseR + (layer === 0 ? 6 : 13) + smoothAudioRms * 6;
+            ctx.beginPath();
+            const steps = 64;
+            for (let i = 0; i <= steps; i++) {
+              const theta = (i / steps) * Math.PI * 2;
+              const sign = layer === 0 ? 1 : -1.3;
+              const wobble = Math.sin(theta * 3 + t * sign) * amp + Math.cos(theta * 2 - t) * (amp * 0.35);
+              const r = rBase + wobble;
+              const x = cx + Math.cos(theta) * r;
+              const y = cy + Math.sin(theta) * r;
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.closePath();
+            ctx.strokeStyle = accent;
+            ctx.globalAlpha = layer === 0 ? (wantsPlay ? 0.58 : 0.16) : 0.24;
+            ctx.lineWidth = layer === 0 ? 2.6 : 1.6;
+            ctx.stroke();
+          }
+
+          // Progress lock arc
+          ctx.globalAlpha = 1;
+          const lockFrac = !wantsPlay ? 0 : (badgeState === "live" ? 1 : Math.max(0.22, Math.min(0.85, clockSamples.length / 8)));
+          if (lockFrac > 0) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, baseR + 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * lockFrac);
+            ctx.strokeStyle = accent;
+            ctx.lineWidth = 3.5;
+            ctx.lineCap = "round";
+            ctx.stroke();
+          }
+
+          ctx.restore();
+        }
+        requestAnimationFrame(drawOrb);
+      }
+
+      window.addEventListener("resize", syncModePill);
       selectMode(mode, false);
       applyVolume();
+      requestAnimationFrame(() => {
+        syncModePill();
+        requestAnimationFrame(drawOrb);
+      });
       checkHostStatus().then((st) => {
-        if (st && st.live) {
-          setBadge("live", "Host Live", "Laptop is broadcasting — tap Listen to sync");
-        } else if (st) {
-          setBadge("wait", "Host Idle", "Waiting for laptop to start broadcasting");
-        }
+        if (st && st.live) setBadge("live", "Host live", "Laptop is broadcasting — tap Listen to sync");
+        else if (st) setBadge("wait", "Host idle", "Waiting for laptop to start broadcasting");
       });
     })();
   </script>
