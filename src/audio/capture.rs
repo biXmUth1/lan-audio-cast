@@ -19,7 +19,9 @@ use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows_core::{HSTRING, PCWSTR};
 
 use super::delay::TapeDelayLine;
-use super::devices::{create_enumerator, ComGuard};
+use super::devices::{
+    create_enumerator, get_default_render_device_id, get_device_name, ComGuard,
+};
 use super::fft::AudioAnalyzer;
 use super::{
     server_epoch, AudioLevels, AudioVizFrame, DeviceKind, SharedAudioControls, FRAME_DURATION_MS,
@@ -58,47 +60,72 @@ impl Drop for CaptureHandle {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum CaptureMode {
+    Fixed {
+        device_id: String,
+        kind: DeviceKind,
+    },
+    /// Automatically follows Windows' active default playback endpoint so switching
+    /// between laptop headphones, speakers, or Bluetooth seamlessly keeps streaming.
+    FollowDefaultRender,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum NativeFormat {
     Pcm16 { sample_rate: u32, channels: u16 },
     Float32 { sample_rate: u32, channels: u16 },
 }
 
-pub fn start_capture<F, V>(
-    device_id: String,
-    device_kind: DeviceKind,
+pub fn start_capture<F, V, D, E>(
+    mode: CaptureMode,
     controls: SharedAudioControls,
     seq_counter: Arc<AtomicU32>,
     mut on_chunk: F,
     mut on_viz: V,
+    mut on_device_changed: D,
+    mut on_ended: E,
 ) -> Result<CaptureHandle>
 where
     F: FnMut(PcmChunk) + Send + 'static,
     V: FnMut(AudioVizFrame) + Send + 'static,
+    D: FnMut(String, String) + Send + 'static,
+    E: FnMut() + Send + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
 
-    // Wait for initialization result before returning so caller immediately gets startup errors.
-    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
+    // Wait for initial device open result before returning so caller immediately gets startup errors.
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(String, String)>>();
 
     let join_handle = thread::Builder::new()
         .name("wasapi-capture".to_string())
         .spawn(move || {
-            let init_res = run_capture_init(&device_id, device_kind);
-            match init_res {
-                Ok((_com, audio_client, capture_client, native_fmt)) => {
-                    let _ = init_tx.send(Ok(()));
+            let _com = match ComGuard::init_multithreaded() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let initial_open = open_capture_target(&mode);
+            match initial_open {
+                Ok(active) => {
+                    let _ = init_tx.send(Ok((active.device_id.clone(), active.device_name.clone())));
                     capture_loop(
-                        audio_client,
-                        capture_client,
-                        native_fmt,
+                        mode,
+                        active,
                         controls,
                         seq_counter,
-                        thread_stop,
+                        Arc::clone(&thread_stop),
                         &mut on_chunk,
                         &mut on_viz,
+                        &mut on_device_changed,
                     );
+                    if !stop_flag_was_requested(&thread_stop) {
+                        on_ended();
+                    }
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -108,7 +135,7 @@ where
         .context("Failed to spawn WASAPI capture thread")?;
 
     match init_rx.recv() {
-        Ok(Ok(())) => Ok(CaptureHandle {
+        Ok(Ok((_id, _name))) => Ok(CaptureHandle {
             stop_flag,
             join_handle: Some(join_handle),
         }),
@@ -123,11 +150,38 @@ where
     }
 }
 
-fn run_capture_init(
-    device_id: &str,
-    device_kind: DeviceKind,
-) -> Result<(ComGuard, IAudioClient, IAudioCaptureClient, NativeFormat)> {
-    let com = ComGuard::init_multithreaded()?;
+fn stop_flag_was_requested(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::SeqCst)
+}
+
+struct ActiveWasapi {
+    device_id: String,
+    device_name: String,
+    audio_client: IAudioClient,
+    capture_client: IAudioCaptureClient,
+    native_fmt: NativeFormat,
+}
+
+impl ActiveWasapi {
+    fn stop_quietly(self) {
+        unsafe {
+            let _ = self.audio_client.Stop();
+        }
+    }
+}
+
+fn open_capture_target(mode: &CaptureMode) -> Result<ActiveWasapi> {
+    match mode {
+        CaptureMode::Fixed { device_id, kind } => init_wasapi_device(device_id, *kind),
+        CaptureMode::FollowDefaultRender => {
+            let default_id = get_default_render_device_id()?
+                .ok_or_else(|| anyhow!("No active Windows default playback device found"))?;
+            init_wasapi_device(&default_id, DeviceKind::Render)
+        }
+    }
+}
+
+fn init_wasapi_device(device_id: &str, device_kind: DeviceKind) -> Result<ActiveWasapi> {
     let enumerator = create_enumerator()?;
 
     let wide_id = HSTRING::from(device_id);
@@ -136,6 +190,7 @@ fn run_capture_init(
             .GetDevice(PCWSTR(wide_id.as_ptr()))
             .with_context(|| format!("Failed to open audio device {device_id}"))?
     };
+    let device_name = get_device_name(&device).unwrap_or_else(|_| device_id.to_string());
 
     let audio_client: IAudioClient = unsafe {
         device
@@ -159,8 +214,8 @@ fn run_capture_init(
         cbSize: 0,
     };
 
-    // 100ms shared-mode ring buffer in 100-nanosecond units
-    let buffer_duration_hns: i64 = 1_000_000;
+    // 40ms shared-mode ring buffer in 100-nanosecond units (tighter latency)
+    let buffer_duration_hns: i64 = 400_000;
 
     let autoconvert_flags = loopback_flag
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -178,7 +233,10 @@ fn run_capture_init(
     };
 
     let native_fmt = if init_autoconvert.is_ok() {
-        info!("WASAPI initialized with native AUTOCONVERTPCM (48kHz stereo i16)");
+        info!(
+            "WASAPI capture initialized on '{}' with AUTOCONVERTPCM (48kHz stereo i16)",
+            device_name
+        );
         NativeFormat::Pcm16 {
             sample_rate: TARGET_SAMPLE_RATE,
             channels: TARGET_CHANNELS,
@@ -203,7 +261,7 @@ fn run_capture_init(
         unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
         init_fallback.context("IAudioClient::Initialize fallback failed")?;
         let fmt = parsed?;
-        info!("WASAPI fallback initialized with {:?}", fmt);
+        info!("WASAPI fallback initialized on '{}' with {:?}", device_name, fmt);
         fmt
     };
 
@@ -219,7 +277,13 @@ fn run_capture_init(
             .context("IAudioClient::Start failed")?;
     }
 
-    Ok((com, audio_client, capture_client, native_fmt))
+    Ok(ActiveWasapi {
+        device_id: device_id.to_string(),
+        device_name,
+        audio_client,
+        capture_client,
+        native_fmt,
+    })
 }
 
 unsafe fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<NativeFormat> {
@@ -266,50 +330,121 @@ unsafe fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<NativeFormat> {
     }
 }
 
-fn capture_loop<F, V>(
-    audio_client: IAudioClient,
-    capture_client: IAudioCaptureClient,
-    native_fmt: NativeFormat,
+fn capture_loop<F, V, D>(
+    mode: CaptureMode,
+    initial: ActiveWasapi,
     controls: SharedAudioControls,
     seq_counter: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     on_chunk: &mut F,
     on_viz: &mut V,
+    on_device_changed: &mut D,
 ) where
     F: FnMut(PcmChunk),
     V: FnMut(AudioVizFrame),
+    D: FnMut(String, String),
 {
-    let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 8);
+    let mut active: Option<ActiveWasapi> = Some(initial);
+    let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 6);
     let mut scratch_stereo = Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4);
     let mut delay_line = TapeDelayLine::new();
     let mut analyzer = AudioAnalyzer::new();
 
     let tick = Duration::from_millis(FRAME_DURATION_MS);
     let mut next_deadline = Instant::now() + tick;
+    let mut last_default_poll = Instant::now();
+    let mut last_reopen_attempt = Instant::now() - Duration::from_secs(1);
+    let mut consecutive_reopen_failures: u32 = 0;
+    let mut viz_decimator: u32 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        // Drain all available WASAPI packets into our normalized 48kHz stereo i16 queue.
-        if let Err(err) = drain_wasapi_packets(&capture_client, native_fmt, &mut scratch_stereo) {
-            error!("WASAPI capture packet error: {err:#}");
-            break;
+        let now_loop = Instant::now();
+
+        // 1. In FollowDefaultRender mode, detect Windows default output switches (Headphones <-> Speakers)
+        if matches!(mode, CaptureMode::FollowDefaultRender)
+            && now_loop.duration_since(last_default_poll) >= Duration::from_millis(250)
+        {
+            last_default_poll = now_loop;
+            if let Ok(Some(cur_def_id)) = get_default_render_device_id() {
+                let needs_switch = active
+                    .as_ref()
+                    .map(|a| a.device_id != cur_def_id)
+                    .unwrap_or(true);
+                if needs_switch {
+                    info!("Windows default playback device changed — hot-switching WASAPI loopback...");
+                    if let Some(old) = active.take() {
+                        old.stop_quietly();
+                    }
+                    queue.clear();
+                    last_reopen_attempt = now_loop - Duration::from_secs(1);
+                }
+            }
+        }
+
+        // 2. Re-open WASAPI device if invalidated or hot-switched (emitting continuous silence chunks while transitioning)
+        if active.is_none()
+            && now_loop.duration_since(last_reopen_attempt) >= Duration::from_millis(200)
+        {
+            last_reopen_attempt = now_loop;
+            match open_capture_target(&mode) {
+                Ok(reopened) => {
+                    info!(
+                        "WASAPI capture seamlessly resumed on '{}'",
+                        reopened.device_name
+                    );
+                    consecutive_reopen_failures = 0;
+                    on_device_changed(reopened.device_id.clone(), reopened.device_name.clone());
+                    active = Some(reopened);
+                }
+                Err(err) => {
+                    consecutive_reopen_failures += 1;
+                    warn!(
+                        "WASAPI reopen attempt {} failed ({err:#}); retrying...",
+                        consecutive_reopen_failures
+                    );
+                    if matches!(mode, CaptureMode::Fixed { .. }) && consecutive_reopen_failures >= 10 {
+                        error!("Fixed audio capture device permanently unavailable; stopping capture");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Drain available WASAPI packets into normalized 48kHz stereo i16 queue
+        if let Some(ref cur) = active {
+            if let Err(err) =
+                drain_wasapi_packets(&cur.capture_client, cur.native_fmt, &mut scratch_stereo)
+            {
+                warn!(
+                    "WASAPI capture invalidated on '{}' ({err:#}); hot-reconnecting...",
+                    cur.device_name
+                );
+                if let Some(old) = active.take() {
+                    old.stop_quietly();
+                }
+                queue.clear();
+                last_reopen_attempt = Instant::now() - Duration::from_secs(1);
+            }
         }
 
         if !scratch_stereo.is_empty() {
             queue.extend(scratch_stereo.drain(..));
         }
 
-        // Prevent latency buildup if OS timer paused momentarily (cap at 100ms = 5 chunks).
-        let max_buffered = SAMPLES_PER_CHUNK * 5;
+        // Tight latency cap: keep <= 30ms (3 x 10ms chunks) queued so laptop & mobile stay tightly aligned.
+        let max_buffered = SAMPLES_PER_CHUNK * 3;
         if queue.len() > max_buffered {
-            let excess = queue.len() - SAMPLES_PER_CHUNK * 2;
-            // Keep stereo frame alignment (multiple of 2)
+            let excess = queue.len() - SAMPLES_PER_CHUNK;
             let drop_count = excess & !1;
             queue.drain(..drop_count);
         }
 
         let now = Instant::now();
         if now >= next_deadline {
-            // Emit one 20ms frame (real audio if present, padded with silence when idle).
+            // Account for audio age already sitting in queue so capture_ts_us matches real acoustic capture instant
+            let queued_frames_before = (queue.len() / 2) as u64;
+            let queued_age_us = (queued_frames_before * 1_000_000) / TARGET_SAMPLE_RATE as u64;
+
             let mut frame_samples = vec![0i16; SAMPLES_PER_CHUNK];
             let available = queue.len().min(SAMPLES_PER_CHUNK);
             for slot in frame_samples.iter_mut().take(available) {
@@ -318,7 +453,7 @@ fn capture_loop<F, V>(
                 }
             }
 
-            // 1. Tap pre-delay laptop input energy (for the Delay Wave Timeline emitter)
+            // 1. Tap pre-delay laptop input energy
             let input_rms = compute_mono_rms(&frame_samples);
 
             // 2. Run Analog Tape-Glide Master Delay (0..=5000 ms, Hermite cubic varispeed)
@@ -338,9 +473,10 @@ fn capture_loop<F, V>(
                 buf.put_i16_le(sample);
             }
 
-            let capture_ts_us = next_deadline
+            let now_us = now
                 .saturating_duration_since(server_epoch())
                 .as_micros() as i64;
+            let capture_ts_us = (now_us - queued_age_us as i64).max(0);
             let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
 
             on_chunk(PcmChunk {
@@ -350,8 +486,9 @@ fn capture_loop<F, V>(
                 pcm_bytes: buf.freeze(),
             });
 
-            // 4. Smart Idle: compute 32-band FFT + 64-pt waveform only while desktop window is visible
-            if controls.is_window_visible() {
+            // 4. Smart Idle: compute 32-band FFT + 64-pt waveform at ~50 Hz (every 2nd 10ms frame)
+            viz_decimator = viz_decimator.wrapping_add(1);
+            if controls.is_window_visible() && (viz_decimator & 1 == 0) {
                 let (spectrum, waveform) = analyzer.analyze_interleaved_i16(&frame_samples);
                 on_viz(AudioVizFrame {
                     left_rms: levels.left_rms,
@@ -373,15 +510,13 @@ fn capture_loop<F, V>(
             }
         } else {
             let remaining = next_deadline.saturating_duration_since(now);
-            thread::sleep(remaining.min(Duration::from_millis(4)));
+            thread::sleep(remaining.min(Duration::from_millis(2)));
         }
     }
 
-    // Reset live readback cleanly on stop
     controls.store_delay_telemetry(controls.target_delay_ms() as f32, 1.0);
-
-    unsafe {
-        let _ = audio_client.Stop();
+    if let Some(old) = active.take() {
+        old.stop_quietly();
     }
     info!("WASAPI capture loop stopped cleanly");
 }

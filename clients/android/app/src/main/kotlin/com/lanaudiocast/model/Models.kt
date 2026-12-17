@@ -81,11 +81,12 @@ data class SyncTelemetry(
     val clockLocked: Boolean = false,
     val hwLatencyMs: Float = 0f,
     val hwTimestampActive: Boolean = false,
+    val clampedToMinLatency: Boolean = false,
     val syncErrorMs: Float? = null,
     val pllRate: Float = 1.0f,
     val underruns: Int = 0,
     val audioRms: Float = 0f,
-    val syncDelayMs: Int = 280,
+    val syncDelayMs: Int = 80,
     val mp3Available: Boolean = true,
 )
 

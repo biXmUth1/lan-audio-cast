@@ -97,6 +97,32 @@ class AudioAndProtocolTests {
     }
 
     @Test
+    fun ringPcmBufferClampsToMinLatencyInsteadOfMutingWhenHwExceedsSyncBuffer() {
+        val ring = RingPcmBuffer(sampleRate = 48_000)
+        val chunkFrames = 480 // 10ms
+        val pcm = ShortArray(chunkFrames * 2) { 10_000 }
+
+        for (seq in 1L..8L) {
+            ring.pushChunk(seq = seq, captureTsUs = (seq - 1L) * 10_000L, pcmStereo = pcm, stereoFrames = chunkFrames)
+        }
+
+        val out = ShortArray(240 * 2)
+        // Phone hardware latency (180ms) exceeds host syncDelay (60ms) -> ideal target is ahead of newest audio
+        val res = ring.renderBlock(
+            outBuf = out,
+            outFrames = 240,
+            speakerOutputTimeMs = 260.0,
+            clockOffsetMs = 0.0,
+            clockLocked = true,
+            syncDelayMs = 60,
+            manualOffsetMs = 0,
+            gain = 1.0f,
+        )
+        assertTrue("Should clamp instead of muting into silence", res.clampedToMinLatency)
+        assertTrue("Expected audible PCM even when clamped", res.rms > 0.15f)
+    }
+
+    @Test
     fun hostUrlAndBeaconParsersHandleQrAndDiscoveryPayloads() {
         val qrHost = HostUrlParser.parse("http://192.168.1.44:8080/")
         assertNotNull(qrHost)

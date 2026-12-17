@@ -212,7 +212,8 @@ mod tests {
         let mut delay = TapeDelayLine::new();
         // Let delay settle cleanly at 100 ms (= 4,800 stereo frames = 5 chunks of 960 frames)
         let mut silence = vec![0i16; SAMPLES_PER_CHUNK];
-        for _ in 0..80 {
+        let settle_chunks = (1600 / crate::audio::FRAME_DURATION_MS as usize).max(80);
+        for _ in 0..settle_chunks {
             delay.process_interleaved_i16(&mut silence, 100, GlideSpeed::Fast);
         }
 
@@ -220,9 +221,10 @@ mod tests {
         assert!((tel.current_delay_ms - 100.0).abs() < 0.01);
         assert!((tel.tape_rate - 1.0).abs() < 1e-4);
 
-        // Inject a unit impulse at frame 0 of chunk 0
+        // Inject a unit impulse at frame 0 of chunk 0 and capture > 100 ms of output
+        let chunks_needed = (120 / crate::audio::FRAME_DURATION_MS as usize).max(7);
         let mut out_timeline: Vec<i16> = Vec::new();
-        for chunk_idx in 0..7 {
+        for chunk_idx in 0..chunks_needed {
             let mut chunk = vec![0i16; SAMPLES_PER_CHUNK];
             if chunk_idx == 0 {
                 chunk[0] = 24000;
@@ -252,8 +254,9 @@ mod tests {
             let mut delay = TapeDelayLine::new();
             let mut chunk = vec![0i16; SAMPLES_PER_CHUNK];
 
-            // Compute enough 20ms chunks for full slew + exponential settle tail
-            let chunks_up = (((1.5 / max_exc) + 2.5) * 50.0).ceil() as usize;
+            // Compute enough chunks for full slew + exponential settle tail
+            let chunks_per_sec = 1000.0 / crate::audio::FRAME_DURATION_MS as f64;
+            let chunks_up = (((1.5 / max_exc) + 2.5) * chunks_per_sec).ceil() as usize;
             let mut prev_ms = 0.0f32;
             for _ in 0..chunks_up {
                 chunk.fill(1000);
@@ -274,7 +277,7 @@ mod tests {
             );
 
             // Jump downward 1,500 -> 200 ms: tape must speed up (rate > 1.0) within bounds
-            let chunks_down = (((1.3 / max_exc) + 2.5) * 50.0).ceil() as usize;
+            let chunks_down = (((1.3 / max_exc) + 2.5) * chunks_per_sec).ceil() as usize;
             let mut saw_speedup = false;
             for _ in 0..chunks_down {
                 chunk.fill(1000);

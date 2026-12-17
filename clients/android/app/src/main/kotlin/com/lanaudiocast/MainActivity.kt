@@ -40,9 +40,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var discoveryClient: LanDiscoveryClient
     private lateinit var hostRepository: HostRepository
 
-    private val notifPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { /* Foreground playback works regardless; notification shows if granted */ }
+    private val runtimePermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { /* Foreground playback & route detection adapt gracefully to granted permissions */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity() {
             AudioCastController.setStreamMode(this@MainActivity, savedMode)
         }
 
-        requestNotificationsPermissionIfNeeded()
+        requestRuntimePermissionsIfNeeded()
 
         setContent {
             ObsidianTheme {
@@ -167,15 +167,20 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun requestNotificationsPermissionIfNeeded() {
+    private fun requestRuntimePermissionsIfNeeded() {
+        val missing = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                missing += Manifest.permission.POST_NOTIFICATIONS
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                missing += Manifest.permission.BLUETOOTH_CONNECT
+            }
+        }
+        if (missing.isNotEmpty()) {
+            runtimePermsLauncher.launch(missing.toTypedArray())
         }
     }
 }

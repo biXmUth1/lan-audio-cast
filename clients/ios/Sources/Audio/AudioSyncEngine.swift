@@ -219,44 +219,36 @@ final class AudioSyncEngine {
 
         let targetCaptureMs = speakerOutputTimeMs + clk.clockOffsetMs - Double(syncDelayMs) - Double(manualOffsetMs)
         let deltaMsFromWriteEnd = writeEndCaptureMs - targetCaptureMs
-        let idealReadPos = Double(writeFrameTotal) - (deltaMsFromWriteEnd * Self.sampleRate / 1000.0)
+        let rawIdealReadPos = Double(writeFrameTotal) - (deltaMsFromWriteEnd * Self.sampleRate / 1000.0)
 
         let oldest = max(0.0, Double(writeFrameTotal - Int64(Self.ringFrames) + 64))
-        let newest = max(0.0, Double(writeFrameTotal - 4))
+        let minLatencyPos = max(oldest, Double(writeFrameTotal - Int64(frames) - 120))
 
-        if idealReadPos > newest {
+        if writeFrameTotal < Int64(frames + 120) {
             for i in 0..<frames {
                 left[i] = 0
                 right[i] = 0
-            }
-            if syncedStarted {
-                underrunCount += 1
-                syncedStarted = false
             }
             latestRms = 0
             return
         }
 
+        let idealReadPos = min(rawIdealReadPos, minLatencyPos)
         let rawErrorMs = syncedStarted ? ((idealReadPos - readPosFrames) * 1000.0 / Self.sampleRate) : 0.0
-        let hardSnap = !syncedStarted || abs(rawErrorMs) > 38.0 || readPosFrames < oldest
+        let hardSnap = !syncedStarted || abs(rawErrorMs) > 26.0 || readPosFrames < oldest
 
         if hardSnap {
-            let snapped = min(max(idealReadPos, oldest), newest)
-            if Double(writeFrameTotal) - snapped < Double(frames + 16) {
-                for i in 0..<frames { left[i] = 0; right[i] = 0 }
-                return
-            }
-            readPosFrames = snapped
+            readPosFrames = min(max(idealReadPos, oldest), minLatencyPos)
             syncedStarted = true
             smoothedErrorMs = 0
             currentPllRate = 1.0
             fadeInRemaining = fadeInTotal
             lastErrorMs = 0
         } else {
-            smoothedErrorMs = smoothedErrorMs * 0.84 + rawErrorMs * 0.16
+            smoothedErrorMs = smoothedErrorMs * 0.80 + rawErrorMs * 0.20
             lastErrorMs = Float(smoothedErrorMs)
-            if abs(smoothedErrorMs) > 1.2 {
-                currentPllRate = min(1.015, max(0.985, 1.0 + smoothedErrorMs * 0.00085))
+            if abs(smoothedErrorMs) > 1.0 {
+                currentPllRate = min(1.020, max(0.980, 1.0 + smoothedErrorMs * 0.0010))
             } else {
                 currentPllRate = 1.0
             }

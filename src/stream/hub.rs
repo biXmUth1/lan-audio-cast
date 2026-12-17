@@ -12,9 +12,10 @@ use tokio::sync::{broadcast, oneshot, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::audio::capture::{start_capture, CaptureHandle, PcmChunk};
+use crate::audio::capture::{start_capture, CaptureHandle, CaptureMode, PcmChunk};
 use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
+use crate::audio::monitor::{start_local_monitor, LocalMonitorHandle};
 use crate::audio::policy::DefaultEndpointGuard;
 use crate::audio::{
     preferred_virtual_sink, AudioControls, AudioDeviceInfo, AudioVizFrame, DeviceKind,
@@ -65,12 +66,25 @@ pub struct StartBroadcastRequest {
     pub silent_mode: bool,
     pub capture_device_id: Option<String>,
     pub virtual_sink_id: Option<String>,
+    /// When true (default in non-silent mode), auto-follows Windows default output (Headphones <-> Speakers).
+    #[serde(default = "default_true")]
+    pub follow_default: bool,
+    /// When true in Silent Mode (virtual sink), plays audio back to the laptop's real speakers
+    /// delayed by `sync_delay_ms` for exact 0.0 ms laptop + phone acoustic sync!
+    #[serde(default)]
+    pub local_monitor: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BroadcastStatusSnapshot {
     pub live: bool,
     pub silent_mode: bool,
+    pub local_monitor: bool,
+    pub follow_default: bool,
     pub active_device_id: Option<String>,
     pub active_device_name: Option<String>,
     pub restored_device_name: Option<String>,
@@ -98,9 +112,12 @@ pub enum AdminEvent {
 
 struct ActiveSession {
     _capture: CaptureHandle,
+    _local_monitor: Option<LocalMonitorHandle>,
     _mp3_encoder: Option<Mp3EncoderHandle>,
     endpoint_guard: Option<DefaultEndpointGuard>,
     silent_mode: bool,
+    local_monitor: bool,
+    follow_default: bool,
     active_device_id: String,
     active_device_name: String,
     restored_device_name: Option<String>,
@@ -114,7 +131,7 @@ pub struct AppState {
     pub admin_tx: broadcast::Sender<AdminEvent>,
     pub controls: SharedAudioControls,
     pub ffmpeg_available: bool,
-    sync_delay_ms: AtomicU32,
+    sync_delay_ms: Arc<AtomicU32>,
     sync_config_tx: watch::Sender<u32>,
     close_to_tray: AtomicBool,
     seq_counter: Arc<AtomicU32>,
@@ -125,7 +142,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(port: u16) -> Arc<Self> {
-        let (pcm_tx, _) = broadcast::channel(64);
+        let (pcm_tx, _) = broadcast::channel(128);
         let (mp3_tx, _) = broadcast::channel(128);
         let (admin_tx, _) = broadcast::channel(96);
         let (shutdown_tx, _) = watch::channel(false);
@@ -146,7 +163,7 @@ impl AppState {
             admin_tx,
             controls: Arc::new(AudioControls::default()),
             ffmpeg_available,
-            sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
+            sync_delay_ms: Arc::new(AtomicU32::new(DEFAULT_SYNC_DELAY_MS)),
             sync_config_tx,
             close_to_tray: AtomicBool::new(true),
             seq_counter: Arc::new(AtomicU32::new(1)),
@@ -224,21 +241,32 @@ impl AppState {
     pub fn status_snapshot(&self) -> BroadcastStatusSnapshot {
         let client_count = self.clients.read().map(|c| c.len()).unwrap_or(0);
         let session = self.session.lock().ok();
-        let (live, silent_mode, active_device_id, active_device_name, restored_device_name) =
-            match session.as_deref().and_then(|s| s.as_ref()) {
-                Some(s) => (
-                    true,
-                    s.silent_mode,
-                    Some(s.active_device_id.clone()),
-                    Some(s.active_device_name.clone()),
-                    s.restored_device_name.clone(),
-                ),
-                None => (false, false, None, None, None),
-            };
+        let (
+            live,
+            silent_mode,
+            local_monitor,
+            follow_default,
+            active_device_id,
+            active_device_name,
+            restored_device_name,
+        ) = match session.as_deref().and_then(|s| s.as_ref()) {
+            Some(s) => (
+                true,
+                s.silent_mode,
+                s.local_monitor,
+                s.follow_default,
+                Some(s.active_device_id.clone()),
+                Some(s.active_device_name.clone()),
+                s.restored_device_name.clone(),
+            ),
+            None => (false, false, false, false, None, None, None),
+        };
 
         BroadcastStatusSnapshot {
             live,
             silent_mode,
+            local_monitor,
+            follow_default,
             active_device_id,
             active_device_name,
             restored_device_name,
@@ -257,7 +285,10 @@ impl AppState {
         }
     }
 
-    pub fn start_broadcast(&self, req: StartBroadcastRequest) -> Result<BroadcastStatusSnapshot> {
+    pub fn start_broadcast(
+        self: &Arc<Self>,
+        req: StartBroadcastRequest,
+    ) -> Result<BroadcastStatusSnapshot> {
         // Stop any existing broadcast cleanly before starting a new one.
         self.stop_broadcast();
 
@@ -268,8 +299,10 @@ impl AppState {
 
         let mut endpoint_guard: Option<DefaultEndpointGuard> = None;
         let mut restored_device_name: Option<String> = None;
+        let mut previous_physical_id: Option<String> = None;
+        let mut follow_default = false;
 
-        let target_device: AudioDeviceInfo = if req.silent_mode {
+        let (capture_mode, target_device): (CaptureMode, AudioDeviceInfo) = if req.silent_mode {
             let sink_id = req
                 .virtual_sink_id
                 .filter(|id| !id.is_empty())
@@ -288,37 +321,66 @@ impl AppState {
 
             let guard = DefaultEndpointGuard::switch_to(&sink_dev.id)?;
             if let Some(prev_id) = guard.previous_device_id() {
+                previous_physical_id = Some(prev_id.to_string());
                 restored_device_name = devices
                     .iter()
                     .find(|d| d.id == prev_id)
                     .map(|d| d.name.clone());
             }
             endpoint_guard = Some(guard);
-            sink_dev
+            (
+                CaptureMode::Fixed {
+                    device_id: sink_dev.id.clone(),
+                    kind: sink_dev.kind,
+                },
+                sink_dev,
+            )
         } else {
-            let chosen = if let Some(ref id) = req.capture_device_id {
-                devices.iter().find(|d| &d.id == id).cloned()
+            let explicit_id = req
+                .capture_device_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != "__default__");
+
+            if explicit_id.is_none() || req.follow_default && explicit_id.is_none() {
+                follow_default = true;
+                let def_render = devices
+                    .iter()
+                    .find(|d| d.kind == DeviceKind::Render && d.is_default)
+                    .cloned()
+                    .or_else(|| devices.iter().find(|d| d.kind == DeviceKind::Render).cloned())
+                    .ok_or_else(|| anyhow!("No active Windows playback output device found"))?;
+                (CaptureMode::FollowDefaultRender, def_render)
             } else {
-                None
-            };
-            chosen
-                .or_else(|| {
-                    devices
-                        .iter()
-                        .find(|d| d.kind == DeviceKind::Render && d.is_default)
-                        .cloned()
-                })
-                .or_else(|| devices.first().cloned())
-                .ok_or_else(|| anyhow!("Could not select an audio device to capture"))?
+                let chosen = devices
+                    .iter()
+                    .find(|d| Some(d.id.as_str()) == explicit_id)
+                    .cloned()
+                    .or_else(|| {
+                        devices
+                            .iter()
+                            .find(|d| d.kind == DeviceKind::Render && d.is_default)
+                            .cloned()
+                    })
+                    .or_else(|| devices.first().cloned())
+                    .ok_or_else(|| anyhow!("Could not select an audio device to capture"))?;
+                (
+                    CaptureMode::Fixed {
+                        device_id: chosen.id.clone(),
+                        kind: chosen.kind,
+                    },
+                    chosen,
+                )
+            }
         };
 
         let pcm_tx = self.pcm_tx.clone();
         let admin_tx_viz = self.admin_tx.clone();
         let controls = Arc::clone(&self.controls);
+        let weak_change = Arc::downgrade(self);
+        let weak_end = Arc::downgrade(self);
 
         let capture_res = start_capture(
-            target_device.id.clone(),
-            target_device.kind,
+            capture_mode,
             controls,
             Arc::clone(&self.seq_counter),
             move |chunk| {
@@ -326,6 +388,33 @@ impl AppState {
             },
             move |viz| {
                 let _ = admin_tx_viz.send(AdminEvent::Viz(viz));
+            },
+            move |new_id, new_name| {
+                if let Some(st) = weak_change.upgrade() {
+                    if let Ok(mut slot) = st.session.lock() {
+                        if let Some(ref mut sess) = *slot {
+                            sess.active_device_id = new_id;
+                            sess.active_device_name = new_name;
+                        }
+                    }
+                    let snap = st.status_snapshot();
+                    let _ = st.admin_tx.send(AdminEvent::Status(snap));
+                }
+            },
+            move || {
+                if let Some(st) = weak_end.upgrade() {
+                    warn!("Capture thread exited unexpectedly — clearing active session");
+                    let prev = st.session.lock().ok().and_then(|mut s| s.take());
+                    if let Some(mut active) = prev {
+                        drop(active._local_monitor);
+                        drop(active._mp3_encoder);
+                        if let Some(guard) = active.endpoint_guard.take() {
+                            guard.restore();
+                        }
+                    }
+                    let snap = st.status_snapshot();
+                    let _ = st.admin_tx.send(AdminEvent::Status(snap));
+                }
             },
         );
 
@@ -340,6 +429,44 @@ impl AppState {
             }
         };
 
+        // Optional 0.0 ms synced local laptop speaker monitor when using a virtual sink
+        let mut local_monitor_active = false;
+        let local_monitor_handle = if req.silent_mode && req.local_monitor {
+            let physical_id = previous_physical_id.or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| {
+                        d.kind == DeviceKind::Render
+                            && d.id != target_device.id
+                            && !d.is_virtual_sink
+                    })
+                    .map(|d| d.id.clone())
+            });
+            if let Some(phys_id) = physical_id {
+                match start_local_monitor(
+                    phys_id,
+                    target_device.id.clone(),
+                    self.pcm_tx.subscribe(),
+                    Arc::clone(&self.sync_delay_ms),
+                    Arc::clone(&self.controls),
+                ) {
+                    Ok(handle) => {
+                        local_monitor_active = true;
+                        Some(handle)
+                    }
+                    Err(err) => {
+                        warn!("Could not start synced laptop speaker monitor: {err:#}");
+                        None
+                    }
+                }
+            } else {
+                warn!("No physical speaker device available for synced local monitor");
+                None
+            }
+        } else {
+            None
+        };
+
         let mp3_encoder = if self.ffmpeg_available {
             Some(spawn_mp3_encoder(self.pcm_tx.clone(), self.mp3_tx.clone()))
         } else {
@@ -350,9 +477,12 @@ impl AppState {
             let mut slot = self.session.lock().unwrap();
             *slot = Some(ActiveSession {
                 _capture: capture,
+                _local_monitor: local_monitor_handle,
                 _mp3_encoder: mp3_encoder,
                 endpoint_guard,
                 silent_mode: req.silent_mode,
+                local_monitor: local_monitor_active,
+                follow_default,
                 active_device_id: target_device.id.clone(),
                 active_device_name: target_device.name.clone(),
                 restored_device_name,
@@ -360,8 +490,8 @@ impl AppState {
         }
 
         info!(
-            "Broadcast started on '{}' (silent_mode={})",
-            target_device.name, req.silent_mode
+            "Broadcast started on '{}' (silent_mode={}, follow_default={}, local_monitor={})",
+            target_device.name, req.silent_mode, follow_default, local_monitor_active
         );
 
         let snapshot = self.status_snapshot();
@@ -376,6 +506,7 @@ impl AppState {
         };
 
         if let Some(mut active) = prev {
+            drop(active._local_monitor);
             drop(active._mp3_encoder);
             drop(active._capture);
             if let Some(guard) = active.endpoint_guard.take() {

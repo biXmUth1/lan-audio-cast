@@ -51,6 +51,7 @@ class RingPcmBuffer(
         val pllRate: Float,
         val underruns: Int,
         val synced: Boolean,
+        val clampedToMinLatency: Boolean = false,
     )
 
     fun reset() = synchronized(lock) {
@@ -149,7 +150,7 @@ class RingPcmBuffer(
     ): RenderResult = synchronized(lock) {
         if (!hasAudio || !clockLocked || writeFrameTotal <= 0L) {
             outBuf.fill(0, 0, outFrames * 2)
-            return RenderResult(0f, null, 1.0f, underrunCount, false)
+            return RenderResult(0f, null, 1.0f, underrunCount, false, false)
         }
 
         // Compute the ideal fractional frame index whose physical playback time matches speakerOutputTimeMs:
@@ -157,20 +158,21 @@ class RingPcmBuffer(
         // captureMs(f) = writeEndCaptureMs - (writeFrameTotal - f) * 1000.0 / sampleRate
         val targetCaptureMs = speakerOutputTimeMs + clockOffsetMs - syncDelayMs - manualOffsetMs
         val deltaMsFromWriteEnd = writeEndCaptureMs - targetCaptureMs
-        val idealReadPos = writeFrameTotal.toDouble() - (deltaMsFromWriteEnd * sampleRate / 1000.0)
+        val rawIdealReadPos = writeFrameTotal.toDouble() - (deltaMsFromWriteEnd * sampleRate / 1000.0)
 
         val oldestReadable = max(0.0, (writeFrameTotal - RING_FRAMES + 64).toDouble())
-        val newestReadable = max(0.0, (writeFrameTotal - 4).toDouble())
+        // Leave a small 1.5-block safety margin (~7.5ms) at the write head for min-latency clamping
+        val minLatencyPos = max(oldestReadable, (writeFrameTotal - outFrames - 120).toDouble())
 
-        // Wait if target sample hasn't arrived from the network yet
-        if (idealReadPos > newestReadable) {
+        if (writeFrameTotal < outFrames + 120L) {
             outBuf.fill(0, 0, outFrames * 2)
-            if (syncedStarted) {
-                underrunCount++
-                syncedStarted = false
-            }
-            return RenderResult(0f, lastErrorMs, 1.0f, underrunCount, false)
+            return RenderResult(0f, null, 1.0f, underrunCount, false, false)
         }
+
+        // If device hardware latency exceeds host syncDelayMs, rawIdealReadPos overshoots newest audio.
+        // Never mute into permanent silence — clamp smoothly to the newest playable audio!
+        val clampedToMin = rawIdealReadPos > minLatencyPos
+        val idealReadPos = if (clampedToMin) minLatencyPos else rawIdealReadPos
 
         // Error in ms: positive => we are reading behind ideal (playing LATE) => speed up (>1.0)
         //              negative => we are reading ahead of ideal (playing EARLY) => slow down (<1.0)
@@ -181,28 +183,31 @@ class RingPcmBuffer(
         }
 
         val hardSnap = !syncedStarted ||
-            abs(rawErrorMs) > 38.0 ||
+            abs(rawErrorMs) > 26.0 ||
             readPosFrames < oldestReadable ||
-            readPosFrames > newestReadable - outFrames * 0.5
+            readPosFrames > (writeFrameTotal - outFrames - 4).toDouble()
 
         if (hardSnap) {
-            val snapped = idealReadPos.coerceIn(oldestReadable, newestReadable)
-            if (writeFrameTotal - snapped < outFrames + 16) {
-                // Let a few more frames arrive before starting cleanly
-                outBuf.fill(0, 0, outFrames * 2)
-                return RenderResult(0f, null, 1.0f, underrunCount, false)
-            }
+            val snapped = idealReadPos.coerceIn(oldestReadable, minLatencyPos)
             readPosFrames = snapped
             syncedStarted = true
             smoothedErrorMs = 0.0
             currentPllRate = 1.0
             fadeInRemaining = fadeInTotal
-            lastErrorMs = 0f
+            lastErrorMs = if (clampedToMin) {
+                (((rawIdealReadPos - minLatencyPos) * 1000.0) / sampleRate).toFloat()
+            } else {
+                0f
+            }
         } else {
-            smoothedErrorMs = smoothedErrorMs * 0.84 + rawErrorMs * 0.16
-            lastErrorMs = smoothedErrorMs.toFloat()
-            currentPllRate = if (abs(smoothedErrorMs) > 1.2) {
-                (1.0 + smoothedErrorMs * 0.00085).coerceIn(0.985, 1.015)
+            smoothedErrorMs = smoothedErrorMs * 0.80 + rawErrorMs * 0.20
+            lastErrorMs = if (clampedToMin) {
+                (((rawIdealReadPos - readPosFrames) * 1000.0) / sampleRate).toFloat()
+            } else {
+                smoothedErrorMs.toFloat()
+            }
+            currentPllRate = if (abs(smoothedErrorMs) > 1.0) {
+                (1.0 + smoothedErrorMs * 0.0010).coerceIn(0.980, 1.020)
             } else {
                 1.0
             }
@@ -260,6 +265,7 @@ class RingPcmBuffer(
             pllRate = currentPllRate.toFloat(),
             underruns = underrunCount,
             synced = syncedStarted,
+            clampedToMinLatency = clampedToMin,
         )
     }
 

@@ -212,6 +212,8 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
                                     silent_mode: sink.is_some(),
                                     capture_device_id: None,
                                     virtual_sink_id: sink,
+                                    follow_default: true,
+                                    local_monitor: false,
                                 };
                                 if let Err(err) = st.start_broadcast(req) {
                                     warn!("Tray Start Broadcast failed: {err:#}");

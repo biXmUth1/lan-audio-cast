@@ -2,11 +2,12 @@ pub mod capture;
 pub mod delay;
 pub mod devices;
 pub mod fft;
+pub mod monitor;
 pub mod policy;
 
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering},
     Arc, OnceLock,
 };
 use std::time::Instant;
@@ -15,15 +16,15 @@ use self::delay::{GlideSpeed, MAX_MASTER_DELAY_MS};
 
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u16 = 2;
-pub const FRAME_DURATION_MS: u64 = 20;
+pub const FRAME_DURATION_MS: u64 = 10;
 pub const FRAMES_PER_CHUNK: usize =
-    (TARGET_SAMPLE_RATE as usize * FRAME_DURATION_MS as usize) / 1000; // 960
-pub const SAMPLES_PER_CHUNK: usize = FRAMES_PER_CHUNK * TARGET_CHANNELS as usize; // 1920
+    (TARGET_SAMPLE_RATE as usize * FRAME_DURATION_MS as usize) / 1000; // 480
+pub const SAMPLES_PER_CHUNK: usize = FRAMES_PER_CHUNK * TARGET_CHANNELS as usize; // 960
 #[allow(dead_code)]
-pub const BYTES_PER_CHUNK: usize = SAMPLES_PER_CHUNK * std::mem::size_of::<i16>(); // 3840
+pub const BYTES_PER_CHUNK: usize = SAMPLES_PER_CHUNK * std::mem::size_of::<i16>(); // 1920
 
-pub const DEFAULT_SYNC_DELAY_MS: u32 = 280;
-pub const MIN_SYNC_DELAY_MS: u32 = 120;
+pub const DEFAULT_SYNC_DELAY_MS: u32 = 80;
+pub const MIN_SYNC_DELAY_MS: u32 = 25;
 pub const MAX_SYNC_DELAY_MS: u32 = 800;
 
 /// Single process-wide monotonic origin used to timestamp all audio frames and NTP sync pings.
@@ -117,6 +118,8 @@ pub struct AudioControls {
     current_rate_milli: AtomicU32,
     /// Whether the desktop UI window is currently visible (when false, FFT/viz work is skipped).
     window_visible: AtomicBool,
+    /// Optional fine-tune offset (ms) for synced local laptop speaker monitor (-150..=150).
+    local_monitor_offset_ms: AtomicI32,
 }
 
 impl Default for AudioControls {
@@ -129,6 +132,7 @@ impl Default for AudioControls {
             current_delay_tenth_ms: AtomicU32::new(0),
             current_rate_milli: AtomicU32::new(1000),
             window_visible: AtomicBool::new(true),
+            local_monitor_offset_ms: AtomicI32::new(0),
         }
     }
 }
@@ -190,6 +194,16 @@ impl AudioControls {
 
     pub fn is_window_visible(&self) -> bool {
         self.window_visible.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_local_monitor_offset_ms(&self, ms: i32) {
+        self.local_monitor_offset_ms
+            .store(ms.clamp(-150, 150), Ordering::Relaxed);
+    }
+
+    pub fn local_monitor_offset_ms(&self) -> i32 {
+        self.local_monitor_offset_ms.load(Ordering::Relaxed)
     }
 }
 

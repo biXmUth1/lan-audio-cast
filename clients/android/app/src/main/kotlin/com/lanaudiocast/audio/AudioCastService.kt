@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -37,7 +39,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -183,8 +187,11 @@ class AudioCastService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var reconnectJob: Job? = null
     private var connectJob: Job? = null
+    private var watchdogJob: Job? = null
+    private val lastPcmFrameMs = AtomicLong(0L)
     private var reconnectAttempt = 0
     private var wantsPlayback = false
     private var activeHost: HostEndpoint? = null
@@ -226,6 +233,16 @@ class AudioCastService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // If not actively live (e.g. stuck reconnecting or idle), tear down cleanly so reopening starts fresh
+        val phase = AudioCastController.state.value.phase
+        if (phase != PlaybackPhase.LIVE) {
+            stopPlaybackInternal()
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         stopPlaybackInternal()
         routeMonitor?.stop()
@@ -243,6 +260,7 @@ class AudioCastService : Service() {
         wantsPlayback = true
         reconnectAttempt = 0
         acquireLocks()
+        requestAudioFocus()
 
         connectJob = scope.launch(Dispatchers.IO) {
             val probeClient = ensureWsClient()
@@ -294,10 +312,12 @@ class AudioCastService : Service() {
                     !stats.synced -> PlaybackPhase.BUFFERING
                     else -> PlaybackPhase.LIVE
                 }
-                val msg = when (phase) {
-                    PlaybackPhase.LIVE -> "Locked to ${host.hostName}"
-                    PlaybackPhase.BUFFERING -> "Filling sync buffer…"
-                    PlaybackPhase.LOCKING_CLOCK -> "Locking clock (${st.telemetry.lockSamples.coerceAtMost(8)}/8)…"
+                val msg = when {
+                    phase == PlaybackPhase.LIVE && stats.clampedToMinLatency ->
+                        "Min-latency mode (raise PC Sync Buffer for 0ms lock)"
+                    phase == PlaybackPhase.LIVE -> "Locked to ${host.hostName}"
+                    phase == PlaybackPhase.BUFFERING -> "Filling sync buffer…"
+                    phase == PlaybackPhase.LOCKING_CLOCK -> "Locking clock (${st.telemetry.lockSamples.coerceAtMost(8)}/8)…"
                     else -> st.statusMessage
                 }
                 st.copy(
@@ -306,6 +326,7 @@ class AudioCastService : Service() {
                     telemetry = st.telemetry.copy(
                         hwLatencyMs = stats.hwLatencyMs,
                         hwTimestampActive = stats.hwTimestampActive,
+                        clampedToMinLatency = stats.clampedToMinLatency,
                         syncErrorMs = stats.syncErrorMs,
                         pllRate = stats.pllRate,
                         underruns = stats.underruns,
@@ -340,6 +361,20 @@ class AudioCastService : Service() {
                 syncErrorMs = st.telemetry.syncErrorMs ?: 0f,
                 rttMs = st.telemetry.minRttMs?.toFloat() ?: 0f,
             )
+        }
+
+        // PCM flow watchdog: if stream stalls for >4s (e.g. host restarted or Wi-Fi dropped silently), auto-recover!
+        lastPcmFrameMs.set(System.currentTimeMillis())
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (isActive && wantsPlayback) {
+                delay(1_500L)
+                val silentFor = System.currentTimeMillis() - lastPcmFrameMs.get()
+                if (silentFor > 4_000L && wantsPlayback) {
+                    scheduleReconnect("Audio stream stalled")
+                    break
+                }
+            }
         }
     }
 
@@ -397,6 +432,7 @@ class AudioCastService : Service() {
         return AudioWebSocketClient(
             clockSync = clockSync,
             onAudioFrame = { frame ->
+                lastPcmFrameMs.set(System.currentTimeMillis())
                 ringBuffer.pushChunk(
                     seq = frame.seq,
                     captureTsUs = frame.captureTsUs,
@@ -480,7 +516,9 @@ class AudioCastService : Service() {
         wantsPlayback = false
         connectJob?.cancel()
         reconnectJob?.cancel()
+        watchdogJob?.cancel()
         stopTransportsOnly()
+        abandonAudioFocus()
         releaseLocks()
         updateMediaSessionState(isPlaying = false, hostName = "")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -489,6 +527,7 @@ class AudioCastService : Service() {
     private fun stopTransportsOnly() {
         connectJob?.cancel()
         reconnectJob?.cancel()
+        watchdogJob?.cancel()
         wsClient?.disconnect()
         audioPlayer?.stop()
         audioPlayer = null
@@ -498,6 +537,29 @@ class AudioCastService : Service() {
             runCatching { mp.release() }
         }
         mp3Player = null
+    }
+
+    private fun requestAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setWillPauseWhenDucked(false)
+            .build()
+        audioFocusRequest = req
+        runCatching { am.requestAudioFocus(req) }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        audioFocusRequest?.let { req ->
+            runCatching { am.abandonAudioFocusRequest(req) }
+        }
+        audioFocusRequest = null
     }
 
     internal fun applyGain() {

@@ -986,10 +986,22 @@
           <div class="setting-row">
             <div>
               <strong>Silent laptop mode</strong>
-              <small>Routes Windows output to a silent virtual sink while live and restores speakers on stop.</small>
+              <small>Routes Windows output to a virtual sink while live and restores speakers on stop.</small>
             </div>
             <label class="squash-switch">
               <input id="silentToggle" type="checkbox" checked />
+              <span class="squash-track"></span>
+              <span class="squash-thumb"></span>
+            </label>
+          </div>
+
+          <div id="localMonitorRow" class="setting-row" style="margin-top:8px;">
+            <div>
+              <strong>Sync laptop speakers (0 ms echo)</strong>
+              <small>Plays delayed audio to laptop speakers in exact lockstep with all phones.</small>
+            </div>
+            <label class="squash-switch">
+              <input id="localMonitorToggle" type="checkbox" checked />
               <span class="squash-track"></span>
               <span class="squash-thumb"></span>
             </label>
@@ -1085,16 +1097,21 @@
 
     <div class="field">
       <label for="syncDelaySlider" style="display:flex;justify-content:space-between;">
-        <span>Wi-Fi NTP jitter buffer</span>
-        <span id="syncDelayLabel" class="mono-val" style="color:var(--ink);">280 ms</span>
+        <span>Sync buffer (latency vs Wi-Fi jitter)</span>
+        <span id="syncDelayLabel" class="mono-val" style="color:var(--ink);">80 ms</span>
       </label>
       <div class="fader-shell" id="syncFaderShell">
         <div class="fader-track"><div id="syncFill" class="fader-fill"></div></div>
         <div id="syncThumb" class="fader-thumb"></div>
-        <input id="syncDelaySlider" class="fader-input" type="range" min="120" max="800" step="10" value="280" />
+        <input id="syncDelaySlider" class="fader-input" type="range" min="25" max="800" step="5" value="80" />
       </div>
-      <small style="display:block;margin-top:4px;font-size:0.71rem;color:var(--ink-muted);line-height:1.4;">
-        Separate from master tape delay. Raise slightly on crowded 2.4 GHz routers.
+      <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+        <button class="keycap" data-sync-preset="40" type="button">Ultra-low 40ms</button>
+        <button class="keycap" data-sync-preset="80" type="button">Balanced 80ms</button>
+        <button class="keycap" data-sync-preset="220" type="button">BT / Multi-room 220ms</button>
+      </div>
+      <small style="display:block;margin-top:6px;font-size:0.71rem;color:var(--ink-muted);line-height:1.4;">
+        Use 40–80 ms for lowest latency on native phone apps, or 220 ms if phones use Bluetooth earbuds so all devices phase-lock cleanly.
       </small>
     </div>
 
@@ -1166,6 +1183,8 @@
       const broadcastBtnLabel = document.getElementById("broadcastBtnLabel");
       const refreshBtn = document.getElementById("refreshBtn");
       const silentToggle = document.getElementById("silentToggle");
+      const localMonitorRow = document.getElementById("localMonitorRow");
+      const localMonitorToggle = document.getElementById("localMonitorToggle");
       const virtualSinkField = document.getElementById("virtualSinkField");
       const virtualSinkSelect = document.getElementById("virtualSinkSelect");
       const manualDeviceField = document.getElementById("manualDeviceField");
@@ -1429,6 +1448,7 @@
         const silent = silentToggle.checked;
         virtualSinkField.classList.toggle("hidden", !silent);
         manualDeviceField.classList.toggle("hidden", silent);
+        localMonitorRow.classList.toggle("hidden", !silent);
       }
 
       function highlightDelayControls(ms, speed) {
@@ -1497,10 +1517,14 @@
 
         if (status.live && status.active_device_name) {
           let txt = `Capturing ${status.active_device_name}`;
-          if (status.silent_mode) {
-            txt += status.restored_device_name
-              ? ` (restores "${status.restored_device_name}" on stop)`
-              : " (silent sink active)";
+          if (status.follow_default) {
+            txt += " (auto-follows output switches)";
+          } else if (status.silent_mode) {
+            txt += status.local_monitor
+              ? " (0 ms synced laptop speakers active)"
+              : status.restored_device_name
+                ? ` (restores "${status.restored_device_name}" on stop)`
+                : " (silent sink active)";
           }
           activeInfoBanner.textContent = txt;
           activeInfoBanner.classList.remove("hidden");
@@ -1530,22 +1554,34 @@
         return "Audio";
       }
 
+      const phoneCardMap = new Map();
+
       function renderClients(clients) {
         currentClients = clients;
         if (!stateLoaded) return;
-        clientCountText.textContent = `${clients.length} ${clients.length === 1 ? "active" : "active"}`;
+        clientCountText.textContent = `${clients.length} active`;
 
         if (!clients.length) {
-          phoneGrid.innerHTML = `<div class="empty-monitors">No phones connected yet. Open the Android or iOS app on the same Wi-Fi, or open Pair phones above.</div>`;
+          phoneCardMap.clear();
+          if (!phoneGrid.querySelector(".empty-monitors")) {
+            phoneGrid.innerHTML = `<div class="empty-monitors">No phones connected yet. Open the Android or iOS app on the same Wi-Fi, or open Pair phones above.</div>`;
+          }
           return;
         }
 
-        phoneGrid.innerHTML = "";
-        clients.forEach((c) => {
-          const card = document.createElement("div");
-          card.className = "phone-card";
-          card.setAttribute("data-phone-card", "1");
+        const emptyEl = phoneGrid.querySelector(".empty-monitors");
+        if (emptyEl) emptyEl.remove();
+        phoneGrid.querySelectorAll(".skeleton-block").forEach((el) => el.remove());
 
+        const incomingIds = new Set(clients.map((c) => c.id));
+        for (const [id, el] of phoneCardMap.entries()) {
+          if (!incomingIds.has(id)) {
+            el.remove();
+            phoneCardMap.delete(id);
+          }
+        }
+
+        clients.forEach((c) => {
           const tel = c.telemetry;
           const isNative = tel && (tel.client_kind === "android_native" || tel.client_kind === "ios_native");
           const isMp3 = c.mode === "pocket_mp3";
@@ -1561,28 +1597,44 @@
             metaLine = `${routeStr}  ${Math.round(tel.hw_latency_ms)}ms hw  ${errSign}${tel.sync_error_ms.toFixed(1)}ms`;
           }
 
-          card.innerHTML = `
-            <div class="phone-info">
-              <div class="phone-top">
-                <span class="phone-name">${escapeHtml(c.device_label)}</span>
-                <span class="kind-tag ${isNative ? "native" : ""}">${tagLabel}</span>
+          let card = phoneCardMap.get(c.id);
+          if (!card) {
+            card = document.createElement("div");
+            card.className = "phone-card";
+            card.setAttribute("data-phone-card", "1");
+            card.setAttribute("data-client-id", c.id);
+            card.innerHTML = `
+              <div class="phone-info">
+                <div class="phone-top">
+                  <span class="phone-name"></span>
+                  <span class="kind-tag"></span>
+                </div>
+                <div class="phone-meta"></div>
               </div>
-              <div class="phone-meta">${escapeHtml(metaLine)}</div>
-            </div>
-            <button class="hold-btn" type="button"><div class="hold-fill"></div><span>Hold kick</span></button>
-          `;
+              <button class="hold-btn" type="button"><div class="hold-fill"></div><span>Hold kick</span></button>
+            `;
+            const kickBtn = card.querySelector(".hold-btn");
+            attachHoldToConfirm(
+              kickBtn,
+              async () => {
+                kickBtn.disabled = true;
+                await apiFetch(`/api/admin/kick/${encodeURIComponent(c.id)}`, { method: "POST" });
+              },
+              "Hold kick",
+              "Kicking…"
+            );
+            phoneCardMap.set(c.id, card);
+            phoneGrid.appendChild(card);
+          }
 
-          const kickBtn = card.querySelector(".hold-btn");
-          attachHoldToConfirm(
-            kickBtn,
-            async () => {
-              kickBtn.disabled = true;
-              await apiFetch(`/api/admin/kick/${encodeURIComponent(c.id)}`, { method: "POST" });
-            },
-            "Hold kick",
-            "Kicking…"
-          );
-          phoneGrid.appendChild(card);
+          // In-place text updates only -> zero DOM rebuild, zero animation flicker, Hold-to-Kick stays intact!
+          const nameEl = card.querySelector(".phone-name");
+          const tagEl = card.querySelector(".kind-tag");
+          const metaEl = card.querySelector(".phone-meta");
+          if (nameEl.textContent !== c.device_label) nameEl.textContent = c.device_label;
+          if (tagEl.textContent !== tagLabel) tagEl.textContent = tagLabel;
+          tagEl.classList.toggle("native", !!isNative);
+          if (metaEl.textContent !== metaLine) metaEl.textContent = metaLine;
         });
       }
 
@@ -1655,20 +1707,28 @@
 
       // Advanced Sync Delay
       let syncDebounce = null;
-      syncDelaySlider.addEventListener("input", () => {
-        const ms = parseInt(syncDelaySlider.value, 10);
-        syncDelayLabel.textContent = `${ms} ms`;
+      function pushSyncDelay(ms, immediate = false) {
+        const clamped = Math.max(25, Math.min(800, Math.round(ms)));
+        syncDelaySlider.value = String(clamped);
+        syncBufferVisual();
+        syncDelayLabel.textContent = `${clamped} ms`;
         clearTimeout(syncDebounce);
-        syncDebounce = setTimeout(() => {
+        const send = () => {
           apiFetch("/api/admin/sync-delay", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sync_delay_ms: ms }),
+            body: JSON.stringify({ sync_delay_ms: clamped }),
           })
             .then((r) => r.json())
             .then(applyStatus)
             .catch(() => {});
-        }, 60);
+        };
+        if (immediate) send();
+        else syncDebounce = setTimeout(send, 50);
+      }
+      syncDelaySlider.addEventListener("input", () => pushSyncDelay(parseInt(syncDelaySlider.value, 10)));
+      document.querySelectorAll("[data-sync-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => pushSyncDelay(parseInt(btn.getAttribute("data-sync-preset"), 10), true));
       });
 
       // Broadcast Start/Stop (Button-to-Progress morph)
@@ -1683,10 +1743,14 @@
             if (!res.ok) throw new Error(data.error || "Stop failed");
             applyStatus(data);
           } else {
+            const selDev = deviceSelect.value;
+            const followDef = !silentToggle.checked && (!selDev || selDev === "__default__");
             const payload = {
               silent_mode: silentToggle.checked,
-              capture_device_id: deviceSelect.value || null,
+              capture_device_id: followDef ? null : (selDev || null),
               virtual_sink_id: virtualSinkSelect.value || null,
+              follow_default: followDef,
+              local_monitor: silentToggle.checked && localMonitorToggle.checked,
             };
             const res = await apiFetch("/api/admin/start", {
               method: "POST",
@@ -1745,13 +1809,14 @@
           if (data.preferred_virtual_sink_id) virtualSinkSelect.value = data.preferred_virtual_sink_id;
           if (!sinks.length && !data.status.live) silentToggle.checked = false;
 
-          deviceSelect.innerHTML = data.devices.map((d) => {
-            const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
-            const def = d.is_default ? " (Default)" : "";
-            return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
-          }).join("");
-          const defaultRender = data.devices.find((d) => d.kind === "render" && d.is_default);
-          if (defaultRender) deviceSelect.value = defaultRender.id;
+          deviceSelect.innerHTML =
+            `<option value="__default__">Auto-follow Windows default output (Headphones ↔ Speakers)</option>` +
+            data.devices.map((d) => {
+              const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
+              const def = d.is_default ? " (Default)" : "";
+              return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
+            }).join("");
+          deviceSelect.value = "__default__";
 
           ipSelect.innerHTML = data.interfaces.map((iface) => {
             const rec = iface.recommended ? " (Recommended)" : "";

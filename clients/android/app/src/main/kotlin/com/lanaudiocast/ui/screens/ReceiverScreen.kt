@@ -1,5 +1,10 @@
 package com.lanaudiocast.ui.screens
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -389,6 +395,9 @@ private fun HardwareInspectorSheet(
     onResetAllCalibrations: () -> Unit,
 ) {
     val tel = session.telemetry
+    val context = LocalContext.current
+    val pm = remember(context) { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+    val batteryUnrestricted = remember(session.phase) { pm.isIgnoringBatteryOptimizations(context.packageName) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -482,6 +491,46 @@ private fun HardwareInspectorSheet(
             checked = session.autoReconnect,
             onCheckedChange = onAutoReconnectChange,
         )
+
+        if (!batteryUnrestricted) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianColors.SignalGlow)
+                    .border(1.dp, ObsidianColors.Signal, RoundedCornerShape(12.dp))
+                    .clickable {
+                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        runCatching { context.startActivity(intent) }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Allow unrestricted background audio",
+                        color = ObsidianColors.Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Prevents phone battery saver from throttling Wi-Fi sync when locked",
+                        color = ObsidianColors.InkSecondary,
+                        fontSize = 11.sp,
+                    )
+                }
+                Text(
+                    text = "Enable",
+                    color = ObsidianColors.Signal,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
 
         Spacer(Modifier.height(18.dp))
 

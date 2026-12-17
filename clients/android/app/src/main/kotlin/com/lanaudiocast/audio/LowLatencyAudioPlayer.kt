@@ -24,6 +24,7 @@ class LowLatencyAudioPlayer(
     data class Stats(
         val hwLatencyMs: Float,
         val hwTimestampActive: Boolean,
+        val clampedToMinLatency: Boolean,
         val syncErrorMs: Float?,
         val pllRate: Float,
         val underruns: Int,
@@ -34,14 +35,14 @@ class LowLatencyAudioPlayer(
     private val running = AtomicBoolean(false)
     private var renderThread: Thread? = null
 
-    private val syncDelayMs = AtomicInteger(280)
+    private val syncDelayMs = AtomicInteger(80)
     private val manualOffsetMs = AtomicInteger(0)
     private val gainBits = AtomicInteger(java.lang.Float.floatToIntBits(1.0f))
     private val autoHwCompEnabled = AtomicBoolean(true)
     private val routeRef = AtomicReference(AudioRouteInfo())
 
     fun setSyncDelayMs(ms: Int) {
-        syncDelayMs.set(ms.coerceIn(60, 1200))
+        syncDelayMs.set(ms.coerceIn(25, 1200))
     }
 
     fun setManualOffsetMs(ms: Int) {
@@ -89,8 +90,8 @@ class LowLatencyAudioPlayer(
         val channelMask = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBufBytes = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
-            .coerceAtLeast(sampleRate / 25 * 4) // >= 40ms floor
-        val bufferSizeBytes = maxOf(minBufBytes, 48 * 40 * 4) // 40ms low-latency stereo buffer
+            .coerceAtLeast(sampleRate / 40 * 4) // >= 25ms floor
+        val bufferSizeBytes = maxOf(minBufBytes, 48 * 25 * 4) // 25ms ultra-low-latency stereo buffer
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -141,10 +142,10 @@ class LowLatencyAudioPlayer(
                     smoothedHwLatencyMs = curRoute.type.baselineLatencyMs.toDouble()
                 }
 
-                // Query physical hardware AudioTimestamp with warm-up gating
+                // Query physical hardware AudioTimestamp with strict monotonic sanity gating
                 if (track.getTimestamp(ts)) {
-                    val tsAgeNs = abs(nowNs - ts.nanoTime)
-                    if (ts.framePosition > 0L && ts.nanoTime > 0L && tsAgeNs < 2_000_000_000L) {
+                    val tsDeltaNs = nowNs - ts.nanoTime
+                    if (ts.framePosition > 0L && ts.nanoTime > 0L && tsDeltaNs in -5_000_000L..1_000_000_000L) {
                         if (ts.framePosition > lastValidTsFramePos) {
                             stableTsHits++
                             lastValidTsFramePos = ts.framePosition
@@ -200,6 +201,7 @@ class LowLatencyAudioPlayer(
                         Stats(
                             hwLatencyMs = smoothedHwLatencyMs.toFloat(),
                             hwTimestampActive = hwTimestampLocked,
+                            clampedToMinLatency = res.clampedToMinLatency,
                             syncErrorMs = res.syncErrorMs,
                             pllRate = res.pllRate,
                             underruns = res.underruns,
