@@ -1,8 +1,8 @@
 [package]
 name = "lan-audio-cast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Stream Windows laptop audio over local Wi-Fi to multiple mobile browsers (Pocket MP3 + Low-Latency WebSocket)"
+description = "Native Windows desktop app streaming laptop audio over Wi-Fi to multiple phones with NTP sync and analog tape-glide delay"
 
 [dependencies]
 anyhow = "1.0"
@@ -11,16 +11,17 @@ bytes = "1.10"
 ctrlc = "3.4"
 futures-util = "0.3"
 local-ip-address = "0.6"
-open = "5.3"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tao = "0.38"
 tokio = { version = "1.44", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.19"
+tray-icon = "0.28"
 uuid = { version = "1.16", features = ["v4", "serde"] }
+wry = "0.58"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -31,6 +32,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Multimedia",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Threading",

@@ -3,376 +3,794 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LAN Audio Cast — Host Dashboard</title>
+  <title>LAN Audio Cast</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #0f172a;
-      --border: #1f2937;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --green: #22c55e;
+      --bg: #0a0e14;
+      --bg-title: #070a0f;
+      --card: #111824;
+      --well: #0b1018;
+      --border: #1f2b3d;
+      --border-hi: #334663;
+      --text: #e6edf6;
+      --muted: #8496ae;
+      --accent: #0ea5e9;
+      --accent-hover: #38bdf8;
+      --blue: #2563eb;
+      --blue-hover: #3b82f6;
+      --green: #10b981;
+      --green-bg: #0c241f;
+      --green-border: #17493d;
       --amber: #f59e0b;
-      --red: #ef4444;
+      --amber-bg: #261c0c;
+      --amber-border: #4a3512;
+      --red: #dc2626;
+      --red-hover: #ef4444;
+      --red-bg: #291216;
+      --red-border: #521f27;
+      --spring: cubic-bezier(0.22, 1.32, 0.36, 1);
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
-    * { box-sizing: border-box; }
-    body {
+
+    * { box-sizing: border-box; user-select: none; }
+    input, select, pre, code { user-select: text; }
+
+    html, body {
       margin: 0;
-      min-height: 100vh;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: radial-gradient(circle at top left, #172554 0%, var(--bg) 45%);
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, sans-serif;
+      background: var(--bg);
       color: var(--text);
-      padding: 24px;
     }
-    .container {
-      max-width: 1120px;
-      margin: 0 auto;
-    }
-    header {
+
+    .ambient-bg { display: none; }
+
+    /* Custom Frameless Native Desktop Titlebar */
+    .titlebar {
+      position: relative;
+      z-index: 20;
+      height: 42px;
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 24px;
+      padding: 0 8px 0 14px;
+      background: var(--bg-title);
+      border-bottom: 1px solid var(--border);
     }
-    .title-wrap h1 {
-      margin: 0;
-      font-size: 1.55rem;
-      letter-spacing: -0.02em;
+    .tb-left {
       display: flex;
       align-items: center;
       gap: 10px;
+      flex: 1;
+      height: 100%;
+      cursor: default;
     }
-    .title-wrap p {
-      margin: 4px 0 0;
-      color: var(--muted);
-      font-size: 0.88rem;
+    .app-logo {
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      background: var(--blue);
+      display: grid;
+      place-items: center;
+      transition: background 0.25s;
     }
-    .badge {
+    body.is-live .app-logo {
+      background: var(--green);
+    }
+    .app-title {
+      font-size: 0.86rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .live-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 5px 12px;
-      border-radius: 999px;
-      font-size: 0.78rem;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 0.7rem;
       font-weight: 700;
-      background: rgba(148, 163, 184, 0.14);
-      color: var(--muted);
+      letter-spacing: 0.06em;
       text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .badge.live { background: rgba(34, 197, 94, 0.18); color: #86efac; }
-    .dot {
-      width: 8px; height: 8px; border-radius: 50%; background: currentColor;
-    }
-    .badge.live .dot { box-shadow: 0 0 10px var(--green); }
-
-    .grid {
-      display: grid;
-      grid-template-columns: 1.25fr 0.95fr;
-      gap: 20px;
-    }
-    @media (max-width: 860px) {
-      .grid { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: rgba(17, 24, 39, 0.9);
+      background: #161f2e;
       border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 20px;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.3);
-    }
-    .card h2 {
-      margin: 0 0 14px;
-      font-size: 1rem;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .stack { display: flex; flex-direction: column; gap: 20px; }
-
-    .btn-primary {
-      width: 100%;
-      padding: 14px 18px;
-      border-radius: 12px;
-      border: none;
-      font-size: 1rem;
-      font-weight: 700;
-      cursor: pointer;
-      color: #fff;
-      background: linear-gradient(135deg, #0284c7, #2563eb);
-      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35);
-      transition: transform 0.12s, filter 0.15s;
-    }
-    .btn-primary:hover { filter: brightness(1.08); }
-    .btn-primary:active { transform: scale(0.99); }
-    .btn-primary.stop {
-      background: linear-gradient(135deg, #dc2626, #b91c1c);
-      box-shadow: 0 8px 24px rgba(220, 38, 38, 0.32);
-    }
-    .btn-ghost {
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
-      padding: 7px 12px;
-      border-radius: 10px;
-      font-size: 0.82rem;
-      cursor: pointer;
-    }
-    .btn-ghost:hover { border-color: var(--accent); }
-    .btn-danger {
-      border: 1px solid rgba(239, 68, 68, 0.4);
-      background: rgba(239, 68, 68, 0.14);
-      color: #fca5a5;
-      padding: 5px 10px;
-      border-radius: 8px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-danger:hover { background: rgba(239, 68, 68, 0.28); }
-
-    .field { margin-top: 14px; }
-    .field label {
-      display: block;
-      font-size: 0.82rem;
       color: var(--muted);
-      margin-bottom: 6px;
-      font-weight: 600;
+      transition: all 0.2s var(--ease);
     }
-    select {
-      width: 100%;
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      font-size: 0.9rem;
+    .live-pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 2px;
+      background: currentColor;
     }
-
-    .toggle-box {
-      margin-top: 14px;
-      padding: 12px 14px;
-      border-radius: 12px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
+    body.is-live .live-pill {
+      background: var(--green-bg);
+      border-color: var(--green-border);
+      color: #6ee7b7;
     }
-    .toggle-box strong { display: block; font-size: 0.9rem; }
-    .toggle-box small { display: block; color: var(--muted); font-size: 0.78rem; margin-top: 3px; line-height: 1.4; }
-    .switch {
-      position: relative;
-      width: 44px;
-      height: 24px;
-      flex-shrink: 0;
-      margin-top: 2px;
+    body.is-live .live-pill .dot {
+      animation: livePulse 1.5s infinite ease-in-out;
     }
-    .switch input { opacity: 0; width: 0; height: 0; }
-    .slider {
-      position: absolute; inset: 0;
-      background: #334155;
-      border-radius: 999px;
-      cursor: pointer;
-      transition: background 0.2s;
-    }
-    .slider::before {
-      content: "";
-      position: absolute;
-      width: 18px; height: 18px;
-      left: 3px; top: 3px;
-      background: #fff;
-      border-radius: 50%;
-      transition: transform 0.2s;
-    }
-    .switch input:checked + .slider { background: var(--green); }
-    .switch input:checked + .slider::before { transform: translateX(20px); }
-
-    .info-banner {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      font-size: 0.8rem;
-      line-height: 1.45;
-      background: rgba(56, 189, 248, 0.1);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      color: #bae6fd;
-    }
-    .warn-banner {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      font-size: 0.8rem;
-      line-height: 1.45;
-      background: rgba(245, 158, 11, 0.12);
-      border: 1px solid rgba(245, 158, 11, 0.35);
-      color: #fde68a;
-    }
-    .err-banner {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      font-size: 0.82rem;
-      background: rgba(239, 68, 68, 0.14);
-      border: 1px solid rgba(239, 68, 68, 0.4);
-      color: #fecaca;
+    @keyframes livePulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.3); opacity: 0.5; }
     }
 
-    /* VU Meter */
-    .vu-row {
+    .tb-right {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-bottom: 10px;
+      gap: 8px;
+      height: 100%;
     }
-    .vu-label { width: 16px; font-size: 0.78rem; color: var(--muted); font-weight: 700; }
-    .vu-track {
-      flex: 1;
-      height: 14px;
-      background: #020617;
-      border-radius: 999px;
+    .close-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.16s, color 0.16s, background 0.16s;
+    }
+    .close-mode-pill:hover {
+      border-color: var(--border-hi);
+      background: #172132;
+      color: var(--text);
+    }
+    .close-mode-pill .mode-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 2px;
+      background: var(--accent);
+    }
+    .close-mode-pill.exit-mode .mode-dot {
+      background: var(--amber);
+    }
+
+    .win-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      margin-left: 4px;
+    }
+    .win-btn {
+      width: 34px;
+      height: 26px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      font-size: 0.84rem;
+      transition: background 0.14s, color 0.14s;
+    }
+    .win-btn:hover { background: #1a2436; color: var(--text); }
+    .win-btn.close:hover { background: var(--red); color: #fff; }
+    .win-btn:active { transform: scale(0.94); }
+
+    /* Main Scrollable Studio Workspace */
+    .workspace {
+      position: relative;
+      z-index: 1;
+      height: calc(100vh - 42px);
+      overflow-y: auto;
+      padding: 14px 16px 20px;
+    }
+    .workspace::-webkit-scrollbar { width: 8px; }
+    .workspace::-webkit-scrollbar-track { background: var(--bg); }
+    .workspace::-webkit-scrollbar-thumb { background: #233146; border-radius: 3px; }
+    .workspace::-webkit-scrollbar-thumb:hover { background: #334663; }
+
+    .layout {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 1.45fr 0.85fr;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .col { display: flex; flex-direction: column; gap: 14px; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 15px 16px;
+      transition: border-color 0.2s var(--ease);
+    }
+    .card:hover { border-color: #2b3c55; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Segmented Controls */
+    .seg-group {
+      display: inline-flex;
+      background: var(--well);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 3px;
+      cursor: pointer;
+      transition: background 0.16s, color 0.16s;
+    }
+    .seg-btn:hover { color: var(--text); background: #151e2e; }
+    .seg-btn.active {
+      background: var(--blue);
+      color: #fff;
+    }
+
+    /* 60fps Audio Spectrum & Waveform Canvas */
+    .canvas-stage {
+      width: 100%;
+      border-radius: 5px;
+      background: var(--well);
+      border: 1px solid var(--border);
       overflow: hidden;
       position: relative;
+    }
+    #vizCanvas {
+      width: 100%;
+      height: 150px;
+      display: block;
+    }
+    #tapeCanvas {
+      width: 100%;
+      height: 146px;
+      display: block;
+    }
+
+    /* Stereo VU Bars & Master Gain */
+    .vu-stack { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+    .vu-row { display: flex; align-items: center; gap: 8px; }
+    .vu-lbl { width: 14px; font-size: 0.72rem; font-weight: 700; color: var(--muted); }
+    .vu-track {
+      flex: 1;
+      height: 8px;
+      border-radius: 2px;
+      background: var(--well);
       border: 1px solid var(--border);
+      overflow: hidden;
+      position: relative;
     }
     .vu-fill {
       height: 100%;
       width: 0%;
-      background: linear-gradient(90deg, #22c55e 0%, #84cc16 60%, #f59e0b 82%, #ef4444 100%);
-      transition: width 45ms linear;
+      border-radius: 1px;
+      background: var(--accent);
     }
     .vu-peak {
       position: absolute;
       top: 0; bottom: 0;
-      width: 3px;
+      width: 2px;
       background: #f8fafc;
       left: 0%;
       opacity: 0;
-      transition: left 60ms linear;
     }
-    .gain-row {
+    .gain-bar {
       display: flex;
       align-items: center;
-      gap: 12px;
-      margin-top: 14px;
+      gap: 10px;
+      margin-top: 10px;
     }
-    .gain-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .gain-val {
+      min-width: 48px;
+      text-align: right;
+      font-size: 0.8rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
 
-    /* QR Connect */
-    .qr-wrap {
+    /* Tape-Glide Delay Studio Controls */
+    .delay-readout-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .delay-big {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    .delay-input {
+      width: 94px;
+      background: var(--well);
+      border: 1px solid var(--border-hi);
+      border-radius: 5px;
+      color: var(--text);
+      font-size: 1.3rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      padding: 4px 9px;
+      text-align: right;
+      outline: none;
+      transition: border-color 0.16s;
+    }
+    .delay-input:focus {
+      border-color: var(--accent);
+    }
+    .delay-unit { font-size: 0.84rem; color: var(--muted); font-weight: 700; }
+    .rate-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 4px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      background: var(--green-bg);
+      color: #6ee7b7;
+      border: 1px solid var(--green-border);
+      transition: background 0.18s, border-color 0.18s, color 0.18s;
+    }
+    .rate-badge.gliding {
+      background: var(--amber-bg);
+      color: #fcd34d;
+      border-color: var(--amber-border);
+    }
+
+    .nudge-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 10px;
+    }
+    .chip-btn {
+      border: 1px solid var(--border);
+      background: #151e2e;
+      color: var(--text);
+      border-radius: 4px;
+      padding: 5px 10px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s var(--spring), border-color 0.15s, background 0.15s;
+    }
+    .chip-btn:hover { border-color: var(--border-hi); background: #1c283d; }
+    .chip-btn:active { transform: scale(0.95); }
+    .chip-btn.active {
+      background: #0c2940;
+      border-color: var(--accent);
+      color: #7dd3fc;
+    }
+    .chip-btn.danger {
+      border-color: var(--red-border);
+      background: var(--red-bg);
+      color: #fca5a5;
+    }
+    .chip-btn.danger:hover { background: #3b171d; border-color: var(--red); }
+
+    /* Custom Range Sliders */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 5px;
+      border-radius: 2px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 18px;
+      border-radius: 3px;
+      background: var(--accent);
+      border: 1px solid #bae6fd;
+      transition: transform 0.14s var(--spring), background 0.14s;
+    }
+    input[type="range"]::-webkit-slider-thumb:hover {
+      background: var(--accent-hover);
+      transform: scale(1.08);
+    }
+    input[type="range"]::-webkit-slider-thumb:active {
+      transform: scale(0.95);
+    }
+
+    /* Animated Connected Phone Nodes */
+    .phone-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .phone-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 11px;
+      border-radius: 5px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      animation: nodePopIn 0.28s var(--spring) both;
+      transition: border-color 0.18s, transform 0.18s var(--spring);
+    }
+    .phone-card:hover {
+      border-color: var(--border-hi);
+      transform: translateX(2px);
+    }
+    @keyframes nodePopIn {
+      from { opacity: 0; transform: translateY(6px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .phone-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .sync-ring {
+      width: 30px;
+      height: 30px;
+      border-radius: 5px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      position: relative;
+      background: var(--green-bg);
+      border: 1.5px solid var(--green);
+      color: #6ee7b7;
+      font-size: 0.85rem;
+    }
+    .sync-ring::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 7px;
+      border: 1px solid currentColor;
+      opacity: 0.4;
+      animation: ringBreathe 2.1s infinite ease-out;
+    }
+    .sync-ring.locking {
+      background: var(--amber-bg);
+      border-color: var(--amber);
+      color: #fcd34d;
+    }
+    .sync-ring.mp3 {
+      background: #0c2438;
+      border-color: var(--accent);
+      color: #7dd3fc;
+    }
+    @keyframes ringBreathe {
+      0% { transform: scale(0.94); opacity: 0.55; }
+      75% { transform: scale(1.18); opacity: 0; }
+      100% { transform: scale(1.18); opacity: 0; }
+    }
+    .phone-meta { min-width: 0; }
+    .phone-name { font-size: 0.84rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .phone-sub { font-size: 0.72rem; color: var(--muted); font-family: ui-monospace, Consolas, monospace; margin-top: 2px; }
+    .phone-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .mode-pill {
+      font-size: 0.69rem;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: #1b2238;
+      border: 1px solid #2e3b5c;
+      color: #c7d2fe;
+    }
+    .mode-pill.mp3 { background: #0c2438; border-color: #1a4769; color: #7dd3fc; }
+    .empty-phones {
+      text-align: center;
+      padding: 18px 12px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      border: 1px dashed var(--border);
+      border-radius: 5px;
+    }
+
+    /* Primary Broadcast Button & Right Column Controls */
+    .btn-broadcast {
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 5px;
+      border: 1px solid #3b82f6;
+      color: #fff;
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+      background: var(--blue);
+      transition: background 0.15s, border-color 0.15s, transform 0.12s var(--spring);
+    }
+    .btn-broadcast:hover { background: var(--blue-hover); }
+    .btn-broadcast:active { transform: scale(0.985); }
+    .btn-broadcast.stop {
+      background: var(--red);
+      border-color: #ef4444;
+    }
+    .btn-broadcast.stop:hover { background: var(--red-hover); }
+
+    .toggle-box {
+      margin-top: 12px;
+      padding: 10px 11px;
+      border-radius: 5px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .toggle-box strong { display: block; font-size: 0.81rem; }
+    .toggle-box small { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; line-height: 1.35; }
+    .switch { position: relative; width: 40px; height: 20px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .sw-slider {
+      position: absolute; inset: 0;
+      background: #233146; border-radius: 4px; cursor: pointer;
+      transition: background 0.18s;
+    }
+    .sw-slider::before {
+      content: "";
+      position: absolute; width: 14px; height: 14px; left: 3px; top: 3px;
+      background: #e6edf6; border-radius: 2px;
+      transition: transform 0.18s var(--spring);
+    }
+    .switch input:checked + .sw-slider { background: var(--green); }
+    .switch input:checked + .sw-slider::before { transform: translateX(20px); }
+
+    .field { margin-top: 11px; }
+    .field label {
+      display: block; font-size: 0.74rem; font-weight: 600; color: var(--muted); margin-bottom: 5px;
+    }
+    select {
+      width: 100%;
+      background: var(--well);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 8px 10px;
+      font-size: 0.81rem;
+      outline: none;
+    }
+    select:focus { border-color: var(--accent); }
+
+    .banner {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border-radius: 5px;
+      font-size: 0.75rem;
+      line-height: 1.4;
+    }
+    .banner.info { background: #0c2235; border: 1px solid #1a4466; color: #bae6fd; }
+    .banner.warn { background: var(--amber-bg); border: 1px solid var(--amber-border); color: #fde68a; }
+    .banner.err { background: var(--red-bg); border: 1px solid var(--red-border); color: #fecaca; }
+
+    /* QR Panel */
+    .qr-center {
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
     }
-    .qr-box {
-      background: #ffffff;
-      padding: 12px;
-      border-radius: 16px;
-      display: inline-flex;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    .qr-frame {
+      background: #f8fafc;
+      padding: 9px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hi);
+      transition: transform 0.2s var(--spring);
     }
-    .qr-box svg { width: 200px; height: 200px; display: block; }
-    .url-bar {
-      width: 100%;
-      display: flex;
-      gap: 8px;
-      align-items: center;
-    }
-    .url-code {
+    .qr-frame:hover { transform: scale(1.015); }
+    .qr-frame svg { width: 176px; height: 176px; display: block; }
+    .url-row { width: 100%; display: flex; gap: 6px; }
+    .url-box {
       flex: 1;
-      background: var(--surface-2);
+      background: var(--well);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 9px 12px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 0.88rem;
+      border-radius: 5px;
+      padding: 7px 10px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.79rem;
       color: var(--accent);
       overflow-x: auto;
       white-space: nowrap;
     }
 
-    /* Clients Table */
-    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    th {
-      text-align: left;
-      font-size: 0.75rem;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--muted);
-      padding: 8px 6px;
-      border-bottom: 1px solid var(--border);
-    }
-    td {
-      padding: 10px 6px;
-      border-bottom: 1px solid rgba(31, 41, 55, 0.6);
-      vertical-align: middle;
-    }
-    .mode-tag {
-      display: inline-block;
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-size: 0.74rem;
-      font-weight: 600;
-    }
-    .mode-tag.pocket { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
-    .mode-tag.ws { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
-    .empty { color: var(--muted); text-align: center; padding: 20px 0; font-size: 0.86rem; }
     details {
-      margin-top: 14px;
-      font-size: 0.8rem;
+      margin-top: 12px;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      font-size: 0.75rem;
       color: var(--muted);
     }
-    details summary { cursor: pointer; color: var(--text); font-weight: 600; }
+    details summary { cursor: pointer; font-weight: 600; color: var(--text); outline: none; }
     pre {
-      background: #020617;
+      background: var(--well);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
+      border-radius: 4px;
+      padding: 8px;
       overflow-x: auto;
+      font-size: 0.72rem;
       color: #cbd5e1;
-      font-size: 0.76rem;
+      margin: 8px 0;
     }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="title-wrap">
-        <h1>
-          <span>LAN Audio Cast</span>
-          <span id="liveBadge" class="badge"><span class="dot"></span><span id="liveText">Idle</span></span>
-        </h1>
-        <p>Localhost-only Host Dashboard · Phones on Wi-Fi can only access the listener player</p>
-      </div>
-      <div style="display:flex;gap:10px;align-items:center;">
-        <span id="countBadge" class="badge">0 Phones</span>
-        <button id="refreshBtn" class="btn-ghost" type="button">Refresh Devices</button>
-      </div>
-    </header>
+  <div class="ambient-bg"></div>
 
-    <div class="grid">
-      <div class="stack">
-        <!-- Broadcast Control Card -->
+  <!-- Custom Frameless Desktop Window Titlebar -->
+  <header class="titlebar">
+    <div id="dragRegion" class="tb-left">
+      <div class="app-logo" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+          <rect x="2" y="6" width="2.4" height="4" rx="1.2" fill="#fff"/>
+          <rect x="6.8" y="2.5" width="2.4" height="11" rx="1.2" fill="#fff"/>
+          <rect x="11.6" y="4.5" width="2.4" height="7" rx="1.2" fill="#fff"/>
+        </svg>
+      </div>
+      <span class="app-title">LAN Audio Cast</span>
+      <span id="livePill" class="live-pill"><span class="dot"></span><span id="liveText">Idle</span></span>
+    </div>
+
+    <div class="tb-right">
+      <button id="closeModeBtn" class="close-mode-pill" type="button" title="Toggle what happens when you click the Close (X) button">
+        <span class="mode-dot"></span>
+        <span id="closeModeLabel">On Close: Tray</span>
+      </button>
+      <div class="win-controls">
+        <button id="btnMin" class="win-btn" type="button" title="Minimize">&#8211;</button>
+        <button id="btnMax" class="win-btn" type="button" title="Maximize">&#9633;</button>
+        <button id="btnClose" class="win-btn close" type="button" title="Close">&#10005;</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <div class="layout">
+      <!-- Left Studio Column: Live Spectrum, Tape-Glide Delay & Phone Nodes -->
+      <div class="col">
+        <!-- 1. 60fps Audio Spectrum & Flowing Stereo Waveform -->
         <section class="card">
-          <h2>Broadcast Control</h2>
-          <button id="toggleBroadcastBtn" class="btn-primary" type="button">Start Broadcast</button>
+          <div class="card-head">
+            <div class="card-title">Live Audio Visualizer</div>
+            <div class="seg-group" role="tablist">
+              <button class="seg-btn active" data-viz="both" type="button">Both</button>
+              <button class="seg-btn" data-viz="spectrum" type="button">Spectrum</button>
+              <button class="seg-btn" data-viz="wave" type="button">Waveform</button>
+            </div>
+          </div>
+
+          <div class="canvas-stage">
+            <canvas id="vizCanvas"></canvas>
+          </div>
+
+          <div class="vu-stack">
+            <div class="vu-row">
+              <span class="vu-lbl">L</span>
+              <div class="vu-track"><div id="vuL" class="vu-fill"></div><div id="peakL" class="vu-peak"></div></div>
+            </div>
+            <div class="vu-row">
+              <span class="vu-lbl">R</span>
+              <div class="vu-track"><div id="vuR" class="vu-fill"></div><div id="peakR" class="vu-peak"></div></div>
+            </div>
+          </div>
+
+          <div class="gain-bar">
+            <button id="masterMuteBtn" class="chip-btn" type="button">Mute</button>
+            <input id="gainSlider" type="range" min="0" max="200" value="100" />
+            <span id="gainLabel" class="gain-val">100%</span>
+            <button id="gainResetBtn" class="chip-btn" type="button">100%</button>
+          </div>
+        </section>
+
+        <!-- 2. Analog Tape-Glide Master Delay Studio (0 - 5,000 ms) -->
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">Master Tape-Glide Delay <span style="font-size:0.74rem;color:var(--muted);font-weight:500;">(All Phones)</span></div>
+            <div class="seg-group" id="glideGroup" role="tablist" aria-label="Tape Glide Speed">
+              <button class="seg-btn" data-speed="fast" type="button">Fast</button>
+              <button class="seg-btn active" data-speed="classic" type="button">Classic</button>
+              <button class="seg-btn" data-speed="slow" type="button">Slow</button>
+            </div>
+          </div>
+
+          <div class="canvas-stage">
+            <canvas id="tapeCanvas"></canvas>
+          </div>
+
+          <div class="delay-readout-row">
+            <div class="delay-big">
+              <input id="delayInput" class="delay-input" type="number" min="0" max="5000" step="1" value="0" />
+              <span class="delay-unit">ms</span>
+              <span id="rateBadge" class="rate-badge">1.00x &#9679; Locked</span>
+            </div>
+            <div class="nudge-row">
+              <button class="chip-btn" data-nudge="-10" type="button">-10</button>
+              <button class="chip-btn" data-nudge="-1" type="button">-1</button>
+              <button class="chip-btn" data-nudge="1" type="button">+1</button>
+              <button class="chip-btn" data-nudge="10" type="button">+10</button>
+              <button class="chip-btn" id="resetDelayBtn" type="button">Reset</button>
+            </div>
+          </div>
+
+          <div style="margin-top:10px;">
+            <input id="delaySlider" type="range" min="0" max="5000" step="1" value="0" />
+          </div>
+
+          <div class="preset-row" id="presetRow">
+            <button class="chip-btn active" data-preset="0" type="button">0 ms</button>
+            <button class="chip-btn" data-preset="100" type="button">100 ms</button>
+            <button class="chip-btn" data-preset="250" type="button">250 ms</button>
+            <button class="chip-btn" data-preset="500" type="button">500 ms</button>
+            <button class="chip-btn" data-preset="1000" type="button">1.0 s</button>
+            <button class="chip-btn" data-preset="2500" type="button">2.5 s</button>
+            <button class="chip-btn" data-preset="5000" type="button">5.0 s</button>
+          </div>
+        </section>
+
+        <!-- 3. Connected Phone Nodes -->
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">Connected Phones</div>
+            <span id="clientCountText" style="font-size:0.78rem;color:var(--accent);font-weight:700;">0 active</span>
+          </div>
+          <div id="phoneGrid" class="phone-grid">
+            <div class="empty-phones">No phones connected yet — scan the QR code on the right to start synchronized playback.</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Broadcast Control & QR Connect -->
+      <div class="col">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">Broadcast Control</div>
+            <button id="refreshBtn" class="chip-btn" type="button">Refresh Devices</button>
+          </div>
+
+          <button id="toggleBroadcastBtn" class="btn-broadcast" type="button">Start Broadcast</button>
 
           <div class="toggle-box">
             <div>
-              <strong>Silent Laptop Mode (Auto-Switch &amp; Restore)</strong>
-              <small>Switches Windows default output to a virtual audio device so your laptop speakers stay silent, then automatically restores your real speakers on Stop or Quit.</small>
+              <strong>Silent Laptop Mode</strong>
+              <small>Switches Windows default output to a virtual sink while live, and automatically restores your real speakers on Stop or Exit.</small>
             </div>
             <label class="switch">
               <input id="silentToggle" type="checkbox" checked />
-              <span class="slider"></span>
+              <span class="sw-slider"></span>
             </label>
           </div>
 
@@ -382,85 +800,42 @@
           </div>
 
           <div id="manualDeviceField" class="field hidden">
-            <label for="deviceSelect">Audio Device to Capture (Loopback / Mic)</label>
+            <label for="deviceSelect">Capture Source (Loopback / Mic)</label>
             <select id="deviceSelect"></select>
           </div>
 
-          <div id="activeInfoBanner" class="info-banner hidden"></div>
-          <div id="ffmpegWarnBanner" class="warn-banner hidden">
-            FFmpeg was not found on PATH. Low-Latency Mode works, but Pocket MP3 Mode is disabled until FFmpeg is available.
+          <div id="activeInfoBanner" class="banner info hidden"></div>
+          <div id="ffmpegWarnBanner" class="banner warn hidden">
+            FFmpeg was not found on PATH — Synced Mode works normally, while MP3 Radio fallback is unavailable.
           </div>
-          <div id="errorBanner" class="err-banner hidden"></div>
-        </section>
+          <div id="errorBanner" class="banner err hidden"></div>
 
-        <!-- Live Audio Monitor Card -->
-        <section class="card">
-          <h2>
-            <span>Live Audio Monitor</span>
-            <span id="gainLabel" style="color:var(--accent);font-size:0.86rem;">100%</span>
-          </h2>
-          <div class="vu-row">
-            <span class="vu-label">L</span>
-            <div class="vu-track">
-              <div id="vuL" class="vu-fill"></div>
-              <div id="peakL" class="vu-peak"></div>
+          <details>
+            <summary>Advanced Network Sync Buffer (<span id="syncDelaySummary">280 ms</span>)</summary>
+            <div class="field">
+              <label for="syncDelaySlider" style="display:flex;justify-content:space-between;">
+                <span>Wi-Fi NTP Jitter Headroom</span>
+                <span id="syncDelayLabel" style="color:var(--accent);">280 ms</span>
+              </label>
+              <input id="syncDelaySlider" type="range" min="120" max="800" step="10" value="280" />
+              <small style="display:block;margin-top:5px;line-height:1.4;">
+                Separate from Master Tape Delay. Raise this slightly (300–400 ms) on crowded 2.4 GHz Wi-Fi so slower phones stay tightly locked together.
+              </small>
             </div>
-          </div>
-          <div class="vu-row">
-            <span class="vu-label">R</span>
-            <div class="vu-track">
-              <div id="vuR" class="vu-fill"></div>
-              <div id="peakR" class="vu-peak"></div>
-            </div>
-          </div>
-          <div class="gain-row">
-            <button id="masterMuteBtn" class="btn-ghost" type="button">Mute Stream</button>
-            <input id="gainSlider" type="range" min="0" max="200" value="100" />
-            <button id="gainResetBtn" class="btn-ghost" type="button">100%</button>
-          </div>
-          <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
-            <label for="syncDelaySlider" style="display:flex;justify-content:space-between;align-items:center;">
-              <span>Multi-Phone Sync Delay (All Phones)</span>
-              <span id="syncDelayLabel" style="color:var(--accent);font-weight:700;">280 ms</span>
-            </label>
-            <input id="syncDelaySlider" type="range" min="120" max="800" step="10" value="280" style="width:100%;accent-color:var(--accent);" />
-            <small style="display:block;color:var(--muted);font-size:0.76rem;margin-top:4px;">
-              Higher delay gives slower phones / congested Wi-Fi more headroom to lock together cleanly (250–350 ms recommended).
-            </small>
-          </div>
+          </details>
         </section>
 
-        <!-- Connected Phones Card -->
         <section class="card">
-          <h2>
-            <span>Connected Phones</span>
-            <span id="clientSubCount" style="color:var(--muted);font-size:0.82rem;font-weight:500;">0 active</span>
-          </h2>
-          <div id="clientsEmpty" class="empty">No phones connected yet. Scan the QR code to start listening.</div>
-          <table id="clientsTable" class="hidden">
-            <thead>
-              <tr>
-                <th>Device</th>
-                <th>IP Address</th>
-                <th>Mode</th>
-                <th>Connected</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody id="clientsBody"></tbody>
-          </table>
-        </section>
-      </div>
+          <div class="card-head">
+            <div class="card-title">Connect Phones (Zero Install)</div>
+            <button id="quitAppBtn" class="chip-btn danger" type="button" title="Stop broadcast, restore speakers, and exit completely">Exit App</button>
+          </div>
 
-      <!-- Connect / QR Card -->
-      <div class="stack">
-        <section class="card">
-          <h2>Scan on Mobile Phones</h2>
-          <div class="qr-wrap">
-            <div id="qrBox" class="qr-box"></div>
-            <div class="url-bar">
-              <div id="listenerUrl" class="url-code">http://...</div>
-              <button id="copyUrlBtn" class="btn-ghost" type="button">Copy</button>
+          <div class="qr-center">
+            <div id="qrBox" class="qr-frame"></div>
+            <div class="url-row">
+              <div id="listenerUrl" class="url-box">http://...</div>
+              <button id="copyUrlBtn" class="chip-btn" type="button">Copy</button>
             </div>
           </div>
 
@@ -471,11 +846,9 @@
 
           <details>
             <summary>Phones can't connect? Windows Firewall Setup</summary>
-            <p style="margin:8px 0;">
-              Run <code>setup-firewall.ps1</code> in the project folder, or paste this in an Administrator PowerShell window:
-            </p>
+            <p style="margin:6px 0 4px;">Run <code>setup-firewall.ps1</code> or paste in an Administrator PowerShell:</p>
             <pre id="fwCmd"></pre>
-            <button id="copyFwBtn" class="btn-ghost" type="button">Copy Firewall Command</button>
+            <button id="copyFwBtn" class="chip-btn" type="button">Copy Firewall Command</button>
           </details>
         </section>
       </div>
@@ -484,10 +857,50 @@
 
   <script>
     (() => {
-      const liveBadge = document.getElementById("liveBadge");
+      const token = new URLSearchParams(window.location.search).get("token") || "";
+
+      function sendIpc(msg) {
+        if (window.ipc && typeof window.ipc.postMessage === "function") {
+          window.ipc.postMessage(msg);
+        }
+      }
+
+      async function apiFetch(path, opts = {}) {
+        const headers = Object.assign({}, opts.headers || {}, { "X-Desktop-Token": token });
+        return fetch(path, Object.assign({}, opts, { headers, cache: "no-store" }));
+      }
+
+      // DOM References
+      const dragRegion = document.getElementById("dragRegion");
       const liveText = document.getElementById("liveText");
-      const countBadge = document.getElementById("countBadge");
-      const clientSubCount = document.getElementById("clientSubCount");
+      const closeModeBtn = document.getElementById("closeModeBtn");
+      const closeModeLabel = document.getElementById("closeModeLabel");
+      const btnMin = document.getElementById("btnMin");
+      const btnMax = document.getElementById("btnMax");
+      const btnClose = document.getElementById("btnClose");
+      const quitAppBtn = document.getElementById("quitAppBtn");
+
+      const vizCanvas = document.getElementById("vizCanvas");
+      const tapeCanvas = document.getElementById("tapeCanvas");
+      const vizCtx = vizCanvas.getContext("2d");
+      const tapeCtx = tapeCanvas.getContext("2d");
+
+      const vuL = document.getElementById("vuL");
+      const vuR = document.getElementById("vuR");
+      const peakL = document.getElementById("peakL");
+      const peakR = document.getElementById("peakR");
+      const gainSlider = document.getElementById("gainSlider");
+      const gainLabel = document.getElementById("gainLabel");
+      const masterMuteBtn = document.getElementById("masterMuteBtn");
+      const gainResetBtn = document.getElementById("gainResetBtn");
+
+      const delaySlider = document.getElementById("delaySlider");
+      const delayInput = document.getElementById("delayInput");
+      const rateBadge = document.getElementById("rateBadge");
+      const resetDelayBtn = document.getElementById("resetDelayBtn");
+      const glideGroup = document.getElementById("glideGroup");
+      const presetRow = document.getElementById("presetRow");
+
       const toggleBroadcastBtn = document.getElementById("toggleBroadcastBtn");
       const refreshBtn = document.getElementById("refreshBtn");
       const silentToggle = document.getElementById("silentToggle");
@@ -498,29 +911,100 @@
       const activeInfoBanner = document.getElementById("activeInfoBanner");
       const ffmpegWarnBanner = document.getElementById("ffmpegWarnBanner");
       const errorBanner = document.getElementById("errorBanner");
-      const vuL = document.getElementById("vuL");
-      const vuR = document.getElementById("vuR");
-      const peakL = document.getElementById("peakL");
-      const peakR = document.getElementById("peakR");
-      const gainSlider = document.getElementById("gainSlider");
-      const gainLabel = document.getElementById("gainLabel");
-      const masterMuteBtn = document.getElementById("masterMuteBtn");
-      const gainResetBtn = document.getElementById("gainResetBtn");
+
       const syncDelaySlider = document.getElementById("syncDelaySlider");
       const syncDelayLabel = document.getElementById("syncDelayLabel");
+      const syncDelaySummary = document.getElementById("syncDelaySummary");
+
       const qrBox = document.getElementById("qrBox");
       const listenerUrlEl = document.getElementById("listenerUrl");
       const copyUrlBtn = document.getElementById("copyUrlBtn");
       const ipSelect = document.getElementById("ipSelect");
       const fwCmdEl = document.getElementById("fwCmd");
       const copyFwBtn = document.getElementById("copyFwBtn");
-      const clientsEmpty = document.getElementById("clientsEmpty");
-      const clientsTable = document.getElementById("clientsTable");
-      const clientsBody = document.getElementById("clientsBody");
 
-      let currentStatus = { live: false, muted: false, gain: 1.0 };
+      const phoneGrid = document.getElementById("phoneGrid");
+      const clientCountText = document.getElementById("clientCountText");
+
+      // Frameless Window Titlebar IPC Controls
+      dragRegion.addEventListener("mousedown", (ev) => {
+        if (ev.button === 0 && ev.detail === 1) sendIpc("drag");
+      });
+      dragRegion.addEventListener("dblclick", () => sendIpc("toggle_maximize"));
+      btnMin.addEventListener("click", () => sendIpc("minimize"));
+      btnMax.addEventListener("click", () => sendIpc("toggle_maximize"));
+      btnClose.addEventListener("click", () => sendIpc("close"));
+      quitAppBtn.addEventListener("click", () => sendIpc("quit"));
+
+      // App & Animation State
+      let currentStatus = {
+        live: false,
+        muted: false,
+        gain: 1.0,
+        master_delay_ms: 0,
+        current_delay_ms: 0,
+        tape_rate: 1.0,
+        glide_speed: "classic",
+        sync_delay_ms: 280,
+        close_to_tray: true,
+      };
       let currentClients = [];
+      let closeToTray = localStorage.getItem("lac_close_to_tray") !== "false";
+      let vizMode = localStorage.getItem("lac_viz_mode") || "both";
       let adminWs = null;
+      let rafId = null;
+
+      // Real-time audio viz targets & smoothed 60fps spring values
+      const BANDS = 32;
+      const targetSpec = new Float32Array(BANDS);
+      const smoothSpec = new Float32Array(BANDS);
+      const peakCaps = new Float32Array(BANDS);
+      const peakVel = new Float32Array(BANDS);
+      let waveSamples = new Array(64).fill(0);
+      let smoothWave = new Float32Array(64);
+      let vizLevels = { lRms: 0, rRms: 0, lPeak: 0, rPeak: 0, inRms: 0 };
+      let smoothBass = 0;
+
+      // Tape-Glide visualizer state
+      let animCurrentDelayMs = 0;
+      let targetDelayMs = 0;
+      let liveTapeRate = 1.0;
+      let reelAngle = 0;
+      let wavePulses = []; // { bornMs, travelMs, strength }
+      let lastPulseSpawnMs = 0;
+      let prevInputRms = 0;
+      let lastFrameTime = performance.now();
+
+      function applyCloseModeUI(persist = false) {
+        closeModeBtn.classList.toggle("exit-mode", !closeToTray);
+        closeModeLabel.textContent = closeToTray ? "On Close: Tray" : "On Close: Exit";
+        sendIpc(`set_close_to_tray:${closeToTray}`);
+        if (persist) {
+          localStorage.setItem("lac_close_to_tray", String(closeToTray));
+          apiFetch("/api/admin/window-prefs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ close_to_tray: closeToTray }),
+          }).catch(() => {});
+        }
+      }
+
+      closeModeBtn.addEventListener("click", () => {
+        closeToTray = !closeToTray;
+        applyCloseModeUI(true);
+      });
+
+      function setVizMode(m) {
+        vizMode = m;
+        localStorage.setItem("lac_viz_mode", m);
+        document.querySelectorAll("[data-viz]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-viz") === m);
+        });
+      }
+      document.querySelectorAll("[data-viz]").forEach((btn) => {
+        btn.addEventListener("click", () => setVizMode(btn.getAttribute("data-viz")));
+      });
+      setVizMode(vizMode);
 
       function showError(msg) {
         if (!msg) {
@@ -538,40 +1022,83 @@
         manualDeviceField.classList.toggle("hidden", silent);
       }
 
+      function highlightDelayControls(ms, speed) {
+        delaySlider.value = String(ms);
+        if (document.activeElement !== delayInput) {
+          delayInput.value = String(ms);
+        }
+        presetRow.querySelectorAll("[data-preset]").forEach((btn) => {
+          btn.classList.toggle("active", parseInt(btn.getAttribute("data-preset"), 10) === ms);
+        });
+        if (speed) {
+          glideGroup.querySelectorAll("[data-speed]").forEach((btn) => {
+            btn.classList.toggle("active", btn.getAttribute("data-speed") === speed);
+          });
+        }
+      }
+
+      function updateRateBadge(rate, curMs, tgtMs) {
+        const diff = Math.abs(tgtMs - curMs);
+        const gliding = currentStatus.live && (diff > 1.0 || Math.abs(rate - 1.0) > 0.008);
+        rateBadge.classList.toggle("gliding", gliding);
+        if (!gliding) {
+          rateBadge.innerHTML = `1.00x &#9679; Locked`;
+        } else if (rate < 1.0) {
+          rateBadge.innerHTML = `${rate.toFixed(2)}x &#9660; Gliding (${Math.round(curMs)} ms)`;
+        } else {
+          rateBadge.innerHTML = `${rate.toFixed(2)}x &#9650; Catching Up (${Math.round(curMs)} ms)`;
+        }
+      }
+
       function applyStatus(status) {
         currentStatus = status;
-        liveBadge.classList.toggle("live", status.live);
+        document.body.classList.toggle("is-live", !!status.live);
         liveText.textContent = status.live ? "Live" : "Idle";
         toggleBroadcastBtn.textContent = status.live ? "Stop Broadcast" : "Start Broadcast";
-        toggleBroadcastBtn.classList.toggle("stop", status.live);
+        toggleBroadcastBtn.classList.toggle("stop", !!status.live);
 
-        countBadge.textContent = `${status.client_count} ${status.client_count === 1 ? "Phone" : "Phones"}`;
         ffmpegWarnBanner.classList.toggle("hidden", !!status.mp3_available);
 
         const pct = Math.round((status.gain ?? 1.0) * 100);
         gainSlider.value = String(pct);
         gainLabel.textContent = status.muted ? "MUTED" : `${pct}%`;
-        masterMuteBtn.textContent = status.muted ? "Unmute Stream" : "Mute Stream";
-        masterMuteBtn.style.borderColor = status.muted ? "#ef4444" : "";
-        masterMuteBtn.style.color = status.muted ? "#fca5a5" : "";
+        masterMuteBtn.textContent = status.muted ? "Unmute" : "Mute";
+        masterMuteBtn.classList.toggle("danger", !!status.muted);
+
+        if (typeof status.master_delay_ms === "number") {
+          targetDelayMs = status.master_delay_ms;
+          if (!status.live) {
+            animCurrentDelayMs = status.master_delay_ms;
+            liveTapeRate = 1.0;
+          }
+          highlightDelayControls(status.master_delay_ms, status.glide_speed);
+          updateRateBadge(liveTapeRate, animCurrentDelayMs, targetDelayMs);
+        }
 
         if (typeof status.sync_delay_ms === "number") {
           syncDelaySlider.value = String(status.sync_delay_ms);
           syncDelayLabel.textContent = `${status.sync_delay_ms} ms`;
+          syncDelaySummary.textContent = `${status.sync_delay_ms} ms`;
         }
 
         if (status.live && status.active_device_name) {
-          let text = `Capturing: ${status.active_device_name}`;
+          let txt = `Capturing: ${status.active_device_name}`;
           if (status.silent_mode) {
-            text += status.restored_device_name
-              ? ` · Silent Laptop Mode active (will restore "${status.restored_device_name}" on Stop)`
-              : " · Silent Laptop Mode active";
+            txt += status.restored_device_name
+              ? ` · Silent Mode (restores "${status.restored_device_name}" on Stop)`
+              : " · Silent Mode active";
           }
-          activeInfoBanner.textContent = text;
+          activeInfoBanner.textContent = txt;
           activeInfoBanner.classList.remove("hidden");
         } else {
           activeInfoBanner.classList.add("hidden");
         }
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, (ch) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+        }[ch]));
       }
 
       function formatDuration(unixSec) {
@@ -583,115 +1110,144 @@
 
       function renderClients(clients) {
         currentClients = clients;
-        clientSubCount.textContent = `${clients.length} active`;
-        countBadge.textContent = `${clients.length} ${clients.length === 1 ? "Phone" : "Phones"}`;
+        clientCountText.textContent = `${clients.length} ${clients.length === 1 ? "phone" : "phones"} active`;
 
         if (!clients.length) {
-          clientsEmpty.classList.remove("hidden");
-          clientsTable.classList.add("hidden");
-          clientsBody.innerHTML = "";
+          phoneGrid.innerHTML = `<div class="empty-phones">No phones connected yet — scan the QR code on the right to start synchronized playback.</div>`;
           return;
         }
-        clientsEmpty.classList.add("hidden");
-        clientsTable.classList.remove("hidden");
 
-        clientsBody.innerHTML = clients.map((c) => {
-          const isPocket = c.mode === "pocket_mp3";
-          const modeTag = isPocket
-            ? `<span class="mode-tag pocket">MP3 (Unsynced)</span>`
-            : `<span class="mode-tag ws">Synced WS</span>`;
+        const nowSec = Math.floor(Date.now() / 1000);
+        phoneGrid.innerHTML = clients.map((c) => {
+          const isMp3 = c.mode === "pocket_mp3";
+          const age = Math.max(0, nowSec - c.connected_at_unix);
+          const ringClass = isMp3 ? "mp3" : (age < 2 ? "locking" : "");
+          const modePill = isMp3
+            ? `<span class="mode-pill mp3">MP3</span>`
+            : `<span class="mode-pill">Synced WS</span>`;
           return `
-            <tr>
-              <td><strong>${escapeHtml(c.device_label)}</strong></td>
-              <td style="font-family:monospace;color:#cbd5e1;">${escapeHtml(c.ip)}</td>
-              <td>${modeTag}</td>
-              <td style="color:#94a3b8;">${formatDuration(c.connected_at_unix)}</td>
-              <td style="text-align:right;">
-                <button class="btn-danger" data-kick="${escapeHtml(c.id)}" type="button">Kick</button>
-              </td>
-            </tr>
+            <div class="phone-card" data-phone-card>
+              <div class="phone-left">
+                <div class="sync-ring ${ringClass}">&#128241;</div>
+                <div class="phone-meta">
+                  <div class="phone-name">${escapeHtml(c.device_label)}</div>
+                  <div class="phone-sub">${escapeHtml(c.ip)} · ${formatDuration(c.connected_at_unix)}</div>
+                </div>
+              </div>
+              <div class="phone-right">
+                ${modePill}
+                <button class="chip-btn danger" data-kick="${escapeHtml(c.id)}" type="button">Kick</button>
+              </div>
+            </div>
           `;
         }).join("");
       }
 
-      function escapeHtml(s) {
-        return String(s).replace(/[&<>"']/g, (ch) => ({
-          "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
-        }[ch]));
-      }
+      // Send Master Delay updates to Rust TapeDelayLine
+      let delayDebounce = null;
+      function setMasterDelay(ms, speed = null, immediate = false) {
+        const clamped = Math.max(0, Math.min(5000, Math.round(ms)));
+        targetDelayMs = clamped;
+        highlightDelayControls(clamped, speed || currentStatus.glide_speed);
+        const payload = { master_delay_ms: clamped };
+        if (speed) payload.glide_speed = speed;
 
-      function applyLevels(lv) {
-        const lPct = Math.min(100, Math.pow(lv.left_rms || 0, 0.55) * 100);
-        const rPct = Math.min(100, Math.pow(lv.right_rms || 0, 0.55) * 100);
-        const lpPct = Math.min(100, Math.pow(lv.left_peak || 0, 0.55) * 100);
-        const rpPct = Math.min(100, Math.pow(lv.right_peak || 0, 0.55) * 100);
+        const send = () => {
+          apiFetch("/api/admin/delay", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          })
+            .then((r) => r.json())
+            .then(applyStatus)
+            .catch(() => {});
+        };
 
-        vuL.style.width = `${lPct.toFixed(1)}%`;
-        vuR.style.width = `${rPct.toFixed(1)}%`;
-        peakL.style.left = `${lpPct.toFixed(1)}%`;
-        peakR.style.left = `${rpPct.toFixed(1)}%`;
-        peakL.style.opacity = lpPct > 2 ? "0.85" : "0";
-        peakR.style.opacity = rpPct > 2 ? "0.85" : "0";
-      }
-
-      async function loadState() {
-        showError("");
-        try {
-          const res = await fetch("/api/admin/state", { cache: "no-store" });
-          const data = await res.json();
-
-          // Populate virtual sinks dropdown
-          const sinks = data.devices.filter((d) => d.kind === "render" && d.is_virtual_sink);
-          const allRenders = data.devices.filter((d) => d.kind === "render");
-          const sinkChoices = sinks.length ? sinks : allRenders;
-
-          virtualSinkSelect.innerHTML = sinkChoices.map((d) => {
-            const tag = d.is_virtual_sink ? " [Virtual]" : "";
-            return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${tag}</option>`;
-          }).join("");
-
-          if (data.preferred_virtual_sink_id) {
-            virtualSinkSelect.value = data.preferred_virtual_sink_id;
-          }
-          if (!sinks.length && !data.status.live) {
-            silentToggle.checked = false;
-          }
-
-          // Populate full device list
-          deviceSelect.innerHTML = data.devices.map((d) => {
-            const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
-            const def = d.is_default ? " ★ Default" : "";
-            return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
-          }).join("");
-
-          const defaultRender = data.devices.find((d) => d.kind === "render" && d.is_default);
-          if (defaultRender) deviceSelect.value = defaultRender.id;
-
-          // Populate network interfaces
-          ipSelect.innerHTML = data.interfaces.map((iface) => {
-            const rec = iface.recommended ? " (Recommended)" : "";
-            return `<option value="${escapeHtml(iface.ip)}">${escapeHtml(iface.ip)} — ${escapeHtml(iface.name)}${rec}</option>`;
-          }).join("");
-          ipSelect.value = data.selected_ip;
-
-          qrBox.innerHTML = data.qr_svg;
-          listenerUrlEl.textContent = data.listener_url;
-          fwCmdEl.textContent = data.firewall_command;
-
-          updateSilentVisibility();
-          applyStatus(data.status);
-          renderClients(data.clients || []);
-        } catch (err) {
-          showError(`Failed to load dashboard state: ${err.message}`);
+        clearTimeout(delayDebounce);
+        if (immediate) {
+          send();
+        } else {
+          delayDebounce = setTimeout(send, 20);
         }
       }
 
+      delaySlider.addEventListener("input", () => {
+        setMasterDelay(parseInt(delaySlider.value, 10));
+      });
+      delayInput.addEventListener("change", () => {
+        const v = parseInt(delayInput.value, 10);
+        setMasterDelay(Number.isFinite(v) ? v : 0, null, true);
+      });
+      resetDelayBtn.addEventListener("click", () => setMasterDelay(0, null, true));
+
+      document.querySelectorAll("[data-nudge]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const delta = parseInt(btn.getAttribute("data-nudge"), 10);
+          setMasterDelay(targetDelayMs + delta, null, true);
+        });
+      });
+
+      presetRow.querySelectorAll("[data-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const ms = parseInt(btn.getAttribute("data-preset"), 10);
+          setMasterDelay(ms, null, true);
+        });
+      });
+
+      glideGroup.querySelectorAll("[data-speed]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const speed = btn.getAttribute("data-speed");
+          setMasterDelay(targetDelayMs, speed, true);
+        });
+      });
+
+      // Gain & Mute
+      let gainDebounce = null;
+      function sendGain(gain, muted) {
+        apiFetch("/api/admin/gain", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ gain, muted }),
+        })
+          .then((r) => r.json())
+          .then(applyStatus)
+          .catch(() => {});
+      }
+      gainSlider.addEventListener("input", () => {
+        const g = parseInt(gainSlider.value, 10) / 100;
+        gainLabel.textContent = `${Math.round(g * 100)}%`;
+        clearTimeout(gainDebounce);
+        gainDebounce = setTimeout(() => sendGain(g, false), 35);
+      });
+      gainResetBtn.addEventListener("click", () => sendGain(1.0, false));
+      masterMuteBtn.addEventListener("click", () => sendGain(null, !currentStatus.muted));
+
+      // Advanced Sync Delay
+      let syncDebounce = null;
+      syncDelaySlider.addEventListener("input", () => {
+        const ms = parseInt(syncDelaySlider.value, 10);
+        syncDelayLabel.textContent = `${ms} ms`;
+        syncDelaySummary.textContent = `${ms} ms`;
+        clearTimeout(syncDebounce);
+        syncDebounce = setTimeout(() => {
+          apiFetch("/api/admin/sync-delay", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sync_delay_ms: ms }),
+          })
+            .then((r) => r.json())
+            .then(applyStatus)
+            .catch(() => {});
+        }, 60);
+      });
+
+      // Broadcast Start/Stop
       async function toggleBroadcast() {
         showError("");
         toggleBroadcastBtn.disabled = true;
         try {
           if (currentStatus.live) {
-            const res = await fetch("/api/admin/stop", { method: "POST" });
+            const res = await apiFetch("/api/admin/stop", { method: "POST" });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || "Stop failed");
             applyStatus(data);
@@ -699,12 +1255,12 @@
             const payload = {
               silent_mode: silentToggle.checked,
               capture_device_id: deviceSelect.value || null,
-              virtual_sink_id: virtualSinkSelect.value || null
+              virtual_sink_id: virtualSinkSelect.value || null,
             };
-            const res = await fetch("/api/admin/start", {
+            const res = await apiFetch("/api/admin/start", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload)
+              body: JSON.stringify(payload),
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || "Start failed");
@@ -717,28 +1273,144 @@
         }
       }
 
-      let gainDebounce = null;
-      function sendGain(gain, muted) {
-        fetch("/api/admin/gain", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ gain, muted })
-        })
-          .then((r) => r.json())
-          .then(applyStatus)
-          .catch(() => {});
+      toggleBroadcastBtn.addEventListener("click", toggleBroadcast);
+      refreshBtn.addEventListener("click", loadState);
+      silentToggle.addEventListener("change", updateSilentVisibility);
+
+      ipSelect.addEventListener("change", async () => {
+        const res = await apiFetch(`/api/admin/qr?ip=${encodeURIComponent(ipSelect.value)}`);
+        const data = await res.json();
+        qrBox.innerHTML = data.qr_svg;
+        listenerUrlEl.textContent = data.listener_url;
+      });
+
+      function copyWithFeedback(text, btn, defaultLabel) {
+        sendIpc(`copy:${text}`);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = defaultLabel; }, 1200);
       }
 
+      copyUrlBtn.addEventListener("click", () =>
+        copyWithFeedback(listenerUrlEl.textContent, copyUrlBtn, "Copy")
+      );
+      copyFwBtn.addEventListener("click", () =>
+        copyWithFeedback(fwCmdEl.textContent, copyFwBtn, "Copy Firewall Command")
+      );
+
+      phoneGrid.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("[data-kick]");
+        if (!btn) return;
+        btn.disabled = true;
+        await apiFetch(`/api/admin/kick/${encodeURIComponent(btn.getAttribute("data-kick"))}`, {
+          method: "POST",
+        });
+      });
+
+      async function loadState() {
+        showError("");
+        try {
+          const res = await apiFetch("/api/admin/state");
+          const data = await res.json();
+
+          const sinks = data.devices.filter((d) => d.kind === "render" && d.is_virtual_sink);
+          const allRenders = data.devices.filter((d) => d.kind === "render");
+          const sinkChoices = sinks.length ? sinks : allRenders;
+
+          virtualSinkSelect.innerHTML = sinkChoices.map((d) => {
+            const tag = d.is_virtual_sink ? " [Virtual]" : "";
+            return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${tag}</option>`;
+          }).join("");
+          if (data.preferred_virtual_sink_id) {
+            virtualSinkSelect.value = data.preferred_virtual_sink_id;
+          }
+          if (!sinks.length && !data.status.live) {
+            silentToggle.checked = false;
+          }
+
+          deviceSelect.innerHTML = data.devices.map((d) => {
+            const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
+            const def = d.is_default ? " ★ Default" : "";
+            return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
+          }).join("");
+          const defaultRender = data.devices.find((d) => d.kind === "render" && d.is_default);
+          if (defaultRender) deviceSelect.value = defaultRender.id;
+
+          ipSelect.innerHTML = data.interfaces.map((iface) => {
+            const rec = iface.recommended ? " (Recommended)" : "";
+            return `<option value="${escapeHtml(iface.ip)}">${escapeHtml(iface.ip)} — ${escapeHtml(iface.name)}${rec}</option>`;
+          }).join("");
+          ipSelect.value = data.selected_ip;
+
+          qrBox.innerHTML = data.qr_svg;
+          listenerUrlEl.textContent = data.listener_url;
+          fwCmdEl.textContent = data.firewall_command;
+
+          updateSilentVisibility();
+          applyStatus(data.status);
+          applyCloseModeUI(true);
+          renderClients(data.clients || []);
+        } catch (err) {
+          showError(`Failed to load studio state: ${err.message}`);
+        }
+      }
+
+      // Admin Real-Time WebSocket (~50 Hz AudioVizFrame + Clients + Status)
       function connectAdminWs() {
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const socket = new WebSocket(`${proto}//${window.location.host}/ws/admin`);
+        const socket = new WebSocket(`${proto}//${window.location.host}/ws/admin?token=${encodeURIComponent(token)}`);
         adminWs = socket;
 
         socket.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === "levels") {
-              applyLevels(msg);
+            if (msg.type === "viz") {
+              vizLevels.lRms = msg.left_rms || 0;
+              vizLevels.rRms = msg.right_rms || 0;
+              vizLevels.lPeak = msg.left_peak || 0;
+              vizLevels.rPeak = msg.right_peak || 0;
+              vizLevels.inRms = msg.input_rms || 0;
+
+              if (Array.isArray(msg.spectrum)) {
+                for (let i = 0; i < BANDS; i++) {
+                  targetSpec[i] = (msg.spectrum[i] || 0) / 255;
+                }
+              }
+              if (Array.isArray(msg.waveform) && msg.waveform.length === 64) {
+                waveSamples = msg.waveform;
+              }
+              if (typeof msg.current_delay_ms === "number") {
+                animCurrentDelayMs = msg.current_delay_ms;
+              }
+              if (typeof msg.target_delay_ms === "number") {
+                targetDelayMs = msg.target_delay_ms;
+              }
+              if (typeof msg.tape_rate === "number") {
+                liveTapeRate = msg.tape_rate;
+              }
+
+              // Spawn traveling delay-wave pulse on pre-delay musical beats / transients
+              const now = performance.now();
+              const deltaIn = vizLevels.inRms - prevInputRms;
+              if (
+                currentStatus.live &&
+                ((vizLevels.inRms > 0.06 && deltaIn > 0.025 && now - lastPulseSpawnMs > 130) ||
+                  (vizLevels.inRms > 0.14 && now - lastPulseSpawnMs > 340))
+              ) {
+                const travelMs = Math.max(180, animCurrentDelayMs);
+                wavePulses.push({
+                  bornMs: now,
+                  travelMs,
+                  strength: Math.min(1.0, 0.35 + vizLevels.inRms * 2.1),
+                });
+                if (wavePulses.length > 28) wavePulses.shift();
+                lastPulseSpawnMs = now;
+              }
+              prevInputRms = vizLevels.inRms;
+
+              updateRateBadge(liveTapeRate, animCurrentDelayMs, targetDelayMs);
             } else if (msg.type === "status") {
               applyStatus(msg);
             } else if (msg.type === "clients") {
@@ -748,79 +1420,366 @@
         };
 
         socket.onclose = () => {
-          if (adminWs === socket) {
-            setTimeout(connectAdminWs, 1500);
-          }
+          if (adminWs === socket) setTimeout(connectAdminWs, 1200);
         };
       }
 
-      toggleBroadcastBtn.addEventListener("click", toggleBroadcast);
-      refreshBtn.addEventListener("click", loadState);
-      silentToggle.addEventListener("change", updateSilentVisibility);
+      // HiDPI Canvas Sizing
+      function resizeCanvas(canvas) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width * dpr));
+        const h = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        return { w: rect.width, h: rect.height, dpr };
+      }
 
-      gainSlider.addEventListener("input", () => {
-        const g = parseInt(gainSlider.value, 10) / 100;
-        gainLabel.textContent = `${Math.round(g * 100)}%`;
-        clearTimeout(gainDebounce);
-        gainDebounce = setTimeout(() => sendGain(g, false), 40);
+      // ============================================================
+      // 60FPS ANIMATION LOOP (Auto-pauses to 0% GPU when hidden)
+      // ============================================================
+      function drawVisualizer(dtSec) {
+        const { w, h, dpr } = resizeCanvas(vizCanvas);
+        const ctx = vizCtx;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        // Subtle studio grid lines
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
+        ctx.lineWidth = 1;
+        for (let i = 1; i <= 3; i++) {
+          const y = (h / 4) * i;
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(w, y);
+          ctx.stroke();
+        }
+
+        // Smooth spectrum bars & gravity peak-hold physics
+        let bassSum = 0;
+        for (let i = 0; i < BANDS; i++) {
+          const tgt = currentStatus.live ? targetSpec[i] : 0;
+          const speed = tgt > smoothSpec[i] ? 24 : 9;
+          smoothSpec[i] += (tgt - smoothSpec[i]) * Math.min(1, dtSec * speed);
+          if (i < 6) bassSum += smoothSpec[i];
+
+          if (smoothSpec[i] >= peakCaps[i]) {
+            peakCaps[i] = smoothSpec[i];
+            peakVel[i] = 0;
+          } else {
+            peakVel[i] += dtSec * 1.45;
+            peakCaps[i] = Math.max(0, peakCaps[i] - peakVel[i] * dtSec);
+          }
+        }
+        smoothBass += (bassSum / 6 - smoothBass) * Math.min(1, dtSec * 14);
+
+        // Subtle bass-reactive border accent on connected phone cards
+        if (currentStatus.live && currentClients.length > 0) {
+          const highlight = smoothBass > 0.25 ? "#10b981" : "#1f2b3d";
+          document.querySelectorAll("[data-phone-card]").forEach((el) => {
+            el.style.borderColor = highlight;
+          });
+        }
+
+        // 1. Spectrum Bars (crisp solid studio colors, no gradients)
+        if (vizMode === "both" || vizMode === "spectrum") {
+          const padX = 12;
+          const usableW = w - padX * 2;
+          const gap = 3;
+          const barW = Math.max(3, (usableW - gap * (BANDS - 1)) / BANDS);
+          const maxH = h - 22;
+
+          for (let i = 0; i < BANDS; i++) {
+            const x = padX + i * (barW + gap);
+            const val = smoothSpec[i];
+            const barH = Math.max(2, val * maxH);
+            const y = h - 8 - barH;
+
+            ctx.fillStyle = val > 0.85 ? "#f59e0b" : val > 0.65 ? "#10b981" : "#0ea5e9";
+            ctx.beginPath();
+            ctx.roundRect(x, y, barW, barH, [2, 2, 0, 0]);
+            ctx.fill();
+
+            // Floating Peak Cap
+            if (peakCaps[i] > 0.02) {
+              const py = h - 8 - peakCaps[i] * maxH;
+              ctx.fillStyle = "#e6edf6";
+              ctx.fillRect(x, py - 2, barW, 2);
+            }
+          }
+        }
+
+        // 2. Flowing Stereo Waveform Ribbon
+        if (vizMode === "both" || vizMode === "wave") {
+          for (let i = 0; i < 64; i++) {
+            const tgt = currentStatus.live ? (waveSamples[i] || 0) / 127 : 0;
+            smoothWave[i] += (tgt - smoothWave[i]) * Math.min(1, dtSec * 22);
+          }
+
+          const midY = vizMode === "wave" ? h * 0.5 : h * 0.34;
+          const amp = vizMode === "wave" ? h * 0.42 : h * 0.24;
+
+          ctx.save();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = currentStatus.live ? "#e6edf6" : "#475569";
+
+          ctx.beginPath();
+          for (let i = 0; i < 64; i++) {
+            const x = (i / 63) * w;
+            const y = midY - smoothWave[i] * amp;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Update stereo VU bars smoothly
+        const lPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.lRms : 0, 0.55) * 100);
+        const rPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.rRms : 0, 0.55) * 100);
+        const lpPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.lPeak : 0, 0.55) * 100);
+        const rpPct = Math.min(100, Math.pow(currentStatus.live ? vizLevels.rPeak : 0, 0.55) * 100);
+        vuL.style.width = `${lPct.toFixed(1)}%`;
+        vuR.style.width = `${rPct.toFixed(1)}%`;
+        peakL.style.left = `${lpPct.toFixed(1)}%`;
+        peakR.style.left = `${rpPct.toFixed(1)}%`;
+        peakL.style.opacity = lpPct > 2 ? "0.9" : "0";
+        peakR.style.opacity = rpPct > 2 ? "0.9" : "0";
+
+        ctx.restore();
+      }
+
+      function drawTapeReel(ctx, cx, cy, r, angle, isGliding) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.95)";
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = isGliding ? "#f59e0b" : "rgba(56, 189, 248, 0.65)";
+        ctx.stroke();
+
+        // 3 analog reel spokes
+        ctx.strokeStyle = "rgba(248, 250, 252, 0.55)";
+        ctx.lineWidth = 2;
+        for (let k = 0; k < 3; k++) {
+          const a = (k * Math.PI * 2) / 3;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * 4, Math.sin(a) * 4);
+          ctx.lineTo(Math.cos(a) * (r - 3.5), Math.sin(a) * (r - 3.5));
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawTapeDelayVisualizer(now, dtSec) {
+        const { w, h, dpr } = resizeCanvas(tapeCanvas);
+        const ctx = tapeCtx;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        const isGliding =
+          currentStatus.live &&
+          (Math.abs(targetDelayMs - animCurrentDelayMs) > 1.2 || Math.abs(liveTapeRate - 1.0) > 0.01);
+
+        // Advance analog tape reel rotation proportional to live varispeed rate
+        if (currentStatus.live) {
+          reelAngle += dtSec * 3.2 * liveTapeRate;
+        }
+
+        // Top section: Analog Tape Reels + Glide Scale Bar (0 .. 5,000 ms)
+        const padX = 52;
+        const trackW = Math.max(80, w - padX * 2);
+        const trackY = 46;
+
+        // Twin reels flanking the upper delay bar
+        drawTapeReel(ctx, 26, trackY, 15, reelAngle, isGliding);
+        drawTapeReel(ctx, w - 26, trackY, 15, reelAngle * 0.92, isGliding);
+
+        // Tape track rail (solid crisp colors)
+        ctx.lineCap = "butt";
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = "#1a2436";
+        ctx.beginPath();
+        ctx.moveTo(padX, trackY);
+        ctx.lineTo(padX + trackW, trackY);
+        ctx.stroke();
+
+        // Active delay fill bar (solid accent)
+        const curFrac = Math.max(0, Math.min(1, animCurrentDelayMs / 5000));
+        const tgtFrac = Math.max(0, Math.min(1, targetDelayMs / 5000));
+        const curX = padX + curFrac * trackW;
+        const tgtX = padX + tgtFrac * trackW;
+
+        ctx.strokeStyle = isGliding ? "#f59e0b" : "#0ea5e9";
+        ctx.beginPath();
+        ctx.moveTo(padX, trackY);
+        ctx.lineTo(curX, trackY);
+        ctx.stroke();
+
+        // Target pin (dashed marker)
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = "#8496ae";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(tgtX, trackY - 13);
+        ctx.lineTo(tgtX, trackY + 13);
+        ctx.stroke();
+        ctx.restore();
+
+        // Gliding Playhead Marker (crisp rounded rect instead of glowing orb)
+        ctx.save();
+        ctx.fillStyle = isGliding ? "#f59e0b" : "#10b981";
+        ctx.beginPath();
+        ctx.roundRect(curX - 4.5, trackY - 9, 9, 18, 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Scale labels
+        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+        ctx.font = "600 10px 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        for (const sec of [0, 1, 2, 3, 4, 5]) {
+          const sx = padX + (sec / 5) * trackW;
+          ctx.fillText(sec === 0 ? "0 ms" : `${sec}s`, sx, trackY - 17);
+        }
+
+        // Bottom section: Live Wave-Travel Propagation (Laptop ---> Phones)
+        const waveY = 108;
+        const leftX = 56;
+        const rightX = w - 56;
+        const span = Math.max(60, rightX - leftX);
+
+        // Propagation conduit
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+        ctx.beginPath();
+        ctx.moveTo(leftX + 18, waveY);
+        ctx.lineTo(rightX - 18, waveY);
+        ctx.stroke();
+
+        // Traveling wave pulses spawned by pre-delay laptop beats
+        wavePulses = wavePulses.filter((p) => now - p.bornMs <= p.travelMs + 60);
+        for (const p of wavePulses) {
+          const prog = Math.min(1, (now - p.bornMs) / p.travelMs);
+          const px = leftX + 18 + prog * (span - 36);
+          const alpha = Math.sin(prog * Math.PI) * 0.95;
+          const r = 4 + p.strength * 8;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(px, waveY, r, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(56, 189, 248, ${(alpha * 0.45).toFixed(2)})`;
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(px, waveY, 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(186, 230, 253, ${alpha.toFixed(2)})`;
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Left Node: Laptop Input (crisp solid rounded square)
+        const inGlow = currentStatus.live ? Math.min(1, vizLevels.inRms * 3.5) : 0;
+        ctx.save();
+        const lSize = 26 + inGlow * 4;
+        ctx.beginPath();
+        ctx.roundRect(leftX - lSize / 2, waveY - lSize / 2, lSize, lSize, 5);
+        ctx.fillStyle = inGlow > 0.2 ? "#0c2d44" : "#111824";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#0ea5e9";
+        ctx.stroke();
+        ctx.fillStyle = "#e6edf6";
+        ctx.font = "700 10px 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("LAPTOP", leftX, waveY + 29);
+        ctx.restore();
+
+        // Right Node: Phones Output (crisp solid rounded square)
+        const outEnergy = Math.max(vizLevels.lRms, vizLevels.rRms);
+        const outGlow = currentStatus.live ? Math.min(1, outEnergy * 3.5) : 0;
+        ctx.save();
+        const rSize = 26 + outGlow * 4;
+        ctx.beginPath();
+        ctx.roundRect(rightX - rSize / 2, waveY - rSize / 2, rSize, rSize, 5);
+        ctx.fillStyle = outGlow > 0.2 ? "#0d2e26" : "#111824";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#10b981";
+        ctx.stroke();
+        ctx.fillStyle = "#e6edf6";
+        ctx.font = "700 10px 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`PHONES (${currentClients.length})`, rightX, waveY + 29);
+        ctx.restore();
+
+        // Center live travel caption
+        ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+        ctx.font = "600 11px ui-monospace, Consolas, monospace";
+        ctx.textAlign = "center";
+        const caption =
+          animCurrentDelayMs < 0.5
+            ? "Direct Pass-Through (0 ms added delay)"
+            : `Audio Delay Travel: ${animCurrentDelayMs.toFixed(0)} ms`;
+        ctx.fillText(caption, w / 2, waveY - 16);
+
+        ctx.restore();
+      }
+
+      function animLoop(now) {
+        if (document.hidden) {
+          rafId = null;
+          return;
+        }
+        const dtSec = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+        lastFrameTime = now;
+
+        drawVisualizer(dtSec);
+        drawTapeDelayVisualizer(now, dtSec);
+        rafId = requestAnimationFrame(animLoop);
+      }
+
+      function startAnimLoop() {
+        if (!rafId && !document.hidden) {
+          lastFrameTime = performance.now();
+          rafId = requestAnimationFrame(animLoop);
+        }
+      }
+
+      // Smart Idle: halt GPU animation frames when hidden to tray
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+        } else {
+          startAnimLoop();
+        }
       });
 
-      gainResetBtn.addEventListener("click", () => sendGain(1.0, false));
-      masterMuteBtn.addEventListener("click", () => sendGain(null, !currentStatus.muted));
-
-      let syncDelayDebounce = null;
-      syncDelaySlider.addEventListener("input", () => {
-        const ms = parseInt(syncDelaySlider.value, 10);
-        syncDelayLabel.textContent = `${ms} ms`;
-        clearTimeout(syncDelayDebounce);
-        syncDelayDebounce = setTimeout(() => {
-          fetch("/api/admin/sync-delay", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sync_delay_ms: ms })
-          })
-            .then((r) => r.json())
-            .then(applyStatus)
-            .catch(() => {});
-        }, 60);
-      });
-
-      ipSelect.addEventListener("change", async () => {
-        const res = await fetch(`/api/admin/qr?ip=${encodeURIComponent(ipSelect.value)}`);
-        const data = await res.json();
-        qrBox.innerHTML = data.qr_svg;
-        listenerUrlEl.textContent = data.listener_url;
-      });
-
-      copyUrlBtn.addEventListener("click", () => {
-        navigator.clipboard.writeText(listenerUrlEl.textContent).then(() => {
-          copyUrlBtn.textContent = "Copied!";
-          setTimeout(() => { copyUrlBtn.textContent = "Copy"; }, 1200);
-        });
-      });
-
-      copyFwBtn.addEventListener("click", () => {
-        navigator.clipboard.writeText(fwCmdEl.textContent).then(() => {
-          copyFwBtn.textContent = "Copied!";
-          setTimeout(() => { copyFwBtn.textContent = "Copy Firewall Command"; }, 1200);
-        });
-      });
-
-      clientsBody.addEventListener("click", async (ev) => {
-        const btn = ev.target.closest("[data-kick]");
-        if (!btn) return;
-        const id = btn.getAttribute("data-kick");
-        btn.disabled = true;
-        await fetch(`/api/admin/kick/${encodeURIComponent(id)}`, { method: "POST" });
-      });
-
-      // Keep connected durations ticking every second
+      // Keep phone durations ticking every second
       setInterval(() => {
-        if (currentClients.length) renderClients(currentClients);
+        if (currentClients.length && !document.hidden) renderClients(currentClients);
       }, 1000);
 
+      applyCloseModeUI(false);
       loadState();
       connectAdminWs();
+      startAnimLoop();
     })();
   </script>
 </body>

@@ -1,4 +1,7 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod audio;
+mod desktop;
 mod server;
 mod stream;
 mod tray;
@@ -16,15 +19,25 @@ use crate::stream::hub::AppState;
 
 struct CliOptions {
     port: u16,
-    open_browser: bool,
     headless: bool,
+    print_token: bool,
+}
+
+fn attach_parent_console_if_present() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn parse_cli() -> CliOptions {
     let mut opts = CliOptions {
         port: 8080,
-        open_browser: true,
         headless: false,
+        print_token: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -36,19 +49,20 @@ fn parse_cli() -> CliOptions {
                     }
                 }
             }
-            "--no-open" => opts.open_browser = false,
             "--headless" => {
                 opts.headless = true;
-                opts.open_browser = false;
+            }
+            "--print-token" => {
+                opts.print_token = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "LAN Audio Cast — Multi-phone Wi-Fi Audio Broadcaster\n\
+                    "LAN Audio Cast — Native Windows Desktop Multi-Phone Audio Broadcaster\n\
                      Usage: lan-audio-cast [OPTIONS]\n\n\
                      Options:\n\
                        -p, --port <PORT>   HTTP/WebSocket port to bind (default: 8080)\n\
-                       --no-open           Do not open the Admin Dashboard in browser on startup\n\
-                       --headless          Run without the Windows System Tray (console mode)\n\
+                       --headless          Run without the native desktop window (console mode)\n\
+                       --print-token       Print internal desktop API token in headless mode\n\
                        -h, --help          Show this help message"
                 );
                 std::process::exit(0);
@@ -60,6 +74,8 @@ fn parse_cli() -> CliOptions {
 }
 
 fn main() -> Result<()> {
+    attach_parent_console_if_present();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -96,21 +112,24 @@ fn main() -> Result<()> {
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], opts.port));
     let server_state = Arc::clone(&state);
 
-    // Bind TCP listener synchronously via Tokio before starting the tray so port conflicts fail fast.
     let listener = rt.block_on(async {
-        tokio::net::TcpListener::bind(bind_addr)
-            .await
-            .with_context(|| format!("Failed to bind {bind_addr} — is another app using port {}?", opts.port))
+        tokio::net::TcpListener::bind(bind_addr).await.with_context(|| {
+            format!(
+                "Failed to bind {bind_addr} — is another instance already using port {}?",
+                opts.port
+            )
+        })
     })?;
 
     let lan_ip = primary_lan_ip();
-    let admin_url = format!("http://127.0.0.1:{}/admin", opts.port);
     let listener_url = format!("http://{}:{}", lan_ip, opts.port);
 
     info!("========================================================");
-    info!(" LAN Audio Cast is running!");
-    info!(" Host Admin Dashboard : {admin_url}");
-    info!(" Phone Listener URL   : {listener_url}");
+    info!(" LAN Audio Cast Desktop is running!");
+    info!(" Phone Listener URL : {listener_url}");
+    if opts.headless && opts.print_token {
+        println!("DESKTOP_TOKEN={}", state.desktop_token);
+    }
     info!("========================================================");
 
     let mut shutdown_rx = state.subscribe_shutdown();
@@ -136,13 +155,8 @@ fn main() -> Result<()> {
         }
     });
 
-    if opts.open_browser {
-        if let Err(err) = open::that(&admin_url) {
-            warn!("Could not auto-open browser ({admin_url}): {err}");
-        }
-    }
-
     if opts.headless {
+        state.set_window_visible(true);
         let mut wait_shutdown = state.subscribe_shutdown();
         rt.block_on(async move {
             while !*wait_shutdown.borrow_and_update() {
@@ -151,16 +165,8 @@ fn main() -> Result<()> {
                 }
             }
         });
-    } else if let Err(err) = tray::run_tray_loop(Arc::clone(&state), rt.handle().clone()) {
-        warn!("System Tray failed ({err:#}); falling back to console mode");
-        let mut wait_shutdown = state.subscribe_shutdown();
-        rt.block_on(async move {
-            while !*wait_shutdown.borrow_and_update() {
-                if wait_shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
+    } else if let Err(err) = desktop::run_desktop_app(Arc::clone(&state), rt.handle().clone()) {
+        error!("Native desktop window error: {err:#}");
     }
 
     // Final guaranteed cleanup

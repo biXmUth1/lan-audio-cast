@@ -18,9 +18,11 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows_core::{HSTRING, PCWSTR};
 
+use super::delay::TapeDelayLine;
 use super::devices::{create_enumerator, ComGuard};
+use super::fft::AudioAnalyzer;
 use super::{
-    server_epoch, AudioLevels, DeviceKind, SharedAudioControls, FRAME_DURATION_MS,
+    server_epoch, AudioLevels, AudioVizFrame, DeviceKind, SharedAudioControls, FRAME_DURATION_MS,
     SAMPLES_PER_CHUNK, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 
@@ -62,17 +64,17 @@ enum NativeFormat {
     Float32 { sample_rate: u32, channels: u16 },
 }
 
-pub fn start_capture<F, L>(
+pub fn start_capture<F, V>(
     device_id: String,
     device_kind: DeviceKind,
     controls: SharedAudioControls,
     seq_counter: Arc<AtomicU32>,
     mut on_chunk: F,
-    mut on_levels: L,
+    mut on_viz: V,
 ) -> Result<CaptureHandle>
 where
     F: FnMut(PcmChunk) + Send + 'static,
-    L: FnMut(AudioLevels) + Send + 'static,
+    V: FnMut(AudioVizFrame) + Send + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
@@ -95,7 +97,7 @@ where
                         seq_counter,
                         thread_stop,
                         &mut on_chunk,
-                        &mut on_levels,
+                        &mut on_viz,
                     );
                 }
                 Err(err) => {
@@ -264,7 +266,7 @@ unsafe fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<NativeFormat> {
     }
 }
 
-fn capture_loop<F, L>(
+fn capture_loop<F, V>(
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
     native_fmt: NativeFormat,
@@ -272,17 +274,18 @@ fn capture_loop<F, L>(
     seq_counter: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     on_chunk: &mut F,
-    on_levels: &mut L,
+    on_viz: &mut V,
 ) where
     F: FnMut(PcmChunk),
-    L: FnMut(AudioLevels),
+    V: FnMut(AudioVizFrame),
 {
     let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 8);
     let mut scratch_stereo = Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4);
+    let mut delay_line = TapeDelayLine::new();
+    let mut analyzer = AudioAnalyzer::new();
 
     let tick = Duration::from_millis(FRAME_DURATION_MS);
     let mut next_deadline = Instant::now() + tick;
-    let mut level_counter: u32 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Drain all available WASAPI packets into our normalized 48kHz stereo i16 queue.
@@ -315,6 +318,17 @@ fn capture_loop<F, L>(
                 }
             }
 
+            // 1. Tap pre-delay laptop input energy (for the Delay Wave Timeline emitter)
+            let input_rms = compute_mono_rms(&frame_samples);
+
+            // 2. Run Analog Tape-Glide Master Delay (0..=5000 ms, Hermite cubic varispeed)
+            let target_delay_ms = controls.target_delay_ms();
+            let glide_speed = controls.glide_speed();
+            let delay_tel =
+                delay_line.process_interleaved_i16(&mut frame_samples, target_delay_ms, glide_speed);
+            controls.store_delay_telemetry(delay_tel.current_delay_ms, delay_tel.tape_rate);
+
+            // 3. Apply Master Gain / Mute & measure post-delay stereo VU levels
             let gain = controls.gain();
             let muted = controls.is_muted();
             let levels = apply_gain_and_measure(&mut frame_samples, gain, muted);
@@ -336,10 +350,21 @@ fn capture_loop<F, L>(
                 pcm_bytes: buf.freeze(),
             });
 
-            // Emit VU meter update every 2 chunks (~25 Hz)
-            level_counter = level_counter.wrapping_add(1);
-            if level_counter % 2 == 0 {
-                on_levels(levels);
+            // 4. Smart Idle: compute 32-band FFT + 64-pt waveform only while desktop window is visible
+            if controls.is_window_visible() {
+                let (spectrum, waveform) = analyzer.analyze_interleaved_i16(&frame_samples);
+                on_viz(AudioVizFrame {
+                    left_rms: levels.left_rms,
+                    right_rms: levels.right_rms,
+                    left_peak: levels.left_peak,
+                    right_peak: levels.right_peak,
+                    input_rms: if muted { 0.0 } else { input_rms },
+                    spectrum,
+                    waveform,
+                    current_delay_ms: delay_tel.current_delay_ms,
+                    target_delay_ms,
+                    tape_rate: delay_tel.tape_rate,
+                });
             }
 
             next_deadline += tick;
@@ -352,10 +377,25 @@ fn capture_loop<F, L>(
         }
     }
 
+    // Reset live readback cleanly on stop
+    controls.store_delay_telemetry(controls.target_delay_ms() as f32, 1.0);
+
     unsafe {
         let _ = audio_client.Stop();
     }
     info!("WASAPI capture loop stopped cleanly");
+}
+
+fn compute_mono_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let v = s as f64 / 32768.0;
+        sum_sq += v * v;
+    }
+    (sum_sq / samples.len() as f64).sqrt().clamp(0.0, 1.0) as f32
 }
 
 fn drain_wasapi_packets(

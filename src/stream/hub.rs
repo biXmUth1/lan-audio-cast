@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,10 +13,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::audio::capture::{start_capture, CaptureHandle, PcmChunk};
+use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
 use crate::audio::policy::DefaultEndpointGuard;
 use crate::audio::{
-    preferred_virtual_sink, AudioControls, AudioDeviceInfo, AudioLevels, DeviceKind,
+    preferred_virtual_sink, AudioControls, AudioDeviceInfo, AudioVizFrame, DeviceKind,
     SharedAudioControls, DEFAULT_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS, MIN_SYNC_DELAY_MS,
     TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
@@ -59,7 +60,12 @@ pub struct BroadcastStatusSnapshot {
     pub restored_device_name: Option<String>,
     pub gain: f32,
     pub muted: bool,
+    pub master_delay_ms: u32,
+    pub current_delay_ms: f32,
+    pub tape_rate: f32,
+    pub glide_speed: GlideSpeed,
     pub sync_delay_ms: u32,
+    pub close_to_tray: bool,
     pub sample_rate: u32,
     pub channels: u16,
     pub mp3_available: bool,
@@ -69,7 +75,7 @@ pub struct BroadcastStatusSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminEvent {
-    Levels(AudioLevels),
+    Viz(AudioVizFrame),
     Status(BroadcastStatusSnapshot),
     Clients { clients: Vec<ClientInfo> },
 }
@@ -86,6 +92,7 @@ struct ActiveSession {
 
 pub struct AppState {
     pub port: u16,
+    pub desktop_token: String,
     pub pcm_tx: broadcast::Sender<PcmChunk>,
     pub mp3_tx: broadcast::Sender<Bytes>,
     pub admin_tx: broadcast::Sender<AdminEvent>,
@@ -93,6 +100,7 @@ pub struct AppState {
     pub ffmpeg_available: bool,
     sync_delay_ms: AtomicU32,
     sync_config_tx: watch::Sender<u32>,
+    close_to_tray: AtomicBool,
     seq_counter: Arc<AtomicU32>,
     session: Mutex<Option<ActiveSession>>,
     clients: RwLock<HashMap<Uuid, ClientEntry>>,
@@ -103,19 +111,20 @@ impl AppState {
     pub fn new(port: u16) -> Arc<Self> {
         let (pcm_tx, _) = broadcast::channel(64);
         let (mp3_tx, _) = broadcast::channel(128);
-        let (admin_tx, _) = broadcast::channel(64);
+        let (admin_tx, _) = broadcast::channel(96);
         let (shutdown_tx, _) = watch::channel(false);
         let (sync_config_tx, _) = watch::channel(DEFAULT_SYNC_DELAY_MS);
         let ffmpeg_available = is_ffmpeg_available();
 
         if ffmpeg_available {
-            info!("FFmpeg detected on PATH — Pocket MP3 Mode enabled");
+            info!("FFmpeg detected on PATH — MP3 Radio fallback enabled");
         } else {
             warn!("FFmpeg not found on PATH — only Synced WebSocket Mode will work");
         }
 
         Arc::new(Self {
             port,
+            desktop_token: Uuid::new_v4().to_string(),
             pcm_tx,
             mp3_tx,
             admin_tx,
@@ -123,6 +132,7 @@ impl AppState {
             ffmpeg_available,
             sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             sync_config_tx,
+            close_to_tray: AtomicBool::new(true),
             seq_counter: Arc::new(AtomicU32::new(1)),
             session: Mutex::new(None),
             clients: RwLock::new(HashMap::new()),
@@ -145,6 +155,41 @@ impl AppState {
         let snapshot = self.status_snapshot();
         let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
         snapshot
+    }
+
+    pub fn set_master_delay(
+        &self,
+        delay_ms: Option<u32>,
+        glide_speed: Option<GlideSpeed>,
+    ) -> BroadcastStatusSnapshot {
+        if let Some(ms) = delay_ms {
+            self.controls.set_target_delay_ms(ms);
+            if !self.is_live() {
+                self.controls
+                    .store_delay_telemetry(self.controls.target_delay_ms() as f32, 1.0);
+            }
+        }
+        if let Some(speed) = glide_speed {
+            self.controls.set_glide_speed(speed);
+        }
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.close_to_tray.load(Ordering::Relaxed)
+    }
+
+    pub fn set_close_to_tray(&self, close_to_tray: bool) -> BroadcastStatusSnapshot {
+        self.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn set_window_visible(&self, visible: bool) {
+        self.controls.set_window_visible(visible);
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -183,7 +228,12 @@ impl AppState {
             restored_device_name,
             gain: self.controls.gain(),
             muted: self.controls.is_muted(),
+            master_delay_ms: self.controls.target_delay_ms(),
+            current_delay_ms: self.controls.current_delay_ms(),
+            tape_rate: self.controls.current_tape_rate(),
+            glide_speed: self.controls.glide_speed(),
             sync_delay_ms: self.sync_delay_ms(),
+            close_to_tray: self.close_to_tray(),
             sample_rate: TARGET_SAMPLE_RATE,
             channels: TARGET_CHANNELS,
             mp3_available: self.ffmpeg_available,
@@ -247,7 +297,7 @@ impl AppState {
         };
 
         let pcm_tx = self.pcm_tx.clone();
-        let admin_tx_levels = self.admin_tx.clone();
+        let admin_tx_viz = self.admin_tx.clone();
         let controls = Arc::clone(&self.controls);
 
         let capture_res = start_capture(
@@ -258,8 +308,8 @@ impl AppState {
             move |chunk| {
                 let _ = pcm_tx.send(chunk);
             },
-            move |levels| {
-                let _ = admin_tx_levels.send(AdminEvent::Levels(levels));
+            move |viz| {
+                let _ = admin_tx_viz.send(AdminEvent::Viz(viz));
             },
         );
 
@@ -310,7 +360,6 @@ impl AppState {
         };
 
         if let Some(mut active) = prev {
-            // Stop capture & encoder first, then restore Windows default playback device
             drop(active._mp3_encoder);
             drop(active._capture);
             if let Some(guard) = active.endpoint_guard.take() {
@@ -320,12 +369,19 @@ impl AppState {
         }
 
         let snapshot = self.status_snapshot();
-        let _ = self.admin_tx.send(AdminEvent::Levels(AudioLevels::default()));
+        let mut idle_viz = AudioVizFrame::default();
+        idle_viz.target_delay_ms = self.controls.target_delay_ms();
+        idle_viz.current_delay_ms = idle_viz.target_delay_ms as f32;
+        let _ = self.admin_tx.send(AdminEvent::Viz(idle_viz));
         let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
         snapshot
     }
 
-    pub fn set_gain_and_mute(&self, gain: Option<f32>, muted: Option<bool>) -> BroadcastStatusSnapshot {
+    pub fn set_gain_and_mute(
+        &self,
+        gain: Option<f32>,
+        muted: Option<bool>,
+    ) -> BroadcastStatusSnapshot {
         if let Some(g) = gain {
             self.controls.set_gain(g);
         }
@@ -431,7 +487,8 @@ pub fn parse_user_agent(ua: &str) -> String {
         "Device"
     };
 
-    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/") {
+    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/")
+    {
         "Edge"
     } else if lower.contains("firefox") || lower.contains("fxios") {
         "Firefox"
@@ -469,8 +526,12 @@ mod tests {
 
         let clients = state.list_clients();
         assert_eq!(clients.len(), 2);
-        assert!(clients.iter().any(|c| c.id == id1 && c.device_label == "iPhone · Safari"));
-        assert!(clients.iter().any(|c| c.id == id2 && c.device_label == "Android · Chrome"));
+        assert!(clients
+            .iter()
+            .any(|c| c.id == id1 && c.device_label == "iPhone · Safari"));
+        assert!(clients
+            .iter()
+            .any(|c| c.id == id2 && c.device_label == "Android · Chrome"));
 
         assert!(state.kick_client(id1));
         assert!(kick1.try_recv().is_ok(), "Kick signal should fire immediately");

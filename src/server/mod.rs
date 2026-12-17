@@ -22,6 +22,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
 use crate::audio::{preferred_virtual_sink, server_now_us, AudioDeviceInfo};
 use crate::server::network::{generate_qr_svg, list_lan_interfaces, NetworkInterfaceInfo};
@@ -32,6 +33,21 @@ use crate::stream::hub::{
 const LISTENER_HTML: &str = include_str!("../../web/listener.html");
 const ADMIN_HTML: &str = include_str!("../../web/admin.html");
 
+const DESKTOP_ONLY_NOTICE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>LAN Audio Cast</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0a0e14; color:#e6edf6;
+         font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; padding:24px; }
+  .box { max-width:440px; text-align:center; background:#111824; border:1px solid #1f2b3d;
+         border-radius:6px; padding:24px 22px; }
+  h1 { margin:0 0 10px; font-size:1.15rem; color:#0ea5e9; }
+  p { margin:0; color:#8496ae; line-height:1.55; font-size:0.9rem; }
+</style></head>
+<body><div class="box">
+  <h1>Desktop App Only</h1>
+  <p>LAN Audio Cast host controls run inside the standalone Windows desktop window, not in a web browser. Open the window from your taskbar or System Tray.</p>
+</div></body></html>"#;
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/admin", get(serve_admin_html))
@@ -39,11 +55,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/start", post(admin_start_broadcast))
         .route("/api/admin/stop", post(admin_stop_broadcast))
         .route("/api/admin/gain", post(admin_set_gain))
+        .route("/api/admin/delay", post(admin_set_delay))
         .route("/api/admin/sync-delay", post(admin_set_sync_delay))
+        .route("/api/admin/window-prefs", post(admin_set_window_prefs))
         .route("/api/admin/kick/{id}", post(admin_kick_client))
         .route("/api/admin/qr", get(admin_get_qr))
         .route("/ws/admin", get(admin_ws_handler))
-        .route_layer(middleware::from_fn(localhost_only_middleware));
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            desktop_only_middleware,
+        ));
 
     Router::new()
         .route("/", get(serve_listener_html))
@@ -54,7 +75,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn localhost_only_middleware(
+async fn desktop_only_middleware(
+    State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
@@ -65,12 +87,42 @@ async fn localhost_only_middleware(
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "Admin dashboard is restricted to localhost (this laptop only)."
+                "error": "Host controls are restricted to the local desktop application."
             })),
         )
             .into_response();
     }
+
+    let header_token = req
+        .headers()
+        .get("x-desktop-token")
+        .and_then(|v| v.to_str().ok());
+    let query_token = req.uri().query().and_then(extract_token_query);
+
+    let provided = header_token.or(query_token);
+    if provided != Some(state.desktop_token.as_str()) {
+        if req.uri().path() == "/admin" {
+            return (StatusCode::FORBIDDEN, Html(DESKTOP_ONLY_NOTICE_HTML)).into_response();
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Host API requires the native LAN Audio Cast desktop window."
+            })),
+        )
+            .into_response();
+    }
+
     next.run(req).await
+}
+
+fn extract_token_query(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            return Some(val);
+        }
+    }
+    None
 }
 
 async fn serve_listener_html() -> Response {
@@ -95,6 +147,7 @@ struct PublicStatusResponse {
     sample_rate: u32,
     channels: u16,
     sync_delay_ms: u32,
+    master_delay_ms: u32,
     mp3_available: bool,
     client_count: usize,
 }
@@ -106,6 +159,7 @@ async fn public_status(State(state): State<Arc<AppState>>) -> Json<PublicStatusR
         sample_rate: snap.sample_rate,
         channels: snap.channels,
         sync_delay_ms: snap.sync_delay_ms,
+        master_delay_ms: snap.master_delay_ms,
         mp3_available: snap.mp3_available,
         client_count: snap.client_count,
     })
@@ -119,7 +173,7 @@ async fn stream_mp3_handler(
     if !state.ffmpeg_available {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Pocket MP3 Mode unavailable: ffmpeg not found on host PATH.",
+            "MP3 Radio Mode unavailable: ffmpeg not found on host PATH.",
         )
             .into_response();
     }
@@ -145,7 +199,7 @@ async fn stream_mp3_handler(
         loop {
             tokio::select! {
                 _ = &mut kick_rx => {
-                    debug!("Pocket MP3 client {client_id} kicked");
+                    debug!("MP3 client {client_id} kicked");
                     break;
                 }
                 _ = shutdown_rx.changed() => {
@@ -246,7 +300,6 @@ async fn handle_ws_audio(
     let mut shutdown_rx = state.subscribe_shutdown();
     let mut sync_delay_rx = state.subscribe_sync_delay();
 
-    // Immediately inform client of the global synchronized playback delay
     let initial_cfg = serde_json::json!({
         "type": "sync_config",
         "sync_delay_ms": *sync_delay_rx.borrow_and_update(),
@@ -422,6 +475,19 @@ async fn admin_set_gain(
 }
 
 #[derive(Deserialize)]
+struct DelayRequest {
+    master_delay_ms: Option<u32>,
+    glide_speed: Option<GlideSpeed>,
+}
+
+async fn admin_set_delay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DelayRequest>,
+) -> Json<BroadcastStatusSnapshot> {
+    Json(state.set_master_delay(req.master_delay_ms, req.glide_speed))
+}
+
+#[derive(Deserialize)]
 struct SyncDelayRequest {
     sync_delay_ms: u32,
 }
@@ -431,6 +497,18 @@ async fn admin_set_sync_delay(
     Json(req): Json<SyncDelayRequest>,
 ) -> Json<BroadcastStatusSnapshot> {
     Json(state.set_sync_delay_ms(req.sync_delay_ms))
+}
+
+#[derive(Deserialize)]
+struct WindowPrefsRequest {
+    close_to_tray: bool,
+}
+
+async fn admin_set_window_prefs(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WindowPrefsRequest>,
+) -> Json<BroadcastStatusSnapshot> {
+    Json(state.set_close_to_tray(req.close_to_tray))
 }
 
 async fn admin_kick_client(
@@ -514,34 +592,77 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use http_body_util::BodyExt;
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn admin_routes_block_non_loopback_ips() {
+    async fn admin_routes_require_loopback_and_desktop_token() {
         let state = AppState::new(8080);
+        let token = state.desktop_token.clone();
         let app = build_router(state);
 
+        // 1. Non-loopback IP blocked even with token
         let mut req_lan = HttpRequest::builder()
             .uri("/api/admin/state")
+            .header("x-desktop-token", &token)
             .body(Body::empty())
             .unwrap();
         req_lan
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 55], 54321))));
-
         let resp_lan = app.clone().oneshot(req_lan).await.unwrap();
         assert_eq!(resp_lan.status(), StatusCode::FORBIDDEN);
 
-        let mut req_local = HttpRequest::builder()
-            .uri("/api/admin/state")
+        // 2. Localhost browser WITHOUT desktop token is blocked
+        let mut req_browser = HttpRequest::builder()
+            .uri("/admin")
             .body(Body::empty())
             .unwrap();
-        req_local
+        req_browser
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54322))));
+        let resp_browser = app.clone().oneshot(req_browser).await.unwrap();
+        assert_eq!(resp_browser.status(), StatusCode::FORBIDDEN);
 
-        let resp_local = app.oneshot(req_local).await.unwrap();
-        assert_eq!(resp_local.status(), StatusCode::OK);
+        // 3. Localhost native desktop window WITH token succeeds
+        let mut req_desktop = HttpRequest::builder()
+            .uri("/api/admin/state")
+            .header("x-desktop-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        req_desktop
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54323))));
+        let resp_desktop = app.oneshot(req_desktop).await.unwrap();
+        assert_eq!(resp_desktop.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_delay_endpoint_updates_master_delay_and_glide_speed() {
+        let state = AppState::new(8080);
+        let token = state.desktop_token.clone();
+        let app = build_router(Arc::clone(&state));
+
+        let mut req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/admin/delay")
+            .header("content-type", "application/json")
+            .header("x-desktop-token", &token)
+            .body(Body::from(
+                r#"{"master_delay_ms":1750,"glide_speed":"slow"}"#,
+            ))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54324))));
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["master_delay_ms"], 1750);
+        assert_eq!(json["glide_speed"], "slow");
+        assert_eq!(state.controls.target_delay_ms(), 1750);
+        assert_eq!(state.controls.glide_speed(), GlideSpeed::Slow);
     }
 
     #[tokio::test]
@@ -570,8 +691,9 @@ mod tests {
         assert_eq!(i64::from_le_bytes(frame[8..16].try_into().unwrap()), 12_345_678);
         assert_eq!(&frame[16..], &[1, 2, 3, 4]);
 
-        let pong_str = handle_sync_ping_text(r#"{"type":"sync_ping","t1":1050.25}"#, 5_000_000, 280)
-            .expect("Expected valid sync_pong JSON");
+        let pong_str =
+            handle_sync_ping_text(r#"{"type":"sync_ping","t1":1050.25}"#, 5_000_000, 280)
+                .expect("Expected valid sync_pong JSON");
         let pong: serde_json::Value = serde_json::from_str(&pong_str).unwrap();
         assert_eq!(pong["type"], "sync_pong");
         assert_eq!(pong["t1"], 1050.25);

@@ -8,100 +8,100 @@
   <title>LAN Audio Cast — Synced Listener</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --card: #111827;
-      --card-border: #1f2937;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-glow: rgba(56, 189, 248, 0.25);
-      --green: #22c55e;
+      --bg: #0a0e14;
+      --card: #111824;
+      --well: #0b1018;
+      --card-border: #1f2b3d;
+      --border-hi: #334663;
+      --text: #e6edf6;
+      --muted: #8496ae;
+      --accent: #0ea5e9;
+      --blue: #2563eb;
+      --green: #10b981;
       --amber: #f59e0b;
-      --red: #ef4444;
+      --red: #dc2626;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
       margin: 0;
       min-height: 100dvh;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: radial-gradient(circle at top, #172554 0%, var(--bg) 55%);
+      background: var(--bg);
       color: var(--text);
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 20px;
+      padding: 18px;
     }
     .shell {
       width: 100%;
       max-width: 420px;
-      background: rgba(17, 24, 39, 0.92);
+      background: var(--card);
       border: 1px solid var(--card-border);
-      border-radius: 24px;
-      padding: 24px 20px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
-      backdrop-filter: blur(12px);
+      border-radius: 8px;
+      padding: 20px 18px;
     }
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .brand {
       display: flex;
       align-items: center;
       gap: 10px;
       font-weight: 700;
-      font-size: 1.05rem;
-      letter-spacing: -0.01em;
+      font-size: 1rem;
+      letter-spacing: 0.01em;
     }
     .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
       background: var(--muted);
-      transition: background 0.25s, box-shadow 0.25s;
+      transition: background 0.2s;
     }
-    .brand-dot.live { background: var(--green); box-shadow: 0 0 12px var(--green); }
-    .brand-dot.wait { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+    .brand-dot.live { background: var(--green); }
+    .brand-dot.wait { background: var(--amber); }
     .brand-dot.err { background: var(--red); }
     .pill {
-      font-size: 0.78rem;
-      font-weight: 600;
-      padding: 5px 11px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.14);
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 4px;
+      background: #161f2e;
+      border: 1px solid var(--card-border);
       color: var(--muted);
     }
-    .pill.live { background: rgba(34, 197, 94, 0.16); color: #86efac; }
-    .pill.wait { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+    .pill.live { background: #0c241f; border-color: #17493d; color: #6ee7b7; }
+    .pill.wait { background: #261c0c; border-color: #4a3512; color: #fcd34d; }
 
     .mode-switch {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      background: #0b1120;
-      padding: 5px;
-      border-radius: 16px;
+      gap: 4px;
+      background: var(--well);
+      padding: 4px;
+      border-radius: 6px;
       border: 1px solid var(--card-border);
-      margin-bottom: 22px;
+      margin-bottom: 20px;
     }
     .mode-btn {
       border: none;
       background: transparent;
       color: var(--muted);
-      padding: 10px 8px;
-      border-radius: 12px;
+      padding: 9px 8px;
+      border-radius: 4px;
       cursor: pointer;
       text-align: center;
-      transition: all 0.2s;
+      transition: background 0.16s, color 0.16s;
     }
-    .mode-btn strong { display: block; font-size: 0.88rem; color: inherit; }
-    .mode-btn span { display: block; font-size: 0.72rem; margin-top: 2px; opacity: 0.82; }
+    .mode-btn strong { display: block; font-size: 0.86rem; color: inherit; }
+    .mode-btn span { display: block; font-size: 0.71rem; margin-top: 2px; opacity: 0.82; }
     .mode-btn.active {
-      background: linear-gradient(135deg, #0284c7, #2563eb);
+      background: var(--blue);
       color: #fff;
-      box-shadow: 0 4px 16px rgba(37, 99, 235, 0.35);
     }
     .mode-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
@@ -109,47 +109,44 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      margin: 10px 0 20px;
+      margin: 10px 0 18px;
     }
     .play-btn {
-      width: 124px;
-      height: 124px;
-      border-radius: 50%;
-      border: 2px solid rgba(56, 189, 248, 0.35);
-      background: radial-gradient(circle at 30% 30%, #38bdf8, #1d4ed8);
+      width: 100%;
+      height: 76px;
+      border-radius: 6px;
+      border: 1px solid #3b82f6;
+      background: var(--blue);
       color: #fff;
       cursor: pointer;
       display: flex;
-      flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 4px;
+      gap: 12px;
       font-weight: 700;
-      font-size: 0.95rem;
-      box-shadow: 0 12px 35px var(--accent-glow);
-      transition: transform 0.14s ease, box-shadow 0.2s ease, background 0.2s ease;
+      font-size: 1.05rem;
+      transition: transform 0.12s ease, background 0.16s ease, border-color 0.16s ease;
     }
-    .play-btn:active { transform: scale(0.95); }
+    .play-btn:active { transform: scale(0.98); }
     .play-btn.playing {
-      background: radial-gradient(circle at 30% 30%, #ef4444, #b91c1c);
-      border-color: rgba(239, 68, 68, 0.45);
-      box-shadow: 0 12px 35px rgba(239, 68, 68, 0.3);
+      background: var(--red);
+      border-color: #ef4444;
     }
-    .play-icon { font-size: 2rem; line-height: 1; }
+    .play-icon { font-size: 1.45rem; line-height: 1; }
     .status-msg {
-      margin-top: 14px;
-      font-size: 0.86rem;
+      margin-top: 12px;
+      font-size: 0.84rem;
       color: var(--muted);
       text-align: center;
       min-height: 20px;
     }
 
     .panel {
-      background: #0b1120;
+      background: var(--well);
       border: 1px solid var(--card-border);
-      border-radius: 16px;
-      padding: 14px 16px;
-      margin-top: 12px;
+      border-radius: 6px;
+      padding: 13px 14px;
+      margin-top: 10px;
     }
     .control-row {
       display: flex;
@@ -157,11 +154,11 @@
       justify-content: space-between;
       gap: 12px;
       margin-bottom: 8px;
-      font-size: 0.84rem;
+      font-size: 0.83rem;
     }
     .control-row:last-child { margin-bottom: 0; }
     .val { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
-    .val.good { color: #86efac; }
+    .val.good { color: #6ee7b7; }
     .val.warn { color: #fcd34d; }
     input[type="range"] {
       width: 100%;
@@ -170,14 +167,15 @@
     }
     .chip-btn {
       border: 1px solid var(--card-border);
-      background: #111827;
+      background: #151e2e;
       color: var(--text);
-      border-radius: 8px;
+      border-radius: 4px;
       padding: 4px 10px;
-      font-size: 0.76rem;
+      font-size: 0.75rem;
+      font-weight: 600;
       cursor: pointer;
     }
-    .chip-btn.muted { background: rgba(239, 68, 68, 0.2); border-color: var(--red); color: #fca5a5; }
+    .chip-btn.muted { background: #291216; border-color: #dc2626; color: #fca5a5; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -187,11 +185,11 @@
       border-top: 1px solid var(--card-border);
       text-align: center;
     }
-    .metric-label { font-size: 0.68rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .metric-value { font-size: 0.86rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .metric-label { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric-value { font-size: 0.85rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
     .hint {
       margin-top: 14px;
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       color: var(--muted);
       line-height: 1.45;
       text-align: center;
