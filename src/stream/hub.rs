@@ -1,0 +1,482 @@
+use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, oneshot, watch};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::audio::capture::{start_capture, CaptureHandle, PcmChunk};
+use crate::audio::devices::list_audio_devices;
+use crate::audio::policy::DefaultEndpointGuard;
+use crate::audio::{
+    preferred_virtual_sink, AudioControls, AudioDeviceInfo, AudioLevels, DeviceKind,
+    SharedAudioControls, DEFAULT_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS, MIN_SYNC_DELAY_MS,
+    TARGET_CHANNELS, TARGET_SAMPLE_RATE,
+};
+use crate::stream::mp3_encoder::{is_ffmpeg_available, spawn_mp3_encoder, Mp3EncoderHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientMode {
+    PocketMp3,
+    LowLatencyWs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: Uuid,
+    pub ip: String,
+    pub device_label: String,
+    pub mode: ClientMode,
+    pub connected_at_unix: u64,
+}
+
+struct ClientEntry {
+    info: ClientInfo,
+    kick_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartBroadcastRequest {
+    pub silent_mode: bool,
+    pub capture_device_id: Option<String>,
+    pub virtual_sink_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BroadcastStatusSnapshot {
+    pub live: bool,
+    pub silent_mode: bool,
+    pub active_device_id: Option<String>,
+    pub active_device_name: Option<String>,
+    pub restored_device_name: Option<String>,
+    pub gain: f32,
+    pub muted: bool,
+    pub sync_delay_ms: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub mp3_available: bool,
+    pub client_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AdminEvent {
+    Levels(AudioLevels),
+    Status(BroadcastStatusSnapshot),
+    Clients { clients: Vec<ClientInfo> },
+}
+
+struct ActiveSession {
+    _capture: CaptureHandle,
+    _mp3_encoder: Option<Mp3EncoderHandle>,
+    endpoint_guard: Option<DefaultEndpointGuard>,
+    silent_mode: bool,
+    active_device_id: String,
+    active_device_name: String,
+    restored_device_name: Option<String>,
+}
+
+pub struct AppState {
+    pub port: u16,
+    pub pcm_tx: broadcast::Sender<PcmChunk>,
+    pub mp3_tx: broadcast::Sender<Bytes>,
+    pub admin_tx: broadcast::Sender<AdminEvent>,
+    pub controls: SharedAudioControls,
+    pub ffmpeg_available: bool,
+    sync_delay_ms: AtomicU32,
+    sync_config_tx: watch::Sender<u32>,
+    seq_counter: Arc<AtomicU32>,
+    session: Mutex<Option<ActiveSession>>,
+    clients: RwLock<HashMap<Uuid, ClientEntry>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    pub fn new(port: u16) -> Arc<Self> {
+        let (pcm_tx, _) = broadcast::channel(64);
+        let (mp3_tx, _) = broadcast::channel(128);
+        let (admin_tx, _) = broadcast::channel(64);
+        let (shutdown_tx, _) = watch::channel(false);
+        let (sync_config_tx, _) = watch::channel(DEFAULT_SYNC_DELAY_MS);
+        let ffmpeg_available = is_ffmpeg_available();
+
+        if ffmpeg_available {
+            info!("FFmpeg detected on PATH — Pocket MP3 Mode enabled");
+        } else {
+            warn!("FFmpeg not found on PATH — only Synced WebSocket Mode will work");
+        }
+
+        Arc::new(Self {
+            port,
+            pcm_tx,
+            mp3_tx,
+            admin_tx,
+            controls: Arc::new(AudioControls::default()),
+            ffmpeg_available,
+            sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
+            sync_config_tx,
+            seq_counter: Arc::new(AtomicU32::new(1)),
+            session: Mutex::new(None),
+            clients: RwLock::new(HashMap::new()),
+            shutdown_tx,
+        })
+    }
+
+    pub fn sync_delay_ms(&self) -> u32 {
+        self.sync_delay_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn subscribe_sync_delay(&self) -> watch::Receiver<u32> {
+        self.sync_config_tx.subscribe()
+    }
+
+    pub fn set_sync_delay_ms(&self, ms: u32) -> BroadcastStatusSnapshot {
+        let clamped = ms.clamp(MIN_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS);
+        self.sync_delay_ms.store(clamped, Ordering::Relaxed);
+        let _ = self.sync_config_tx.send(clamped);
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.stop_broadcast();
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.session.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn status_snapshot(&self) -> BroadcastStatusSnapshot {
+        let client_count = self.clients.read().map(|c| c.len()).unwrap_or(0);
+        let session = self.session.lock().ok();
+        let (live, silent_mode, active_device_id, active_device_name, restored_device_name) =
+            match session.as_deref().and_then(|s| s.as_ref()) {
+                Some(s) => (
+                    true,
+                    s.silent_mode,
+                    Some(s.active_device_id.clone()),
+                    Some(s.active_device_name.clone()),
+                    s.restored_device_name.clone(),
+                ),
+                None => (false, false, None, None, None),
+            };
+
+        BroadcastStatusSnapshot {
+            live,
+            silent_mode,
+            active_device_id,
+            active_device_name,
+            restored_device_name,
+            gain: self.controls.gain(),
+            muted: self.controls.is_muted(),
+            sync_delay_ms: self.sync_delay_ms(),
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            mp3_available: self.ffmpeg_available,
+            client_count,
+        }
+    }
+
+    pub fn start_broadcast(&self, req: StartBroadcastRequest) -> Result<BroadcastStatusSnapshot> {
+        // Stop any existing broadcast cleanly before starting a new one.
+        self.stop_broadcast();
+
+        let devices = list_audio_devices()?;
+        if devices.is_empty() {
+            return Err(anyhow!("No active Windows audio devices found"));
+        }
+
+        let mut endpoint_guard: Option<DefaultEndpointGuard> = None;
+        let mut restored_device_name: Option<String> = None;
+
+        let target_device: AudioDeviceInfo = if req.silent_mode {
+            let sink_id = req
+                .virtual_sink_id
+                .filter(|id| !id.is_empty())
+                .or_else(|| preferred_virtual_sink(&devices))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Silent Laptop Mode requires a virtual audio output device (e.g. Virtual Speakers for AudioRelay or VB-Audio Voicemeeter VAIO)"
+                    )
+                })?;
+
+            let sink_dev = devices
+                .iter()
+                .find(|d| d.id == sink_id && d.kind == DeviceKind::Render)
+                .cloned()
+                .ok_or_else(|| anyhow!("Selected virtual sink device was not found"))?;
+
+            let guard = DefaultEndpointGuard::switch_to(&sink_dev.id)?;
+            if let Some(prev_id) = guard.previous_device_id() {
+                restored_device_name = devices
+                    .iter()
+                    .find(|d| d.id == prev_id)
+                    .map(|d| d.name.clone());
+            }
+            endpoint_guard = Some(guard);
+            sink_dev
+        } else {
+            let chosen = if let Some(ref id) = req.capture_device_id {
+                devices.iter().find(|d| &d.id == id).cloned()
+            } else {
+                None
+            };
+            chosen
+                .or_else(|| {
+                    devices
+                        .iter()
+                        .find(|d| d.kind == DeviceKind::Render && d.is_default)
+                        .cloned()
+                })
+                .or_else(|| devices.first().cloned())
+                .ok_or_else(|| anyhow!("Could not select an audio device to capture"))?
+        };
+
+        let pcm_tx = self.pcm_tx.clone();
+        let admin_tx_levels = self.admin_tx.clone();
+        let controls = Arc::clone(&self.controls);
+
+        let capture_res = start_capture(
+            target_device.id.clone(),
+            target_device.kind,
+            controls,
+            Arc::clone(&self.seq_counter),
+            move |chunk| {
+                let _ = pcm_tx.send(chunk);
+            },
+            move |levels| {
+                let _ = admin_tx_levels.send(AdminEvent::Levels(levels));
+            },
+        );
+
+        let capture = match capture_res {
+            Ok(c) => c,
+            Err(err) => {
+                // Ensure Windows speakers are immediately restored if WASAPI init failed.
+                if let Some(g) = endpoint_guard {
+                    g.restore();
+                }
+                return Err(err);
+            }
+        };
+
+        let mp3_encoder = if self.ffmpeg_available {
+            Some(spawn_mp3_encoder(self.pcm_tx.clone(), self.mp3_tx.clone()))
+        } else {
+            None
+        };
+
+        {
+            let mut slot = self.session.lock().unwrap();
+            *slot = Some(ActiveSession {
+                _capture: capture,
+                _mp3_encoder: mp3_encoder,
+                endpoint_guard,
+                silent_mode: req.silent_mode,
+                active_device_id: target_device.id.clone(),
+                active_device_name: target_device.name.clone(),
+                restored_device_name,
+            });
+        }
+
+        info!(
+            "Broadcast started on '{}' (silent_mode={})",
+            target_device.name, req.silent_mode
+        );
+
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        Ok(snapshot)
+    }
+
+    pub fn stop_broadcast(&self) -> BroadcastStatusSnapshot {
+        let prev = {
+            let mut slot = self.session.lock().unwrap();
+            slot.take()
+        };
+
+        if let Some(mut active) = prev {
+            // Stop capture & encoder first, then restore Windows default playback device
+            drop(active._mp3_encoder);
+            drop(active._capture);
+            if let Some(guard) = active.endpoint_guard.take() {
+                guard.restore();
+            }
+            info!("Broadcast stopped cleanly");
+        }
+
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Levels(AudioLevels::default()));
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn set_gain_and_mute(&self, gain: Option<f32>, muted: Option<bool>) -> BroadcastStatusSnapshot {
+        if let Some(g) = gain {
+            self.controls.set_gain(g);
+        }
+        if let Some(m) = muted {
+            self.controls.set_muted(m);
+        }
+        let snapshot = self.status_snapshot();
+        let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
+        snapshot
+    }
+
+    pub fn register_client(
+        &self,
+        ip: IpAddr,
+        user_agent: Option<&str>,
+        mode: ClientMode,
+    ) -> (Uuid, oneshot::Receiver<()>) {
+        let id = Uuid::new_v4();
+        let (kick_tx, kick_rx) = oneshot::channel();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let info = ClientInfo {
+            id,
+            ip: ip.to_string(),
+            device_label: parse_user_agent(user_agent.unwrap_or("")),
+            mode,
+            connected_at_unix: now,
+        };
+
+        {
+            let mut map = self.clients.write().unwrap();
+            map.insert(
+                id,
+                ClientEntry {
+                    info,
+                    kick_tx: Some(kick_tx),
+                },
+            );
+        }
+
+        self.broadcast_clients();
+        (id, kick_rx)
+    }
+
+    pub fn unregister_client(&self, id: Uuid) {
+        let removed = {
+            let mut map = self.clients.write().unwrap();
+            map.remove(&id).is_some()
+        };
+        if removed {
+            self.broadcast_clients();
+        }
+    }
+
+    pub fn kick_client(&self, id: Uuid) -> bool {
+        let entry = {
+            let mut map = self.clients.write().unwrap();
+            map.remove(&id)
+        };
+        if let Some(mut entry) = entry {
+            if let Some(tx) = entry.kick_tx.take() {
+                let _ = tx.send(());
+            }
+            self.broadcast_clients();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn list_clients(&self) -> Vec<ClientInfo> {
+        let map = self.clients.read().unwrap();
+        let mut list: Vec<ClientInfo> = map.values().map(|e| e.info.clone()).collect();
+        list.sort_by_key(|c| c.connected_at_unix);
+        list
+    }
+
+    fn broadcast_clients(&self) {
+        let clients = self.list_clients();
+        let _ = self.admin_tx.send(AdminEvent::Clients { clients });
+        let _ = self.admin_tx.send(AdminEvent::Status(self.status_snapshot()));
+    }
+}
+
+pub fn parse_user_agent(ua: &str) -> String {
+    let lower = ua.to_ascii_lowercase();
+    let os = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("mac os x") || lower.contains("macintosh") {
+        "macOS"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "Device"
+    };
+
+    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/") {
+        "Edge"
+    } else if lower.contains("firefox") || lower.contains("fxios") {
+        "Firefox"
+    } else if lower.contains("crios") || lower.contains("chrome") {
+        "Chrome"
+    } else if lower.contains("safari") {
+        "Safari"
+    } else if lower.contains("vlc") {
+        "VLC"
+    } else {
+        "Browser"
+    };
+
+    format!("{os} · {browser}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[tokio::test]
+    async fn client_registry_tracks_and_kicks_clients() {
+        let state = AppState::new(8080);
+        let (id1, mut kick1) = state.register_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            Some("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1"),
+            ClientMode::PocketMp3,
+        );
+        let (id2, _kick2) = state.register_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)),
+            Some("Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/120.0.0.0 Mobile Safari/537.36"),
+            ClientMode::LowLatencyWs,
+        );
+
+        let clients = state.list_clients();
+        assert_eq!(clients.len(), 2);
+        assert!(clients.iter().any(|c| c.id == id1 && c.device_label == "iPhone · Safari"));
+        assert!(clients.iter().any(|c| c.id == id2 && c.device_label == "Android · Chrome"));
+
+        assert!(state.kick_client(id1));
+        assert!(kick1.try_recv().is_ok(), "Kick signal should fire immediately");
+        assert_eq!(state.list_clients().len(), 1);
+
+        state.unregister_client(id2);
+        assert_eq!(state.list_clients().len(), 0);
+    }
+}

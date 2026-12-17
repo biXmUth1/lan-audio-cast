@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>LAN Audio Cast — Synced Listener</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --card-border: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-glow: rgba(56, 189, 248, 0.25);
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top, #172554 0%, var(--bg) 55%);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 420px;
+      background: rgba(17, 24, 39, 0.92);
+      border: 1px solid var(--card-border);
+      border-radius: 24px;
+      padding: 24px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(12px);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--muted);
+      transition: background 0.25s, box-shadow 0.25s;
+    }
+    .brand-dot.live { background: var(--green); box-shadow: 0 0 12px var(--green); }
+    .brand-dot.wait { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+    .brand-dot.err { background: var(--red); }
+    .pill {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+    }
+    .pill.live { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.wait { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: #0b1120;
+      padding: 5px;
+      border-radius: 16px;
+      border: 1px solid var(--card-border);
+      margin-bottom: 22px;
+    }
+    .mode-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 10px 8px;
+      border-radius: 12px;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.2s;
+    }
+    .mode-btn strong { display: block; font-size: 0.88rem; color: inherit; }
+    .mode-btn span { display: block; font-size: 0.72rem; margin-top: 2px; opacity: 0.82; }
+    .mode-btn.active {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      color: #fff;
+      box-shadow: 0 4px 16px rgba(37, 99, 235, 0.35);
+    }
+    .mode-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .play-area {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 10px 0 20px;
+    }
+    .play-btn {
+      width: 124px;
+      height: 124px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.35);
+      background: radial-gradient(circle at 30% 30%, #38bdf8, #1d4ed8);
+      color: #fff;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      box-shadow: 0 12px 35px var(--accent-glow);
+      transition: transform 0.14s ease, box-shadow 0.2s ease, background 0.2s ease;
+    }
+    .play-btn:active { transform: scale(0.95); }
+    .play-btn.playing {
+      background: radial-gradient(circle at 30% 30%, #ef4444, #b91c1c);
+      border-color: rgba(239, 68, 68, 0.45);
+      box-shadow: 0 12px 35px rgba(239, 68, 68, 0.3);
+    }
+    .play-icon { font-size: 2rem; line-height: 1; }
+    .status-msg {
+      margin-top: 14px;
+      font-size: 0.86rem;
+      color: var(--muted);
+      text-align: center;
+      min-height: 20px;
+    }
+
+    .panel {
+      background: #0b1120;
+      border: 1px solid var(--card-border);
+      border-radius: 16px;
+      padding: 14px 16px;
+      margin-top: 12px;
+    }
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+      font-size: 0.84rem;
+    }
+    .control-row:last-child { margin-bottom: 0; }
+    .val { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
+    .val.good { color: #86efac; }
+    .val.warn { color: #fcd34d; }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .chip-btn {
+      border: 1px solid var(--card-border);
+      background: #111827;
+      color: var(--text);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+    .chip-btn.muted { background: rgba(239, 68, 68, 0.2); border-color: var(--red); color: #fca5a5; }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+      text-align: center;
+    }
+    .metric-label { font-size: 0.68rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric-value { font-size: 0.86rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .hint {
+      margin-top: 14px;
+      font-size: 0.75rem;
+      color: var(--muted);
+      line-height: 1.45;
+      text-align: center;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="header">
+      <div class="brand">
+        <span id="statusDot" class="brand-dot"></span>
+        <span>LAN Audio Cast</span>
+      </div>
+      <span id="statusPill" class="pill">Ready</span>
+    </div>
+
+    <div class="mode-switch" role="tablist" aria-label="Streaming Mode">
+      <button id="btnSync" class="mode-btn active" type="button">
+        <strong>Synced Mode</strong>
+        <span>All phones in lockstep</span>
+      </button>
+      <button id="btnPocket" class="mode-btn" type="button">
+        <strong>MP3 Radio</strong>
+        <span>Unsynced fallback</span>
+      </button>
+    </div>
+
+    <section class="play-area">
+      <button id="playBtn" class="play-btn" type="button" aria-label="Play or Stop">
+        <span id="playIcon" class="play-icon">&#9654;</span>
+        <span id="playLabel">Listen</span>
+      </button>
+      <div id="statusMsg" class="status-msg">Tap Listen to sync with laptop audio</div>
+    </section>
+
+    <section class="panel">
+      <div class="control-row">
+        <span>Phone Volume</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span id="volVal" class="val">100%</span>
+          <button id="muteBtn" class="chip-btn" type="button">Mute</button>
+        </div>
+      </div>
+      <input id="volSlider" type="range" min="0" max="100" value="100" />
+    </section>
+
+    <section id="syncPanel" class="panel">
+      <div class="control-row">
+        <span>Speaker Fine-Tune</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span id="offsetVal" class="val">0 ms</span>
+          <button id="resetOffsetBtn" class="chip-btn" type="button">Reset</button>
+        </div>
+      </div>
+      <input id="offsetSlider" type="range" min="-150" max="150" step="1" value="0" />
+      <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--muted);margin-top:2px;">
+        <span>-150 ms (Earlier / Bluetooth)</span>
+        <span>+150 ms (Later)</span>
+      </div>
+      <div class="metrics-grid">
+        <div>
+          <div class="metric-label">Sync Error</div>
+          <div id="syncErrVal" class="metric-value">--</div>
+        </div>
+        <div>
+          <div class="metric-label">Wi-Fi RTT</div>
+          <div id="rttVal" class="metric-value">--</div>
+        </div>
+        <div>
+          <div class="metric-label">Sync Delay</div>
+          <div id="delayVal" class="metric-value">280 ms</div>
+        </div>
+      </div>
+    </section>
+
+    <p id="modeHint" class="hint">
+      Synced Mode locks all phones to the laptop's master clock using NTP timing so every device plays simultaneously. Use Speaker Fine-Tune if using Bluetooth headphones.
+    </p>
+  </main>
+
+  <audio id="pocketAudio" playsinline preload="none"></audio>
+  <audio id="keepaliveAudio" playsinline loop preload="auto"></audio>
+
+  <script>
+    (() => {
+      const pocketAudio = document.getElementById("pocketAudio");
+      const keepaliveAudio = document.getElementById("keepaliveAudio");
+      const btnSync = document.getElementById("btnSync");
+      const btnPocket = document.getElementById("btnPocket");
+      const playBtn = document.getElementById("playBtn");
+      const playIcon = document.getElementById("playIcon");
+      const playLabel = document.getElementById("playLabel");
+      const statusDot = document.getElementById("statusDot");
+      const statusPill = document.getElementById("statusPill");
+      const statusMsg = document.getElementById("statusMsg");
+      const volSlider = document.getElementById("volSlider");
+      const volVal = document.getElementById("volVal");
+      const muteBtn = document.getElementById("muteBtn");
+      const syncPanel = document.getElementById("syncPanel");
+      const offsetSlider = document.getElementById("offsetSlider");
+      const offsetVal = document.getElementById("offsetVal");
+      const resetOffsetBtn = document.getElementById("resetOffsetBtn");
+      const syncErrVal = document.getElementById("syncErrVal");
+      const rttVal = document.getElementById("rttVal");
+      const delayVal = document.getElementById("delayVal");
+      const modeHint = document.getElementById("modeHint");
+
+      // Use v2 key so any phones that previously cached old Pocket default upgrade immediately to Synced Mode.
+      let mode = localStorage.getItem("lac_mode_v2") || "sync";
+      let wantsPlay = false;
+      let muted = false;
+      let volume = 1.0;
+      let manualOffsetMs = parseInt(localStorage.getItem("lac_manual_offset") || "0", 10);
+      if (!Number.isFinite(manualOffsetMs)) manualOffsetMs = 0;
+      let syncDelayMs = 280;
+      let mp3Available = true;
+
+      // Synced WebSocket + Web Audio PLL state
+      let ws = null;
+      let audioCtx = null;
+      let gainNode = null;
+      let scheduledSources = new Set();
+      let reconnectTimer = null;
+      let reconnectAttempt = 0;
+      let pingTimer = null;
+      let metricsTimer = null;
+
+      // NTP Clock Sync state: server_ms ≈ performance.now() + clockOffsetMs
+      let clockSamples = [];
+      let clockOffsetMs = 0;
+      let clockLocked = false;
+      let minRttMs = null;
+
+      // Hardware speaker anchor: contextAtSpeaker ≈ anchorSec + (performance.now() / 1000)
+      let anchorSec = null;
+
+      // Gapless PLL state
+      let syncedStarted = false;
+      let nextPlayTime = 0;
+      let lastSeq = null;
+      let smoothedErrorMs = 0;
+      let lastReportedErrorMs = null;
+
+      offsetSlider.value = String(manualOffsetMs);
+      offsetVal.textContent = `${manualOffsetMs > 0 ? "+" : ""}${manualOffsetMs} ms`;
+
+      // Generate a tiny 1-second near-silent WAV blob in memory so iOS/Android keep
+      // the browser audio session active when locked or when iOS mute switch is on.
+      function initSilentKeepaliveWav() {
+        const sr = 8000;
+        const numSamples = sr; // 1 second
+        const buf = new ArrayBuffer(44 + numSamples * 2);
+        const view = new DataView(buf);
+        const writeStr = (off, str) => {
+          for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+        };
+        writeStr(0, "RIFF");
+        view.setUint32(4, 36 + numSamples * 2, true);
+        writeStr(8, "WAVE");
+        writeStr(12, "fmt ");
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, 1, true); // mono
+        view.setUint32(24, sr, true);
+        view.setUint32(28, sr * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, "data");
+        view.setUint32(40, numSamples * 2, true);
+        // Write imperceptible ±1 LSB dither so mobile OS does not treat track as dead silence
+        for (let i = 0; i < numSamples; i++) {
+          view.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+        }
+        const blob = new Blob([buf], { type: "audio/wav" });
+        keepaliveAudio.src = URL.createObjectURL(blob);
+        keepaliveAudio.volume = 0.01;
+      }
+      initSilentKeepaliveWav();
+
+      function setBadge(kind, pillText, message) {
+        statusDot.className = `brand-dot ${kind}`;
+        statusPill.className = `pill ${kind}`;
+        statusPill.textContent = pillText;
+        if (message !== undefined) statusMsg.textContent = message;
+      }
+
+      function updatePlayButton() {
+        if (wantsPlay) {
+          playBtn.classList.add("playing");
+          playIcon.innerHTML = "&#9632;";
+          playLabel.textContent = "Stop";
+        } else {
+          playBtn.classList.remove("playing");
+          playIcon.innerHTML = "&#9654;";
+          playLabel.textContent = "Listen";
+        }
+      }
+
+      function applyVolume() {
+        const eff = muted ? 0 : volume;
+        pocketAudio.volume = eff;
+        if (gainNode && audioCtx) {
+          gainNode.gain.setTargetAtTime(eff, audioCtx.currentTime, 0.02);
+        }
+        volVal.textContent = muted ? "Muted" : `${Math.round(volume * 100)}%`;
+        muteBtn.classList.toggle("muted", muted);
+        muteBtn.textContent = muted ? "Unmute" : "Mute";
+      }
+
+      function selectMode(newMode, persist = true) {
+        if (newMode === "pocket" && !mp3Available) {
+          newMode = "sync";
+        }
+        mode = newMode;
+        if (persist) localStorage.setItem("lac_mode_v2", mode);
+
+        btnSync.classList.toggle("active", mode === "sync");
+        btnPocket.classList.toggle("active", mode === "pocket");
+        syncPanel.classList.toggle("hidden", mode !== "sync");
+        modeHint.textContent = mode === "sync"
+          ? "Synced Mode locks all phones to the laptop's master clock using NTP timing so every device plays simultaneously. Use Speaker Fine-Tune if using Bluetooth headphones."
+          : "MP3 Radio Mode uses native browser streaming as a fallback, but phones will NOT stay synchronized with each other.";
+
+        if (wantsPlay) {
+          stopTransports();
+          if (mode === "sync") {
+            ensureAudioContext();
+            keepaliveAudio.play().catch(() => {});
+          }
+          startActiveTransport();
+        }
+      }
+
+      function clearTimers() {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        if (pingTimer) { clearTimeout(pingTimer); pingTimer = null; }
+        if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
+      }
+
+      function stopScheduledAudio() {
+        for (const src of scheduledSources) {
+          try { src.onended = null; src.stop(); src.disconnect(); } catch (_) {}
+        }
+        scheduledSources.clear();
+        syncedStarted = false;
+        nextPlayTime = 0;
+        smoothedErrorMs = 0;
+      }
+
+      function stopTransports() {
+        clearTimers();
+        stopScheduledAudio();
+
+        keepaliveAudio.pause();
+        pocketAudio.pause();
+        pocketAudio.removeAttribute("src");
+        pocketAudio.load();
+
+        if (ws) {
+          const old = ws;
+          ws = null;
+          old.onopen = null;
+          old.onclose = null;
+          old.onerror = null;
+          old.onmessage = null;
+          try { old.close(); } catch (_) {}
+        }
+
+        clockSamples = [];
+        clockLocked = false;
+        minRttMs = null;
+        anchorSec = null;
+        lastSeq = null;
+        lastReportedErrorMs = null;
+        syncErrVal.textContent = "--";
+        syncErrVal.className = "metric-value";
+        rttVal.textContent = "--";
+      }
+
+      function scheduleReconnect(reason) {
+        if (!wantsPlay) return;
+        clearTimers();
+        stopScheduledAudio();
+        const delayMs = Math.min(5000, 1000 * Math.pow(1.6, reconnectAttempt));
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
+        setBadge("wait", "Reconnecting", `${reason} — retrying in ${(delayMs / 1000).toFixed(1)}s…`);
+        reconnectTimer = setTimeout(() => {
+          if (wantsPlay) startActiveTransport();
+        }, delayMs);
+      }
+
+      function setupMediaSession() {
+        if ("mediaSession" in navigator) {
+          try {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: "LAN Audio Cast",
+              artist: mode === "sync" ? "Synced Multi-Phone Audio" : "Laptop Live Radio",
+              album: window.location.host
+            });
+            navigator.mediaSession.setActionHandler("play", () => {
+              if (!wantsPlay) togglePlay();
+            });
+            navigator.mediaSession.setActionHandler("pause", () => {
+              if (wantsPlay) togglePlay();
+            });
+            navigator.mediaSession.setActionHandler("stop", () => {
+              if (wantsPlay) togglePlay();
+            });
+          } catch (_) {}
+        }
+      }
+
+      async function checkHostStatus() {
+        try {
+          const res = await fetch("/api/status", { cache: "no-store" });
+          if (!res.ok) return null;
+          const data = await res.json();
+          mp3Available = !!data.mp3_available;
+          btnPocket.disabled = !mp3Available;
+          if (typeof data.sync_delay_ms === "number") {
+            syncDelayMs = data.sync_delay_ms;
+            delayVal.textContent = `${syncDelayMs} ms`;
+          }
+          if (!mp3Available && mode === "pocket") {
+            selectMode("sync", false);
+          }
+          return data;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      async function startActiveTransport() {
+        clearTimers();
+        const status = await checkHostStatus();
+        if (!wantsPlay) return;
+
+        if (!status) {
+          scheduleReconnect("Cannot reach laptop");
+          return;
+        }
+        if (!status.live) {
+          scheduleReconnect("Host is paused");
+          return;
+        }
+
+        if (mode === "pocket") {
+          startPocketMode();
+        } else {
+          startSyncedMode();
+        }
+      }
+
+      function startPocketMode() {
+        setBadge("wait", "Connecting", "Opening MP3 radio stream…");
+        pocketAudio.src = `/stream.mp3?t=${Date.now()}`;
+        applyVolume();
+        setupMediaSession();
+
+        const playPromise = pocketAudio.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              reconnectAttempt = 0;
+              setBadge("live", "Live · MP3", "Playing (unsynced fallback mode)");
+            })
+            .catch(() => {
+              scheduleReconnect("Playback interrupted");
+            });
+        }
+      }
+
+      pocketAudio.addEventListener("playing", () => {
+        if (!wantsPlay || mode !== "pocket") return;
+        reconnectAttempt = 0;
+        setBadge("live", "Live · MP3", "Playing (unsynced fallback mode)");
+      });
+      pocketAudio.addEventListener("error", () => {
+        if (!wantsPlay || mode !== "pocket") return;
+        scheduleReconnect("Stream disconnected");
+      });
+      pocketAudio.addEventListener("ended", () => {
+        if (!wantsPlay || mode !== "pocket") return;
+        scheduleReconnect("Stream ended");
+      });
+
+      function ensureAudioContext() {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new Ctx({ latencyHint: "interactive" });
+          gainNode = audioCtx.createGain();
+          gainNode.connect(audioCtx.destination);
+          applyVolume();
+        }
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
+      }
+
+      // Compute smoothed speaker-clock anchor:
+      // contextTimeAtPhysicalSpeaker = anchorSec + (performance.now() / 1000)
+      function getSpeakerAnchorSec() {
+        const nowPerf = performance.now();
+        let ctxAtSpk = null;
+        let perfAtSpk = null;
+
+        if (audioCtx && typeof audioCtx.getOutputTimestamp === "function") {
+          const ts = audioCtx.getOutputTimestamp();
+          if (
+            ts &&
+            Number.isFinite(ts.contextTime) &&
+            Number.isFinite(ts.performanceTime) &&
+            ts.performanceTime > 0 &&
+            ts.contextTime > 0 &&
+            Math.abs(ts.performanceTime - nowPerf) < 2000 &&
+            Math.abs(ts.contextTime - audioCtx.currentTime) < 2.0
+          ) {
+            ctxAtSpk = ts.contextTime;
+            perfAtSpk = ts.performanceTime;
+          }
+        }
+
+        if (ctxAtSpk === null) {
+          const outLat =
+            Number.isFinite(audioCtx.outputLatency) && audioCtx.outputLatency > 0
+              ? audioCtx.outputLatency
+              : Number.isFinite(audioCtx.baseLatency) && audioCtx.baseLatency > 0
+                ? audioCtx.baseLatency
+                : 0;
+          ctxAtSpk = audioCtx.currentTime - outLat;
+          perfAtSpk = nowPerf;
+        }
+
+        const measuredAnchor = ctxAtSpk - perfAtSpk / 1000;
+        if (anchorSec === null || Math.abs(measuredAnchor - anchorSec) > 0.025) {
+          anchorSec = measuredAnchor;
+        } else {
+          // Gently filter OS render-block quantization jitter while tracking real DAC crystal drift
+          anchorSec = anchorSec * 0.85 + measuredAnchor * 0.15;
+        }
+        return anchorSec;
+      }
+
+      function handleSyncPong(msg) {
+        const t4 = performance.now();
+        if (typeof msg.sync_delay_ms === "number") {
+          syncDelayMs = msg.sync_delay_ms;
+          delayVal.textContent = `${syncDelayMs} ms`;
+        }
+        const rtt = (t4 - msg.t1) - (msg.t3 - msg.t2);
+        if (!Number.isFinite(rtt) || rtt < 0 || rtt > 2000) return;
+
+        const offset = ((msg.t2 - msg.t1) + (msg.t3 - t4)) / 2;
+        if (!Number.isFinite(offset)) return;
+
+        clockSamples.push({ rtt, offset, ts: t4 });
+        // Keep last 20 samples and expire stale samples > 45s old so clock drift stays tracked
+        while (clockSamples.length > 20) clockSamples.shift();
+        if (clockSamples.length > 6) {
+          const cutoff = t4 - 45000;
+          clockSamples = clockSamples.filter((s, idx) => s.ts >= cutoff || idx >= clockSamples.length - 6);
+        }
+
+        // Minimum-RTT filtering: pick the lowest-RTT cluster (immune to one-way Wi-Fi spikes)
+        const byRtt = [...clockSamples].sort((a, b) => a.rtt - b.rtt);
+        minRttMs = byRtt[0].rtt;
+        const clusterSize = Math.min(5, Math.max(1, Math.ceil(byRtt.length / 3)));
+        const bestOffsets = byRtt.slice(0, clusterSize).map((s) => s.offset).sort((a, b) => a - b);
+        const medianOffset = bestOffsets[Math.floor(bestOffsets.length / 2)];
+
+        if (!clockLocked) {
+          clockOffsetMs = medianOffset;
+          if (clockSamples.length >= 3) {
+            clockLocked = true;
+            setBadge("live", "Synced", "Locked to laptop master clock");
+          }
+        } else if (Math.abs(medianOffset - clockOffsetMs) > 25) {
+          clockOffsetMs = medianOffset;
+        } else {
+          clockOffsetMs += (medianOffset - clockOffsetMs) * 0.25;
+        }
+      }
+
+      function startSyncedMode() {
+        ensureAudioContext();
+        setupMediaSession();
+        keepaliveAudio.play().catch(() => {});
+        setBadge("wait", "Syncing", "Locking phone clock to laptop…");
+
+        clockSamples = [];
+        clockLocked = false;
+        minRttMs = null;
+        anchorSec = null;
+        lastSeq = null;
+        lastReportedErrorMs = null;
+        stopScheduledAudio();
+
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(`${proto}//${window.location.host}/ws/audio`);
+        socket.binaryType = "arraybuffer";
+        ws = socket;
+
+        let burstCount = 0;
+        const sendPing = () => {
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          try {
+            socket.send(JSON.stringify({ type: "sync_ping", t1: performance.now() }));
+          } catch (_) {}
+          burstCount++;
+          // Rapid 8-ping burst (every 100ms) on connect for fast <0.5s lock, then every 1.5s
+          const nextMs = burstCount < 8 ? 100 : 1500;
+          pingTimer = setTimeout(sendPing, nextMs);
+        };
+
+        socket.onopen = () => {
+          if (ws !== socket) return;
+          reconnectAttempt = 0;
+          burstCount = 0;
+          sendPing();
+
+          metricsTimer = setInterval(() => {
+            if (minRttMs !== null) {
+              rttVal.textContent = `${minRttMs.toFixed(1)} ms`;
+            }
+            if (lastReportedErrorMs !== null && syncedStarted) {
+              const absErr = Math.abs(lastReportedErrorMs);
+              syncErrVal.textContent = `${lastReportedErrorMs >= 0 ? "+" : ""}${lastReportedErrorMs.toFixed(1)} ms`;
+              syncErrVal.className = `metric-value ${absErr <= 4 ? "good" : "warn"}`;
+            } else {
+              syncErrVal.textContent = clockLocked ? "Buffering" : "Locking…";
+              syncErrVal.className = "metric-value";
+            }
+          }, 250);
+        };
+
+        socket.onmessage = (ev) => {
+          if (ws !== socket) return;
+
+          // Text messages: NTP sync_pong or live sync_config updates
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === "sync_pong") {
+                handleSyncPong(msg);
+              } else if (msg.type === "sync_config" && typeof msg.sync_delay_ms === "number") {
+                syncDelayMs = msg.sync_delay_ms;
+                delayVal.textContent = `${syncDelayMs} ms`;
+              }
+            } catch (_) {}
+            return;
+          }
+
+          // Binary messages: 16-byte header + interleaved i16 stereo PCM
+          if (!(ev.data instanceof ArrayBuffer) || !audioCtx || !clockLocked) return;
+          if (ev.data.byteLength <= 16) return;
+
+          if (audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+            return;
+          }
+          // Wait until the hardware audio clock actually starts ticking before locking anchor
+          if (audioCtx.currentTime <= 0) return;
+
+          const header = new DataView(ev.data, 0, 16);
+          const seq = header.getUint32(0, true);
+          const sampleRate = header.getUint32(4, true) || 48000;
+          const tsLo = header.getUint32(8, true);
+          const tsHi = header.getUint32(12, true);
+          const captureTsMs = (tsHi * 4294967296 + tsLo) / 1000;
+
+          const pcm = new Int16Array(ev.data, 16);
+          const frames = Math.floor(pcm.length / 2);
+          if (frames <= 0) return;
+
+          const chunkDurSec = frames / sampleRate;
+
+          // Detect packet loss or host stream restart cleanly
+          if (lastSeq !== null) {
+            const seqDelta = (seq - lastSeq) >>> 0;
+            if (seqDelta === 0) return;
+            if (syncedStarted && seqDelta > 1 && seqDelta <= 25) {
+              // Advance timeline across lost packets so sync does not shift early
+              nextPlayTime += (seqDelta - 1) * chunkDurSec;
+            } else if (seqDelta > 25) {
+              stopScheduledAudio();
+            }
+          }
+          lastSeq = seq;
+
+          // Universal target physical-speaker playback time for ALL phones
+          const targetPerfMs = (captureTsMs + syncDelayMs) - clockOffsetMs + manualOffsetMs;
+          const idealAudioTime = getSpeakerAnchorSec() + (targetPerfMs / 1000);
+          const nowAudio = audioCtx.currentTime;
+
+          let rawErrorMs = syncedStarted ? (idealAudioTime - nextPlayTime) * 1000 : 0;
+          let hardSnap = !syncedStarted || nextPlayTime < nowAudio + 0.012 || Math.abs(rawErrorMs) > 35;
+
+          if (hardSnap) {
+            // If frame arrived too late to hit the synchronized target time, drop cleanly
+            if (idealAudioTime < nowAudio + 0.015) {
+              return;
+            }
+            stopScheduledAudio();
+            nextPlayTime = idealAudioTime;
+            syncedStarted = true;
+            smoothedErrorMs = 0;
+            rawErrorMs = 0;
+          } else {
+            smoothedErrorMs = smoothedErrorMs * 0.82 + rawErrorMs * 0.18;
+          }
+          lastReportedErrorMs = smoothedErrorMs;
+
+          const buffer = audioCtx.createBuffer(2, frames, sampleRate);
+          const left = buffer.getChannelData(0);
+          const right = buffer.getChannelData(1);
+          const inv = 1 / 32768;
+          for (let i = 0; i < frames; i++) {
+            left[i] = pcm[i * 2] * inv;
+            right[i] = pcm[i * 2 + 1] * inv;
+          }
+
+          // Micro 3ms fade-in on hard-snap to prevent any click/pop
+          if (hardSnap) {
+            const fadeLen = Math.min(frames, Math.floor(sampleRate * 0.003));
+            for (let i = 0; i < fadeLen; i++) {
+              const g = i / fadeLen;
+              left[i] *= g;
+              right[i] *= g;
+            }
+          }
+
+          // Click-free PLL micro-slewing:
+          // errorMs > 0 => playing slightly early => slow down slightly (< 1.0)
+          // errorMs < 0 => playing slightly late  => speed up slightly (> 1.0)
+          let rate = 1.0;
+          if (!hardSnap && Math.abs(smoothedErrorMs) > 1.5) {
+            rate = Math.max(0.985, Math.min(1.015, 1.0 - smoothedErrorMs * 0.0008));
+          }
+
+          const src = audioCtx.createBufferSource();
+          src.buffer = buffer;
+          src.playbackRate.value = rate;
+          src.connect(gainNode);
+          scheduledSources.add(src);
+          src.onended = () => {
+            scheduledSources.delete(src);
+          };
+
+          src.start(nextPlayTime);
+          nextPlayTime += buffer.duration / rate;
+        };
+
+        socket.onerror = () => {
+          if (ws !== socket) return;
+          try { socket.close(); } catch (_) {}
+        };
+
+        socket.onclose = () => {
+          if (ws !== socket) return;
+          ws = null;
+          if (wantsPlay) {
+            scheduleReconnect("Connection closed");
+          }
+        };
+      }
+
+      function togglePlay() {
+        wantsPlay = !wantsPlay;
+        updatePlayButton();
+        if (wantsPlay) {
+          reconnectAttempt = 0;
+          if (mode === "sync") {
+            ensureAudioContext();
+            keepaliveAudio.play().catch(() => {});
+          }
+          startActiveTransport();
+        } else {
+          stopTransports();
+          setBadge("", "Ready", "Tap Listen to sync with laptop audio");
+        }
+      }
+
+      playBtn.addEventListener("click", togglePlay);
+      btnSync.addEventListener("click", () => {
+        if (wantsPlay) {
+          ensureAudioContext();
+          keepaliveAudio.play().catch(() => {});
+        }
+        selectMode("sync");
+      });
+      btnPocket.addEventListener("click", () => selectMode("pocket"));
+
+      volSlider.addEventListener("input", () => {
+        volume = parseInt(volSlider.value, 10) / 100;
+        if (muted && volume > 0) muted = false;
+        applyVolume();
+      });
+
+      muteBtn.addEventListener("click", () => {
+        muted = !muted;
+        applyVolume();
+      });
+
+      function updateManualOffset(val) {
+        manualOffsetMs = val;
+        offsetSlider.value = String(val);
+        offsetVal.textContent = `${val > 0 ? "+" : ""}${val} ms`;
+        localStorage.setItem("lac_manual_offset", String(val));
+      }
+
+      offsetSlider.addEventListener("input", () => {
+        updateManualOffset(parseInt(offsetSlider.value, 10));
+      });
+
+      resetOffsetBtn.addEventListener("click", () => updateManualOffset(0));
+
+      // Re-kick NTP sync if phone wakes from sleep/tab-switch so it snaps back in lockstep instantly
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && wantsPlay && mode === "sync") {
+          if (audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
+          anchorSec = null;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try { ws.send(JSON.stringify({ type: "sync_ping", t1: performance.now() })); } catch (_) {}
+          }
+        }
+      });
+
+      // Initial state
+      selectMode(mode, false);
+      applyVolume();
+      checkHostStatus().then((st) => {
+        if (st && st.live) {
+          setBadge("live", "Host Live", "Laptop is broadcasting — tap Listen to sync");
+        } else if (st) {
+          setBadge("wait", "Host Idle", "Waiting for laptop to start broadcasting");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

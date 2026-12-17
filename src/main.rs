@@ -1,0 +1,174 @@
+mod audio;
+mod server;
+mod stream;
+mod tray;
+
+use anyhow::{Context, Result};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+use crate::audio::policy::emergency_restore_default_device;
+use crate::server::build_router;
+use crate::server::network::primary_lan_ip;
+use crate::stream::hub::AppState;
+
+struct CliOptions {
+    port: u16,
+    open_browser: bool,
+    headless: bool,
+}
+
+fn parse_cli() -> CliOptions {
+    let mut opts = CliOptions {
+        port: 8080,
+        open_browser: true,
+        headless: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" | "-p" => {
+                if let Some(val) = args.next() {
+                    if let Ok(p) = val.parse::<u16>() {
+                        opts.port = p;
+                    }
+                }
+            }
+            "--no-open" => opts.open_browser = false,
+            "--headless" => {
+                opts.headless = true;
+                opts.open_browser = false;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "LAN Audio Cast — Multi-phone Wi-Fi Audio Broadcaster\n\
+                     Usage: lan-audio-cast [OPTIONS]\n\n\
+                     Options:\n\
+                       -p, --port <PORT>   HTTP/WebSocket port to bind (default: 8080)\n\
+                       --no-open           Do not open the Admin Dashboard in browser on startup\n\
+                       --headless          Run without the Windows System Tray (console mode)\n\
+                       -h, --help          Show this help message"
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    opts
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    // Panic safety net: always restore Windows default playback device if anything panics.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        emergency_restore_default_device();
+        default_hook(info);
+    }));
+
+    let opts = parse_cli();
+    let state = AppState::new(opts.port);
+
+    // Ctrl+C handler: stop broadcast & restore Windows speakers cleanly.
+    {
+        let ctrlc_state = Arc::clone(&state);
+        if let Err(err) = ctrlc::set_handler(move || {
+            info!("Interrupt received — shutting down and restoring audio output...");
+            ctrlc_state.trigger_shutdown();
+            emergency_restore_default_device();
+        }) {
+            warn!("Could not register Ctrl+C handler: {err}");
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to initialize Tokio runtime")?;
+
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], opts.port));
+    let server_state = Arc::clone(&state);
+
+    // Bind TCP listener synchronously via Tokio before starting the tray so port conflicts fail fast.
+    let listener = rt.block_on(async {
+        tokio::net::TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("Failed to bind {bind_addr} — is another app using port {}?", opts.port))
+    })?;
+
+    let lan_ip = primary_lan_ip();
+    let admin_url = format!("http://127.0.0.1:{}/admin", opts.port);
+    let listener_url = format!("http://{}:{}", lan_ip, opts.port);
+
+    info!("========================================================");
+    info!(" LAN Audio Cast is running!");
+    info!(" Host Admin Dashboard : {admin_url}");
+    info!(" Phone Listener URL   : {listener_url}");
+    info!("========================================================");
+
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let server_handle = rt.spawn(async move {
+        let router = build_router(server_state);
+        let serve = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            loop {
+                if *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        if let Err(err) = serve.await {
+            error!("HTTP server error: {err:#}");
+        }
+    });
+
+    if opts.open_browser {
+        if let Err(err) = open::that(&admin_url) {
+            warn!("Could not auto-open browser ({admin_url}): {err}");
+        }
+    }
+
+    if opts.headless {
+        let mut wait_shutdown = state.subscribe_shutdown();
+        rt.block_on(async move {
+            while !*wait_shutdown.borrow_and_update() {
+                if wait_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    } else if let Err(err) = tray::run_tray_loop(Arc::clone(&state), rt.handle().clone()) {
+        warn!("System Tray failed ({err:#}); falling back to console mode");
+        let mut wait_shutdown = state.subscribe_shutdown();
+        rt.block_on(async move {
+            while !*wait_shutdown.borrow_and_update() {
+                if wait_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Final guaranteed cleanup
+    state.trigger_shutdown();
+    emergency_restore_default_device();
+    let _ = rt.block_on(async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+    });
+    info!("LAN Audio Cast exited cleanly");
+    Ok(())
+}

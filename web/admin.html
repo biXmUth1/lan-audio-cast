@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LAN Audio Cast — Host Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #0f172a;
+      --border: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top left, #172554 0%, var(--bg) 45%);
+      color: var(--text);
+      padding: 24px;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .title-wrap h1 {
+      margin: 0;
+      font-size: 1.55rem;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .title-wrap p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .badge.live { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+    }
+    .badge.live .dot { box-shadow: 0 0 10px var(--green); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: 20px;
+    }
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: rgba(17, 24, 39, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.3);
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 1rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .stack { display: flex; flex-direction: column; gap: 20px; }
+
+    .btn-primary {
+      width: 100%;
+      padding: 14px 18px;
+      border-radius: 12px;
+      border: none;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+      color: #fff;
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35);
+      transition: transform 0.12s, filter 0.15s;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-primary:active { transform: scale(0.99); }
+    .btn-primary.stop {
+      background: linear-gradient(135deg, #dc2626, #b91c1c);
+      box-shadow: 0 8px 24px rgba(220, 38, 38, 0.32);
+    }
+    .btn-ghost {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .btn-ghost:hover { border-color: var(--accent); }
+    .btn-danger {
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.28); }
+
+    .field { margin-top: 14px; }
+    .field label {
+      display: block;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.9rem;
+    }
+
+    .toggle-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .toggle-box strong { display: block; font-size: 0.9rem; }
+    .toggle-box small { display: block; color: var(--muted); font-size: 0.78rem; margin-top: 3px; line-height: 1.4; }
+    .switch {
+      position: relative;
+      width: 44px;
+      height: 24px;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; inset: 0;
+      background: #334155;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 18px; height: 18px;
+      left: 3px; top: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: transform 0.2s;
+    }
+    .switch input:checked + .slider { background: var(--green); }
+    .switch input:checked + .slider::before { transform: translateX(20px); }
+
+    .info-banner {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: #bae6fd;
+    }
+    .warn-banner {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a;
+    }
+    .err-banner {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+    }
+
+    /* VU Meter */
+    .vu-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .vu-label { width: 16px; font-size: 0.78rem; color: var(--muted); font-weight: 700; }
+    .vu-track {
+      flex: 1;
+      height: 14px;
+      background: #020617;
+      border-radius: 999px;
+      overflow: hidden;
+      position: relative;
+      border: 1px solid var(--border);
+    }
+    .vu-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #22c55e 0%, #84cc16 60%, #f59e0b 82%, #ef4444 100%);
+      transition: width 45ms linear;
+    }
+    .vu-peak {
+      position: absolute;
+      top: 0; bottom: 0;
+      width: 3px;
+      background: #f8fafc;
+      left: 0%;
+      opacity: 0;
+      transition: left 60ms linear;
+    }
+    .gain-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .gain-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+
+    /* QR Connect */
+    .qr-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .qr-box {
+      background: #ffffff;
+      padding: 12px;
+      border-radius: 16px;
+      display: inline-flex;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    }
+    .qr-box svg { width: 200px; height: 200px; display: block; }
+    .url-bar {
+      width: 100%;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .url-code {
+      flex: 1;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.88rem;
+      color: var(--accent);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    /* Clients Table */
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th {
+      text-align: left;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 10px 6px;
+      border-bottom: 1px solid rgba(31, 41, 55, 0.6);
+      vertical-align: middle;
+    }
+    .mode-tag {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+    }
+    .mode-tag.pocket { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+    .mode-tag.ws { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+    .empty { color: var(--muted); text-align: center; padding: 20px 0; font-size: 0.86rem; }
+    details {
+      margin-top: 14px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    details summary { cursor: pointer; color: var(--text); font-weight: 600; }
+    pre {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      overflow-x: auto;
+      color: #cbd5e1;
+      font-size: 0.76rem;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title-wrap">
+        <h1>
+          <span>LAN Audio Cast</span>
+          <span id="liveBadge" class="badge"><span class="dot"></span><span id="liveText">Idle</span></span>
+        </h1>
+        <p>Localhost-only Host Dashboard · Phones on Wi-Fi can only access the listener player</p>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <span id="countBadge" class="badge">0 Phones</span>
+        <button id="refreshBtn" class="btn-ghost" type="button">Refresh Devices</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="stack">
+        <!-- Broadcast Control Card -->
+        <section class="card">
+          <h2>Broadcast Control</h2>
+          <button id="toggleBroadcastBtn" class="btn-primary" type="button">Start Broadcast</button>
+
+          <div class="toggle-box">
+            <div>
+              <strong>Silent Laptop Mode (Auto-Switch &amp; Restore)</strong>
+              <small>Switches Windows default output to a virtual audio device so your laptop speakers stay silent, then automatically restores your real speakers on Stop or Quit.</small>
+            </div>
+            <label class="switch">
+              <input id="silentToggle" type="checkbox" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="virtualSinkField" class="field">
+            <label for="virtualSinkSelect">Silent Virtual Audio Device</label>
+            <select id="virtualSinkSelect"></select>
+          </div>
+
+          <div id="manualDeviceField" class="field hidden">
+            <label for="deviceSelect">Audio Device to Capture (Loopback / Mic)</label>
+            <select id="deviceSelect"></select>
+          </div>
+
+          <div id="activeInfoBanner" class="info-banner hidden"></div>
+          <div id="ffmpegWarnBanner" class="warn-banner hidden">
+            FFmpeg was not found on PATH. Low-Latency Mode works, but Pocket MP3 Mode is disabled until FFmpeg is available.
+          </div>
+          <div id="errorBanner" class="err-banner hidden"></div>
+        </section>
+
+        <!-- Live Audio Monitor Card -->
+        <section class="card">
+          <h2>
+            <span>Live Audio Monitor</span>
+            <span id="gainLabel" style="color:var(--accent);font-size:0.86rem;">100%</span>
+          </h2>
+          <div class="vu-row">
+            <span class="vu-label">L</span>
+            <div class="vu-track">
+              <div id="vuL" class="vu-fill"></div>
+              <div id="peakL" class="vu-peak"></div>
+            </div>
+          </div>
+          <div class="vu-row">
+            <span class="vu-label">R</span>
+            <div class="vu-track">
+              <div id="vuR" class="vu-fill"></div>
+              <div id="peakR" class="vu-peak"></div>
+            </div>
+          </div>
+          <div class="gain-row">
+            <button id="masterMuteBtn" class="btn-ghost" type="button">Mute Stream</button>
+            <input id="gainSlider" type="range" min="0" max="200" value="100" />
+            <button id="gainResetBtn" class="btn-ghost" type="button">100%</button>
+          </div>
+          <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <label for="syncDelaySlider" style="display:flex;justify-content:space-between;align-items:center;">
+              <span>Multi-Phone Sync Delay (All Phones)</span>
+              <span id="syncDelayLabel" style="color:var(--accent);font-weight:700;">280 ms</span>
+            </label>
+            <input id="syncDelaySlider" type="range" min="120" max="800" step="10" value="280" style="width:100%;accent-color:var(--accent);" />
+            <small style="display:block;color:var(--muted);font-size:0.76rem;margin-top:4px;">
+              Higher delay gives slower phones / congested Wi-Fi more headroom to lock together cleanly (250–350 ms recommended).
+            </small>
+          </div>
+        </section>
+
+        <!-- Connected Phones Card -->
+        <section class="card">
+          <h2>
+            <span>Connected Phones</span>
+            <span id="clientSubCount" style="color:var(--muted);font-size:0.82rem;font-weight:500;">0 active</span>
+          </h2>
+          <div id="clientsEmpty" class="empty">No phones connected yet. Scan the QR code to start listening.</div>
+          <table id="clientsTable" class="hidden">
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>IP Address</th>
+                <th>Mode</th>
+                <th>Connected</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="clientsBody"></tbody>
+          </table>
+        </section>
+      </div>
+
+      <!-- Connect / QR Card -->
+      <div class="stack">
+        <section class="card">
+          <h2>Scan on Mobile Phones</h2>
+          <div class="qr-wrap">
+            <div id="qrBox" class="qr-box"></div>
+            <div class="url-bar">
+              <div id="listenerUrl" class="url-code">http://...</div>
+              <button id="copyUrlBtn" class="btn-ghost" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="ipSelect">Router Network Adapter</label>
+            <select id="ipSelect"></select>
+          </div>
+
+          <details>
+            <summary>Phones can't connect? Windows Firewall Setup</summary>
+            <p style="margin:8px 0;">
+              Run <code>setup-firewall.ps1</code> in the project folder, or paste this in an Administrator PowerShell window:
+            </p>
+            <pre id="fwCmd"></pre>
+            <button id="copyFwBtn" class="btn-ghost" type="button">Copy Firewall Command</button>
+          </details>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const liveBadge = document.getElementById("liveBadge");
+      const liveText = document.getElementById("liveText");
+      const countBadge = document.getElementById("countBadge");
+      const clientSubCount = document.getElementById("clientSubCount");
+      const toggleBroadcastBtn = document.getElementById("toggleBroadcastBtn");
+      const refreshBtn = document.getElementById("refreshBtn");
+      const silentToggle = document.getElementById("silentToggle");
+      const virtualSinkField = document.getElementById("virtualSinkField");
+      const virtualSinkSelect = document.getElementById("virtualSinkSelect");
+      const manualDeviceField = document.getElementById("manualDeviceField");
+      const deviceSelect = document.getElementById("deviceSelect");
+      const activeInfoBanner = document.getElementById("activeInfoBanner");
+      const ffmpegWarnBanner = document.getElementById("ffmpegWarnBanner");
+      const errorBanner = document.getElementById("errorBanner");
+      const vuL = document.getElementById("vuL");
+      const vuR = document.getElementById("vuR");
+      const peakL = document.getElementById("peakL");
+      const peakR = document.getElementById("peakR");
+      const gainSlider = document.getElementById("gainSlider");
+      const gainLabel = document.getElementById("gainLabel");
+      const masterMuteBtn = document.getElementById("masterMuteBtn");
+      const gainResetBtn = document.getElementById("gainResetBtn");
+      const syncDelaySlider = document.getElementById("syncDelaySlider");
+      const syncDelayLabel = document.getElementById("syncDelayLabel");
+      const qrBox = document.getElementById("qrBox");
+      const listenerUrlEl = document.getElementById("listenerUrl");
+      const copyUrlBtn = document.getElementById("copyUrlBtn");
+      const ipSelect = document.getElementById("ipSelect");
+      const fwCmdEl = document.getElementById("fwCmd");
+      const copyFwBtn = document.getElementById("copyFwBtn");
+      const clientsEmpty = document.getElementById("clientsEmpty");
+      const clientsTable = document.getElementById("clientsTable");
+      const clientsBody = document.getElementById("clientsBody");
+
+      let currentStatus = { live: false, muted: false, gain: 1.0 };
+      let currentClients = [];
+      let adminWs = null;
+
+      function showError(msg) {
+        if (!msg) {
+          errorBanner.classList.add("hidden");
+          errorBanner.textContent = "";
+        } else {
+          errorBanner.textContent = msg;
+          errorBanner.classList.remove("hidden");
+        }
+      }
+
+      function updateSilentVisibility() {
+        const silent = silentToggle.checked;
+        virtualSinkField.classList.toggle("hidden", !silent);
+        manualDeviceField.classList.toggle("hidden", silent);
+      }
+
+      function applyStatus(status) {
+        currentStatus = status;
+        liveBadge.classList.toggle("live", status.live);
+        liveText.textContent = status.live ? "Live" : "Idle";
+        toggleBroadcastBtn.textContent = status.live ? "Stop Broadcast" : "Start Broadcast";
+        toggleBroadcastBtn.classList.toggle("stop", status.live);
+
+        countBadge.textContent = `${status.client_count} ${status.client_count === 1 ? "Phone" : "Phones"}`;
+        ffmpegWarnBanner.classList.toggle("hidden", !!status.mp3_available);
+
+        const pct = Math.round((status.gain ?? 1.0) * 100);
+        gainSlider.value = String(pct);
+        gainLabel.textContent = status.muted ? "MUTED" : `${pct}%`;
+        masterMuteBtn.textContent = status.muted ? "Unmute Stream" : "Mute Stream";
+        masterMuteBtn.style.borderColor = status.muted ? "#ef4444" : "";
+        masterMuteBtn.style.color = status.muted ? "#fca5a5" : "";
+
+        if (typeof status.sync_delay_ms === "number") {
+          syncDelaySlider.value = String(status.sync_delay_ms);
+          syncDelayLabel.textContent = `${status.sync_delay_ms} ms`;
+        }
+
+        if (status.live && status.active_device_name) {
+          let text = `Capturing: ${status.active_device_name}`;
+          if (status.silent_mode) {
+            text += status.restored_device_name
+              ? ` · Silent Laptop Mode active (will restore "${status.restored_device_name}" on Stop)`
+              : " · Silent Laptop Mode active";
+          }
+          activeInfoBanner.textContent = text;
+          activeInfoBanner.classList.remove("hidden");
+        } else {
+          activeInfoBanner.classList.add("hidden");
+        }
+      }
+
+      function formatDuration(unixSec) {
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+        const m = Math.floor(diff / 60);
+        const s = diff % 60;
+        return m > 0 ? `${m}m ${s}s` : `${s}s`;
+      }
+
+      function renderClients(clients) {
+        currentClients = clients;
+        clientSubCount.textContent = `${clients.length} active`;
+        countBadge.textContent = `${clients.length} ${clients.length === 1 ? "Phone" : "Phones"}`;
+
+        if (!clients.length) {
+          clientsEmpty.classList.remove("hidden");
+          clientsTable.classList.add("hidden");
+          clientsBody.innerHTML = "";
+          return;
+        }
+        clientsEmpty.classList.add("hidden");
+        clientsTable.classList.remove("hidden");
+
+        clientsBody.innerHTML = clients.map((c) => {
+          const isPocket = c.mode === "pocket_mp3";
+          const modeTag = isPocket
+            ? `<span class="mode-tag pocket">MP3 (Unsynced)</span>`
+            : `<span class="mode-tag ws">Synced WS</span>`;
+          return `
+            <tr>
+              <td><strong>${escapeHtml(c.device_label)}</strong></td>
+              <td style="font-family:monospace;color:#cbd5e1;">${escapeHtml(c.ip)}</td>
+              <td>${modeTag}</td>
+              <td style="color:#94a3b8;">${formatDuration(c.connected_at_unix)}</td>
+              <td style="text-align:right;">
+                <button class="btn-danger" data-kick="${escapeHtml(c.id)}" type="button">Kick</button>
+              </td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, (ch) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+        }[ch]));
+      }
+
+      function applyLevels(lv) {
+        const lPct = Math.min(100, Math.pow(lv.left_rms || 0, 0.55) * 100);
+        const rPct = Math.min(100, Math.pow(lv.right_rms || 0, 0.55) * 100);
+        const lpPct = Math.min(100, Math.pow(lv.left_peak || 0, 0.55) * 100);
+        const rpPct = Math.min(100, Math.pow(lv.right_peak || 0, 0.55) * 100);
+
+        vuL.style.width = `${lPct.toFixed(1)}%`;
+        vuR.style.width = `${rPct.toFixed(1)}%`;
+        peakL.style.left = `${lpPct.toFixed(1)}%`;
+        peakR.style.left = `${rpPct.toFixed(1)}%`;
+        peakL.style.opacity = lpPct > 2 ? "0.85" : "0";
+        peakR.style.opacity = rpPct > 2 ? "0.85" : "0";
+      }
+
+      async function loadState() {
+        showError("");
+        try {
+          const res = await fetch("/api/admin/state", { cache: "no-store" });
+          const data = await res.json();
+
+          // Populate virtual sinks dropdown
+          const sinks = data.devices.filter((d) => d.kind === "render" && d.is_virtual_sink);
+          const allRenders = data.devices.filter((d) => d.kind === "render");
+          const sinkChoices = sinks.length ? sinks : allRenders;
+
+          virtualSinkSelect.innerHTML = sinkChoices.map((d) => {
+            const tag = d.is_virtual_sink ? " [Virtual]" : "";
+            return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${tag}</option>`;
+          }).join("");
+
+          if (data.preferred_virtual_sink_id) {
+            virtualSinkSelect.value = data.preferred_virtual_sink_id;
+          }
+          if (!sinks.length && !data.status.live) {
+            silentToggle.checked = false;
+          }
+
+          // Populate full device list
+          deviceSelect.innerHTML = data.devices.map((d) => {
+            const kind = d.kind === "render" ? "Output Loopback" : "Mic Input";
+            const def = d.is_default ? " ★ Default" : "";
+            return `<option value="${escapeHtml(d.id)}">[${kind}] ${escapeHtml(d.name)}${def}</option>`;
+          }).join("");
+
+          const defaultRender = data.devices.find((d) => d.kind === "render" && d.is_default);
+          if (defaultRender) deviceSelect.value = defaultRender.id;
+
+          // Populate network interfaces
+          ipSelect.innerHTML = data.interfaces.map((iface) => {
+            const rec = iface.recommended ? " (Recommended)" : "";
+            return `<option value="${escapeHtml(iface.ip)}">${escapeHtml(iface.ip)} — ${escapeHtml(iface.name)}${rec}</option>`;
+          }).join("");
+          ipSelect.value = data.selected_ip;
+
+          qrBox.innerHTML = data.qr_svg;
+          listenerUrlEl.textContent = data.listener_url;
+          fwCmdEl.textContent = data.firewall_command;
+
+          updateSilentVisibility();
+          applyStatus(data.status);
+          renderClients(data.clients || []);
+        } catch (err) {
+          showError(`Failed to load dashboard state: ${err.message}`);
+        }
+      }
+
+      async function toggleBroadcast() {
+        showError("");
+        toggleBroadcastBtn.disabled = true;
+        try {
+          if (currentStatus.live) {
+            const res = await fetch("/api/admin/stop", { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Stop failed");
+            applyStatus(data);
+          } else {
+            const payload = {
+              silent_mode: silentToggle.checked,
+              capture_device_id: deviceSelect.value || null,
+              virtual_sink_id: virtualSinkSelect.value || null
+            };
+            const res = await fetch("/api/admin/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Start failed");
+            applyStatus(data);
+          }
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          toggleBroadcastBtn.disabled = false;
+        }
+      }
+
+      let gainDebounce = null;
+      function sendGain(gain, muted) {
+        fetch("/api/admin/gain", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ gain, muted })
+        })
+          .then((r) => r.json())
+          .then(applyStatus)
+          .catch(() => {});
+      }
+
+      function connectAdminWs() {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(`${proto}//${window.location.host}/ws/admin`);
+        adminWs = socket;
+
+        socket.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "levels") {
+              applyLevels(msg);
+            } else if (msg.type === "status") {
+              applyStatus(msg);
+            } else if (msg.type === "clients") {
+              renderClients(msg.clients || []);
+            }
+          } catch (_) {}
+        };
+
+        socket.onclose = () => {
+          if (adminWs === socket) {
+            setTimeout(connectAdminWs, 1500);
+          }
+        };
+      }
+
+      toggleBroadcastBtn.addEventListener("click", toggleBroadcast);
+      refreshBtn.addEventListener("click", loadState);
+      silentToggle.addEventListener("change", updateSilentVisibility);
+
+      gainSlider.addEventListener("input", () => {
+        const g = parseInt(gainSlider.value, 10) / 100;
+        gainLabel.textContent = `${Math.round(g * 100)}%`;
+        clearTimeout(gainDebounce);
+        gainDebounce = setTimeout(() => sendGain(g, false), 40);
+      });
+
+      gainResetBtn.addEventListener("click", () => sendGain(1.0, false));
+      masterMuteBtn.addEventListener("click", () => sendGain(null, !currentStatus.muted));
+
+      let syncDelayDebounce = null;
+      syncDelaySlider.addEventListener("input", () => {
+        const ms = parseInt(syncDelaySlider.value, 10);
+        syncDelayLabel.textContent = `${ms} ms`;
+        clearTimeout(syncDelayDebounce);
+        syncDelayDebounce = setTimeout(() => {
+          fetch("/api/admin/sync-delay", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sync_delay_ms: ms })
+          })
+            .then((r) => r.json())
+            .then(applyStatus)
+            .catch(() => {});
+        }, 60);
+      });
+
+      ipSelect.addEventListener("change", async () => {
+        const res = await fetch(`/api/admin/qr?ip=${encodeURIComponent(ipSelect.value)}`);
+        const data = await res.json();
+        qrBox.innerHTML = data.qr_svg;
+        listenerUrlEl.textContent = data.listener_url;
+      });
+
+      copyUrlBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(listenerUrlEl.textContent).then(() => {
+          copyUrlBtn.textContent = "Copied!";
+          setTimeout(() => { copyUrlBtn.textContent = "Copy"; }, 1200);
+        });
+      });
+
+      copyFwBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(fwCmdEl.textContent).then(() => {
+          copyFwBtn.textContent = "Copied!";
+          setTimeout(() => { copyFwBtn.textContent = "Copy Firewall Command"; }, 1200);
+        });
+      });
+
+      clientsBody.addEventListener("click", async (ev) => {
+        const btn = ev.target.closest("[data-kick]");
+        if (!btn) return;
+        const id = btn.getAttribute("data-kick");
+        btn.disabled = true;
+        await fetch(`/api/admin/kick/${encodeURIComponent(id)}`, { method: "POST" });
+      });
+
+      // Keep connected durations ticking every second
+      setInterval(() => {
+        if (currentClients.length) renderClients(currentClients);
+      }, 1000);
+
+      loadState();
+      connectAdminWs();
+    })();
+  </script>
+</body>
+</html>

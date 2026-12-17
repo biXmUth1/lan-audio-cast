@@ -1,0 +1,616 @@
+use anyhow::{anyhow, Context, Result};
+use bytes::{BufMut, Bytes, BytesMut};
+use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+use windows::Win32::Media::Audio::{
+    IAudioCaptureClient, IAudioClient, IMMDevice, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+};
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
+use windows_core::{HSTRING, PCWSTR};
+
+use super::devices::{create_enumerator, ComGuard};
+use super::{
+    server_epoch, AudioLevels, DeviceKind, SharedAudioControls, FRAME_DURATION_MS,
+    SAMPLES_PER_CHUNK, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
+};
+
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+
+#[derive(Debug, Clone)]
+pub struct PcmChunk {
+    pub seq: u32,
+    pub sample_rate: u32,
+    /// Monotonic server capture timestamp in microseconds since `server_epoch()`.
+    pub capture_ts_us: i64,
+    /// Interleaved 16-bit signed LE PCM bytes (3840 bytes = 20ms at 48kHz stereo).
+    pub pcm_bytes: Bytes,
+}
+
+pub struct CaptureHandle {
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl CaptureHandle {
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NativeFormat {
+    Pcm16 { sample_rate: u32, channels: u16 },
+    Float32 { sample_rate: u32, channels: u16 },
+}
+
+pub fn start_capture<F, L>(
+    device_id: String,
+    device_kind: DeviceKind,
+    controls: SharedAudioControls,
+    seq_counter: Arc<AtomicU32>,
+    mut on_chunk: F,
+    mut on_levels: L,
+) -> Result<CaptureHandle>
+where
+    F: FnMut(PcmChunk) + Send + 'static,
+    L: FnMut(AudioLevels) + Send + 'static,
+{
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+
+    // Wait for initialization result before returning so caller immediately gets startup errors.
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    let join_handle = thread::Builder::new()
+        .name("wasapi-capture".to_string())
+        .spawn(move || {
+            let init_res = run_capture_init(&device_id, device_kind);
+            match init_res {
+                Ok((_com, audio_client, capture_client, native_fmt)) => {
+                    let _ = init_tx.send(Ok(()));
+                    capture_loop(
+                        audio_client,
+                        capture_client,
+                        native_fmt,
+                        controls,
+                        seq_counter,
+                        thread_stop,
+                        &mut on_chunk,
+                        &mut on_levels,
+                    );
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            }
+        })
+        .context("Failed to spawn WASAPI capture thread")?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => Ok(CaptureHandle {
+            stop_flag,
+            join_handle: Some(join_handle),
+        }),
+        Ok(Err(err)) => {
+            let _ = join_handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = join_handle.join();
+            Err(anyhow!("WASAPI capture thread terminated unexpectedly during init"))
+        }
+    }
+}
+
+fn run_capture_init(
+    device_id: &str,
+    device_kind: DeviceKind,
+) -> Result<(ComGuard, IAudioClient, IAudioCaptureClient, NativeFormat)> {
+    let com = ComGuard::init_multithreaded()?;
+    let enumerator = create_enumerator()?;
+
+    let wide_id = HSTRING::from(device_id);
+    let device: IMMDevice = unsafe {
+        enumerator
+            .GetDevice(PCWSTR(wide_id.as_ptr()))
+            .with_context(|| format!("Failed to open audio device {device_id}"))?
+    };
+
+    let audio_client: IAudioClient = unsafe {
+        device
+            .Activate(CLSCTX_ALL, None)
+            .context("IMMDevice::Activate(IAudioClient) failed")?
+    };
+
+    let loopback_flag = match device_kind {
+        DeviceKind::Render => AUDCLNT_STREAMFLAGS_LOOPBACK,
+        DeviceKind::Capture => 0,
+    };
+
+    // Preferred target format: 48 kHz, 2 channels, 16-bit PCM
+    let target_wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: TARGET_CHANNELS,
+        nSamplesPerSec: TARGET_SAMPLE_RATE,
+        nAvgBytesPerSec: TARGET_SAMPLE_RATE * TARGET_CHANNELS as u32 * 2,
+        nBlockAlign: TARGET_CHANNELS * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    // 100ms shared-mode ring buffer in 100-nanosecond units
+    let buffer_duration_hns: i64 = 1_000_000;
+
+    let autoconvert_flags = loopback_flag
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    let init_autoconvert = unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            autoconvert_flags,
+            buffer_duration_hns,
+            0,
+            &target_wfx,
+            None,
+        )
+    };
+
+    let native_fmt = if init_autoconvert.is_ok() {
+        info!("WASAPI initialized with native AUTOCONVERTPCM (48kHz stereo i16)");
+        NativeFormat::Pcm16 {
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+        }
+    } else {
+        warn!(
+            "WASAPI AUTOCONVERTPCM declined ({:?}); falling back to native device mix format",
+            init_autoconvert.err()
+        );
+        let mix_ptr = unsafe { audio_client.GetMixFormat().context("GetMixFormat failed")? };
+        let parsed = unsafe { parse_wave_format(mix_ptr) };
+        let init_fallback = unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                loopback_flag,
+                buffer_duration_hns,
+                0,
+                mix_ptr,
+                None,
+            )
+        };
+        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+        init_fallback.context("IAudioClient::Initialize fallback failed")?;
+        let fmt = parsed?;
+        info!("WASAPI fallback initialized with {:?}", fmt);
+        fmt
+    };
+
+    let capture_client: IAudioCaptureClient = unsafe {
+        audio_client
+            .GetService()
+            .context("IAudioClient::GetService(IAudioCaptureClient) failed")?
+    };
+
+    unsafe {
+        audio_client
+            .Start()
+            .context("IAudioClient::Start failed")?;
+    }
+
+    Ok((com, audio_client, capture_client, native_fmt))
+}
+
+unsafe fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<NativeFormat> {
+    let wfx = *ptr;
+    let sample_rate = wfx.nSamplesPerSec;
+    let channels = wfx.nChannels;
+    let bits = wfx.wBitsPerSample;
+
+    let tag = wfx.wFormatTag;
+    let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
+        true
+    } else if tag == WAVE_FORMAT_PCM as u16 {
+        false
+    } else if tag as u32 == WAVE_FORMAT_EXTENSIBLE {
+        let ext = *(ptr as *const WAVEFORMATEXTENSIBLE);
+        let sub = ext.SubFormat;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            true
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            false
+        } else {
+            return Err(anyhow!("Unsupported WAVEFORMATEXTENSIBLE subtype: {:?}", sub));
+        }
+    } else {
+        return Err(anyhow!("Unsupported WAVEFORMATEX tag: {}", tag));
+    };
+
+    if is_float && bits == 32 {
+        Ok(NativeFormat::Float32 {
+            sample_rate,
+            channels,
+        })
+    } else if !is_float && bits == 16 {
+        Ok(NativeFormat::Pcm16 {
+            sample_rate,
+            channels,
+        })
+    } else {
+        Err(anyhow!(
+            "Unsupported bit depth {} (float={}) on audio device",
+            bits,
+            is_float
+        ))
+    }
+}
+
+fn capture_loop<F, L>(
+    audio_client: IAudioClient,
+    capture_client: IAudioCaptureClient,
+    native_fmt: NativeFormat,
+    controls: SharedAudioControls,
+    seq_counter: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    on_chunk: &mut F,
+    on_levels: &mut L,
+) where
+    F: FnMut(PcmChunk),
+    L: FnMut(AudioLevels),
+{
+    let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 8);
+    let mut scratch_stereo = Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4);
+
+    let tick = Duration::from_millis(FRAME_DURATION_MS);
+    let mut next_deadline = Instant::now() + tick;
+    let mut level_counter: u32 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        // Drain all available WASAPI packets into our normalized 48kHz stereo i16 queue.
+        if let Err(err) = drain_wasapi_packets(&capture_client, native_fmt, &mut scratch_stereo) {
+            error!("WASAPI capture packet error: {err:#}");
+            break;
+        }
+
+        if !scratch_stereo.is_empty() {
+            queue.extend(scratch_stereo.drain(..));
+        }
+
+        // Prevent latency buildup if OS timer paused momentarily (cap at 100ms = 5 chunks).
+        let max_buffered = SAMPLES_PER_CHUNK * 5;
+        if queue.len() > max_buffered {
+            let excess = queue.len() - SAMPLES_PER_CHUNK * 2;
+            // Keep stereo frame alignment (multiple of 2)
+            let drop_count = excess & !1;
+            queue.drain(..drop_count);
+        }
+
+        let now = Instant::now();
+        if now >= next_deadline {
+            // Emit one 20ms frame (real audio if present, padded with silence when idle).
+            let mut frame_samples = vec![0i16; SAMPLES_PER_CHUNK];
+            let available = queue.len().min(SAMPLES_PER_CHUNK);
+            for slot in frame_samples.iter_mut().take(available) {
+                if let Some(s) = queue.pop_front() {
+                    *slot = s;
+                }
+            }
+
+            let gain = controls.gain();
+            let muted = controls.is_muted();
+            let levels = apply_gain_and_measure(&mut frame_samples, gain, muted);
+
+            let mut buf = BytesMut::with_capacity(SAMPLES_PER_CHUNK * 2);
+            for &sample in &frame_samples {
+                buf.put_i16_le(sample);
+            }
+
+            let capture_ts_us = next_deadline
+                .saturating_duration_since(server_epoch())
+                .as_micros() as i64;
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+
+            on_chunk(PcmChunk {
+                seq,
+                sample_rate: TARGET_SAMPLE_RATE,
+                capture_ts_us,
+                pcm_bytes: buf.freeze(),
+            });
+
+            // Emit VU meter update every 2 chunks (~25 Hz)
+            level_counter = level_counter.wrapping_add(1);
+            if level_counter % 2 == 0 {
+                on_levels(levels);
+            }
+
+            next_deadline += tick;
+            if next_deadline + tick * 3 < Instant::now() {
+                next_deadline = Instant::now() + tick;
+            }
+        } else {
+            let remaining = next_deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(4)));
+        }
+    }
+
+    unsafe {
+        let _ = audio_client.Stop();
+    }
+    info!("WASAPI capture loop stopped cleanly");
+}
+
+fn drain_wasapi_packets(
+    capture_client: &IAudioCaptureClient,
+    native_fmt: NativeFormat,
+    out_stereo_48k: &mut Vec<i16>,
+) -> Result<()> {
+    loop {
+        let packet_len = unsafe {
+            capture_client
+                .GetNextPacketSize()
+                .context("GetNextPacketSize failed")?
+        };
+        if packet_len == 0 {
+            break;
+        }
+
+        let mut data_ptr = std::ptr::null_mut();
+        let mut num_frames: u32 = 0;
+        let mut flags: u32 = 0;
+
+        unsafe {
+            capture_client
+                .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                .context("GetBuffer failed")?;
+        }
+
+        let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+
+        if num_frames > 0 {
+            match native_fmt {
+                NativeFormat::Pcm16 {
+                    sample_rate,
+                    channels,
+                } => {
+                    if is_silent {
+                        let out_frames = scaled_frame_count(num_frames as usize, sample_rate);
+                        out_stereo_48k.resize(out_stereo_48k.len() + out_frames * 2, 0);
+                    } else {
+                        let total_samples = num_frames as usize * channels as usize;
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(data_ptr as *const i16, total_samples) };
+                        convert_pcm16_to_stereo_48k(slice, channels, sample_rate, out_stereo_48k);
+                    }
+                }
+                NativeFormat::Float32 {
+                    sample_rate,
+                    channels,
+                } => {
+                    if is_silent {
+                        let out_frames = scaled_frame_count(num_frames as usize, sample_rate);
+                        out_stereo_48k.resize(out_stereo_48k.len() + out_frames * 2, 0);
+                    } else {
+                        let total_samples = num_frames as usize * channels as usize;
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(data_ptr as *const f32, total_samples) };
+                        convert_f32_to_stereo_48k(slice, channels, sample_rate, out_stereo_48k);
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            capture_client
+                .ReleaseBuffer(num_frames)
+                .context("ReleaseBuffer failed")?;
+        }
+    }
+    Ok(())
+}
+
+fn scaled_frame_count(in_frames: usize, src_rate: u32) -> usize {
+    if src_rate == TARGET_SAMPLE_RATE || src_rate == 0 {
+        in_frames
+    } else {
+        ((in_frames as u64 * TARGET_SAMPLE_RATE as u64) / src_rate as u64) as usize
+    }
+}
+
+pub fn convert_pcm16_to_stereo_48k(
+    input: &[i16],
+    channels: u16,
+    src_rate: u32,
+    out: &mut Vec<i16>,
+) {
+    let ch = channels.max(1) as usize;
+    let in_frames = input.len() / ch;
+    if in_frames == 0 {
+        return;
+    }
+
+    if ch == 2 && src_rate == TARGET_SAMPLE_RATE {
+        out.extend_from_slice(&input[..in_frames * 2]);
+        return;
+    }
+
+    let mut stereo = Vec::with_capacity(in_frames * 2);
+    for f in 0..in_frames {
+        let base = f * ch;
+        let l = input[base];
+        let r = if ch >= 2 { input[base + 1] } else { l };
+        stereo.push(l);
+        stereo.push(r);
+    }
+
+    resample_stereo_i16(&stereo, src_rate, TARGET_SAMPLE_RATE, out);
+}
+
+pub fn convert_f32_to_stereo_48k(
+    input: &[f32],
+    channels: u16,
+    src_rate: u32,
+    out: &mut Vec<i16>,
+) {
+    let ch = channels.max(1) as usize;
+    let in_frames = input.len() / ch;
+    if in_frames == 0 {
+        return;
+    }
+
+    let mut stereo = Vec::with_capacity(in_frames * 2);
+    for f in 0..in_frames {
+        let base = f * ch;
+        let l = f32_to_i16(input[base]);
+        let r = if ch >= 2 {
+            f32_to_i16(input[base + 1])
+        } else {
+            l
+        };
+        stereo.push(l);
+        stereo.push(r);
+    }
+
+    resample_stereo_i16(&stereo, src_rate, TARGET_SAMPLE_RATE, out);
+}
+
+fn resample_stereo_i16(stereo: &[i16], src_rate: u32, dst_rate: u32, out: &mut Vec<i16>) {
+    if src_rate == dst_rate || src_rate == 0 {
+        out.extend_from_slice(stereo);
+        return;
+    }
+    let in_frames = stereo.len() / 2;
+    let out_frames = scaled_frame_count(in_frames, src_rate);
+    if out_frames == 0 || in_frames == 0 {
+        return;
+    }
+
+    let ratio = src_rate as f64 / dst_rate as f64;
+    out.reserve(out_frames * 2);
+    for i in 0..out_frames {
+        let src_pos = i as f64 * ratio;
+        let idx0 = (src_pos.floor() as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+
+        let l0 = stereo[idx0 * 2] as f32;
+        let l1 = stereo[idx1 * 2] as f32;
+        let r0 = stereo[idx0 * 2 + 1] as f32;
+        let r1 = stereo[idx1 * 2 + 1] as f32;
+
+        out.push((l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16);
+        out.push((r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16);
+    }
+}
+
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// Applies gain & mute in place and computes stereo RMS and peak levels in 0.0..=1.0.
+pub fn apply_gain_and_measure(samples: &mut [i16], gain: f32, muted: bool) -> AudioLevels {
+    if muted || gain <= 0.0001 {
+        samples.fill(0);
+        return AudioLevels::default();
+    }
+
+    let mut sum_sq_l = 0.0f64;
+    let mut sum_sq_r = 0.0f64;
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+
+    let frames = samples.len() / 2;
+    for chunk in samples.chunks_exact_mut(2) {
+        let l = (chunk[0] as f32 / 32768.0) * gain;
+        let r = (chunk[1] as f32 / 32768.0) * gain;
+
+        // Soft clip above 0.95 to avoid harsh digital clipping at high gain
+        let l_out = soft_clip(l);
+        let r_out = soft_clip(r);
+
+        chunk[0] = (l_out * 32767.0).round() as i16;
+        chunk[1] = (r_out * 32767.0).round() as i16;
+
+        let al = l_out.abs();
+        let ar = r_out.abs();
+        if al > peak_l {
+            peak_l = al;
+        }
+        if ar > peak_r {
+            peak_r = ar;
+        }
+        sum_sq_l += (l_out as f64) * (l_out as f64);
+        sum_sq_r += (r_out as f64) * (r_out as f64);
+    }
+
+    let denom = frames.max(1) as f64;
+    AudioLevels {
+        left_rms: (sum_sq_l / denom).sqrt().clamp(0.0, 1.0) as f32,
+        right_rms: (sum_sq_r / denom).sqrt().clamp(0.0, 1.0) as f32,
+        left_peak: peak_l.clamp(0.0, 1.0),
+        right_peak: peak_r.clamp(0.0, 1.0),
+    }
+}
+
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    if x.abs() <= 0.95 {
+        x
+    } else {
+        x.tanh()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_zeroes_samples_and_levels() {
+        let mut buf = vec![16000i16, -16000i16, 16000i16, -16000i16];
+        let levels = apply_gain_and_measure(&mut buf, 1.0, true);
+        assert!(buf.iter().all(|&s| s == 0));
+        assert_eq!(levels.left_peak, 0.0);
+        assert_eq!(levels.right_peak, 0.0);
+    }
+
+    #[test]
+    fn gain_scales_and_soft_clips() {
+        let mut buf = vec![16384i16, -16384i16, 32000i16, -32000i16];
+        let levels = apply_gain_and_measure(&mut buf, 2.0, false);
+        assert!(levels.left_peak > 0.7 && levels.left_peak <= 1.0);
+        assert!(levels.right_peak > 0.7 && levels.right_peak <= 1.0);
+        assert!(buf[2] > 28000);
+        assert!(buf[3] < -28000);
+    }
+
+    #[test]
+    fn converts_mono_f32_44100_to_stereo_48000() {
+        let input = vec![0.5f32; 441]; // 10ms mono at 44.1kHz
+        let mut out = Vec::new();
+        convert_f32_to_stereo_48k(&input, 1, 44_100, &mut out);
+        // Expected ~480 stereo frames = 960 samples
+        assert_eq!(out.len(), 960);
+        assert!((out[0] - 16384).abs() <= 2);
+        assert_eq!(out[0], out[1]);
+    }
+}

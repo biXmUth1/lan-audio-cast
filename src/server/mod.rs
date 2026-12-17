@@ -1,0 +1,581 @@
+pub mod network;
+
+use axum::{
+    body::Body,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path, Query, Request, State,
+    },
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::audio::devices::list_audio_devices;
+use crate::audio::{preferred_virtual_sink, server_now_us, AudioDeviceInfo};
+use crate::server::network::{generate_qr_svg, list_lan_interfaces, NetworkInterfaceInfo};
+use crate::stream::hub::{
+    AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, StartBroadcastRequest,
+};
+
+const LISTENER_HTML: &str = include_str!("../../web/listener.html");
+const ADMIN_HTML: &str = include_str!("../../web/admin.html");
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let admin_routes = Router::new()
+        .route("/admin", get(serve_admin_html))
+        .route("/api/admin/state", get(admin_get_state))
+        .route("/api/admin/start", post(admin_start_broadcast))
+        .route("/api/admin/stop", post(admin_stop_broadcast))
+        .route("/api/admin/gain", post(admin_set_gain))
+        .route("/api/admin/sync-delay", post(admin_set_sync_delay))
+        .route("/api/admin/kick/{id}", post(admin_kick_client))
+        .route("/api/admin/qr", get(admin_get_qr))
+        .route("/ws/admin", get(admin_ws_handler))
+        .route_layer(middleware::from_fn(localhost_only_middleware));
+
+    Router::new()
+        .route("/", get(serve_listener_html))
+        .route("/api/status", get(public_status))
+        .route("/stream.mp3", get(stream_mp3_handler))
+        .route("/ws/audio", get(ws_audio_handler))
+        .merge(admin_routes)
+        .with_state(state)
+}
+
+async fn localhost_only_middleware(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = addr.ip().to_canonical();
+    if !ip.is_loopback() {
+        warn!("Blocked non-local admin request from {addr}");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin dashboard is restricted to localhost (this laptop only)."
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn serve_listener_html() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")],
+        Html(LISTENER_HTML),
+    )
+        .into_response()
+}
+
+async fn serve_admin_html() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")],
+        Html(ADMIN_HTML),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct PublicStatusResponse {
+    live: bool,
+    sample_rate: u32,
+    channels: u16,
+    sync_delay_ms: u32,
+    mp3_available: bool,
+    client_count: usize,
+}
+
+async fn public_status(State(state): State<Arc<AppState>>) -> Json<PublicStatusResponse> {
+    let snap = state.status_snapshot();
+    Json(PublicStatusResponse {
+        live: snap.live,
+        sample_rate: snap.sample_rate,
+        channels: snap.channels,
+        sync_delay_ms: snap.sync_delay_ms,
+        mp3_available: snap.mp3_available,
+        client_count: snap.client_count,
+    })
+}
+
+async fn stream_mp3_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.ffmpeg_available {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pocket MP3 Mode unavailable: ffmpeg not found on host PATH.",
+        )
+            .into_response();
+    }
+    if !state.is_live() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Host is not currently broadcasting.",
+        )
+            .into_response();
+    }
+
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let (client_id, mut kick_rx) = state.register_client(addr.ip(), ua, ClientMode::PocketMp3);
+    let mut mp3_rx = state.mp3_tx.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let state_clone = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut kick_rx => {
+                    debug!("Pocket MP3 client {client_id} kicked");
+                    break;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                chunk = mp3_rx.recv() => {
+                    match chunk {
+                        Ok(bytes) => {
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            debug!("MP3 client {client_id} lagged by {n} chunks");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+
+            if !state_clone.is_live() {
+                break;
+            }
+        }
+        state_clone.unregister_client(client_id);
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mpeg")
+        .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+        .header(header::PRAGMA, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn ws_audio_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    ws.on_upgrade(move |socket| handle_ws_audio(socket, state, addr, ua))
+}
+
+#[derive(Deserialize)]
+struct SyncPingMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    t1: f64,
+}
+
+fn encode_audio_ws_frame(seq: u32, sample_rate: u32, capture_ts_us: i64, pcm_bytes: &[u8]) -> Bytes {
+    let mut frame = BytesMut::with_capacity(16 + pcm_bytes.len());
+    frame.put_u32_le(seq);
+    frame.put_u32_le(sample_rate);
+    frame.put_i64_le(capture_ts_us);
+    frame.put_slice(pcm_bytes);
+    frame.freeze()
+}
+
+fn handle_sync_ping_text(text: &str, t2_us: i64, sync_delay_ms: u32) -> Option<String> {
+    let ping: SyncPingMessage = serde_json::from_str(text).ok()?;
+    if ping.msg_type != "sync_ping" {
+        return None;
+    }
+    let t3_us = server_now_us();
+    Some(
+        serde_json::json!({
+            "type": "sync_pong",
+            "t1": ping.t1,
+            "t2": t2_us as f64 / 1000.0,
+            "t3": t3_us as f64 / 1000.0,
+            "sync_delay_ms": sync_delay_ms,
+        })
+        .to_string(),
+    )
+}
+
+async fn handle_ws_audio(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    ua: Option<String>,
+) {
+    let (client_id, mut kick_rx) =
+        state.register_client(addr.ip(), ua.as_deref(), ClientMode::LowLatencyWs);
+    let mut pcm_rx = state.pcm_tx.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let mut sync_delay_rx = state.subscribe_sync_delay();
+
+    // Immediately inform client of the global synchronized playback delay
+    let initial_cfg = serde_json::json!({
+        "type": "sync_config",
+        "sync_delay_ms": *sync_delay_rx.borrow_and_update(),
+    })
+    .to_string();
+    if socket.send(Message::Text(initial_cfg.into())).await.is_err() {
+        state.unregister_client(client_id);
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = &mut kick_rx => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let t2_us = server_now_us();
+                        if let Some(pong) = handle_sync_ping_text(&txt, t2_us, state.sync_delay_ms()) {
+                            if socket.send(Message::Text(pong.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = socket.send(Message::Pong(payload)).await;
+                    }
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            Ok(()) = sync_delay_rx.changed() => {
+                let delay_ms = *sync_delay_rx.borrow_and_update();
+                let msg = serde_json::json!({
+                    "type": "sync_config",
+                    "sync_delay_ms": delay_ms,
+                })
+                .to_string();
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+            chunk = pcm_rx.recv() => {
+                match chunk {
+                    Ok(pcm) => {
+                        let frame = encode_audio_ws_frame(
+                            pcm.seq,
+                            pcm.sample_rate,
+                            pcm.capture_ts_us,
+                            &pcm.pcm_bytes,
+                        );
+                        if socket.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        debug!("WS client {client_id} lagged by {n} PCM frames");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    state.unregister_client(client_id);
+}
+
+#[derive(Serialize)]
+struct AdminStateResponse {
+    status: BroadcastStatusSnapshot,
+    devices: Vec<AudioDeviceInfo>,
+    preferred_virtual_sink_id: Option<String>,
+    interfaces: Vec<NetworkInterfaceInfo>,
+    selected_ip: String,
+    listener_url: String,
+    qr_svg: String,
+    clients: Vec<ClientInfo>,
+    firewall_command: String,
+}
+
+async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
+    let devices = match tokio::task::spawn_blocking(list_audio_devices).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => {
+            warn!("Failed to enumerate audio devices: {e:#}");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    };
+
+    let preferred_virtual_sink_id = preferred_virtual_sink(&devices);
+    let interfaces = list_lan_interfaces();
+    let selected_ip = interfaces
+        .first()
+        .map(|i| i.ip.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let listener_url = format!("http://{}:{}", selected_ip, state.port);
+    let qr_svg = generate_qr_svg(&listener_url);
+
+    let firewall_command = format!(
+        "New-NetFirewallRule -DisplayName \"LAN Audio Cast (TCP {})\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -Profile Private",
+        state.port, state.port
+    );
+
+    Json(AdminStateResponse {
+        status: state.status_snapshot(),
+        devices,
+        preferred_virtual_sink_id,
+        interfaces,
+        selected_ip,
+        listener_url,
+        qr_svg,
+        clients: state.list_clients(),
+        firewall_command,
+    })
+    .into_response()
+}
+
+async fn admin_start_broadcast(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartBroadcastRequest>,
+) -> Response {
+    let state_clone = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || state_clone.start_broadcast(req)).await {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Task panic: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_stop_broadcast(State(state): State<Arc<AppState>>) -> Response {
+    let state_clone = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || state_clone.stop_broadcast()).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Task panic: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GainRequest {
+    gain: Option<f32>,
+    muted: Option<bool>,
+}
+
+async fn admin_set_gain(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GainRequest>,
+) -> Json<BroadcastStatusSnapshot> {
+    Json(state.set_gain_and_mute(req.gain, req.muted))
+}
+
+#[derive(Deserialize)]
+struct SyncDelayRequest {
+    sync_delay_ms: u32,
+}
+
+async fn admin_set_sync_delay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncDelayRequest>,
+) -> Json<BroadcastStatusSnapshot> {
+    Json(state.set_sync_delay_ms(req.sync_delay_ms))
+}
+
+async fn admin_kick_client(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if state.kick_client(id) {
+        Json(serde_json::json!({ "kicked": true, "id": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "kicked": false, "error": "Client not found" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    ip: String,
+}
+
+async fn admin_get_qr(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QrQuery>,
+) -> Json<serde_json::Value> {
+    let url = format!("http://{}:{}", query.ip.trim(), state.port);
+    let qr_svg = generate_qr_svg(&url);
+    Json(serde_json::json!({
+        "listener_url": url,
+        "qr_svg": qr_svg,
+    }))
+}
+
+async fn admin_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_admin_ws(socket, state))
+}
+
+async fn handle_admin_ws(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut rx = state.admin_tx.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            if socket.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn admin_routes_block_non_loopback_ips() {
+        let state = AppState::new(8080);
+        let app = build_router(state);
+
+        let mut req_lan = HttpRequest::builder()
+            .uri("/api/admin/state")
+            .body(Body::empty())
+            .unwrap();
+        req_lan
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 55], 54321))));
+
+        let resp_lan = app.clone().oneshot(req_lan).await.unwrap();
+        assert_eq!(resp_lan.status(), StatusCode::FORBIDDEN);
+
+        let mut req_local = HttpRequest::builder()
+            .uri("/api/admin/state")
+            .body(Body::empty())
+            .unwrap();
+        req_local
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54322))));
+
+        let resp_local = app.oneshot(req_local).await.unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_status_allows_lan_clients() {
+        let state = AppState::new(8080);
+        let app = build_router(state);
+
+        let mut req_lan = HttpRequest::builder()
+            .uri("/api/status")
+            .body(Body::empty())
+            .unwrap();
+        req_lan
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 55], 54321))));
+
+        let resp = app.oneshot(req_lan).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn encodes_16_byte_synced_audio_header_and_handles_ntp_ping() {
+        let frame = encode_audio_ws_frame(42, 48_000, 12_345_678, &[1, 2, 3, 4]);
+        assert_eq!(frame.len(), 20);
+        assert_eq!(u32::from_le_bytes(frame[0..4].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 48_000);
+        assert_eq!(i64::from_le_bytes(frame[8..16].try_into().unwrap()), 12_345_678);
+        assert_eq!(&frame[16..], &[1, 2, 3, 4]);
+
+        let pong_str = handle_sync_ping_text(r#"{"type":"sync_ping","t1":1050.25}"#, 5_000_000, 280)
+            .expect("Expected valid sync_pong JSON");
+        let pong: serde_json::Value = serde_json::from_str(&pong_str).unwrap();
+        assert_eq!(pong["type"], "sync_pong");
+        assert_eq!(pong["t1"], 1050.25);
+        assert_eq!(pong["t2"], 5000.0);
+        assert_eq!(pong["sync_delay_ms"], 280);
+    }
+}
