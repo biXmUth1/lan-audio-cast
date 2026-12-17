@@ -132,6 +132,11 @@ fn main() -> Result<()> {
     }
     info!("========================================================");
 
+    let discovery_state = Arc::clone(&state);
+    let _discovery_handle = rt.spawn(async move {
+        let _ = crate::server::discovery::spawn_discovery_service(discovery_state).await;
+    });
+
     let mut shutdown_rx = state.subscribe_shutdown();
     let server_handle = rt.spawn(async move {
         let router = build_router(server_state);

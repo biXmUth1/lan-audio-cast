@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex, RwLock,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -30,6 +30,19 @@ pub enum ClientMode {
     LowLatencyWs,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClientTelemetry {
+    pub client_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub output_route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    pub hw_latency_ms: f32,
+    pub sync_error_ms: f32,
+    pub rtt_ms: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub id: Uuid,
@@ -37,11 +50,14 @@ pub struct ClientInfo {
     pub device_label: String,
     pub mode: ClientMode,
     pub connected_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ClientTelemetry>,
 }
 
 struct ClientEntry {
     info: ClientInfo,
     kick_tx: Option<oneshot::Sender<()>>,
+    last_telemetry_broadcast: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -412,6 +428,7 @@ impl AppState {
             device_label: parse_user_agent(user_agent.unwrap_or("")),
             mode,
             connected_at_unix: now,
+            telemetry: None,
         };
 
         {
@@ -421,6 +438,7 @@ impl AppState {
                 ClientEntry {
                     info,
                     kick_tx: Some(kick_tx),
+                    last_telemetry_broadcast: None,
                 },
             );
         }
@@ -436,6 +454,37 @@ impl AppState {
         };
         if removed {
             self.broadcast_clients();
+        }
+    }
+
+    pub fn update_client_telemetry(&self, id: Uuid, telemetry: ClientTelemetry) {
+        let should_broadcast = {
+            let mut map = self.clients.write().unwrap();
+            if let Some(entry) = map.get_mut(&id) {
+                if let Some(ref name) = telemetry.device_name {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        entry.info.device_label = trimmed.chars().take(48).collect();
+                    }
+                }
+                entry.info.telemetry = Some(telemetry);
+                let now = Instant::now();
+                let due = entry
+                    .last_telemetry_broadcast
+                    .map(|prev| now.duration_since(prev) >= Duration::from_millis(450))
+                    .unwrap_or(true);
+                if due {
+                    entry.last_telemetry_broadcast = Some(now);
+                }
+                due
+            } else {
+                false
+            }
+        };
+
+        if should_broadcast {
+            let clients = self.list_clients();
+            let _ = self.admin_tx.send(AdminEvent::Clients { clients });
         }
     }
 
@@ -471,6 +520,12 @@ impl AppState {
 
 pub fn parse_user_agent(ua: &str) -> String {
     let lower = ua.to_ascii_lowercase();
+    if lower.contains("lanaudiocast-android") {
+        return "Android App".to_string();
+    }
+    if lower.contains("lanaudiocast-ios") {
+        return "iOS App".to_string();
+    }
     let os = if lower.contains("iphone") {
         "iPhone"
     } else if lower.contains("ipad") {
@@ -539,5 +594,35 @@ mod tests {
 
         state.unregister_client(id2);
         assert_eq!(state.list_clients().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn client_telemetry_updates_label_and_hardware_metrics() {
+        let state = AppState::new(8080);
+        let (id, _kick) = state.register_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            Some("LanAudioCast-Android/1.0"),
+            ClientMode::LowLatencyWs,
+        );
+        assert_eq!(state.list_clients()[0].device_label, "Android App");
+
+        state.update_client_telemetry(
+            id,
+            ClientTelemetry {
+                client_kind: "android_native".to_string(),
+                device_name: Some("Pixel 8 Pro".to_string()),
+                output_route: "bluetooth".to_string(),
+                output_name: Some("Sony WH-1000XM5".to_string()),
+                hw_latency_ms: 184.5,
+                sync_error_ms: -0.7,
+                rtt_ms: 2.9,
+            },
+        );
+
+        let clients = state.list_clients();
+        assert_eq!(clients[0].device_label, "Pixel 8 Pro");
+        let tel = clients[0].telemetry.as_ref().expect("telemetry attached");
+        assert_eq!(tel.output_route, "bluetooth");
+        assert!((tel.hw_latency_ms - 184.5).abs() < 0.01);
     }
 }

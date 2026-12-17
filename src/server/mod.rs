@@ -1,3 +1,4 @@
+pub mod discovery;
 pub mod network;
 
 use axum::{
@@ -27,7 +28,8 @@ use crate::audio::devices::list_audio_devices;
 use crate::audio::{preferred_virtual_sink, server_now_us, AudioDeviceInfo};
 use crate::server::network::{generate_qr_svg, list_lan_interfaces, NetworkInterfaceInfo};
 use crate::stream::hub::{
-    AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, StartBroadcastRequest,
+    AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, ClientTelemetry,
+    StartBroadcastRequest,
 };
 
 const LISTENER_HTML: &str = include_str!("../../web/listener.html");
@@ -261,6 +263,50 @@ struct SyncPingMessage {
     t1: f64,
 }
 
+#[derive(Deserialize)]
+struct ClientTelemetryMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    client_kind: String,
+    #[serde(default)]
+    device_name: Option<String>,
+    output_route: String,
+    #[serde(default)]
+    output_name: Option<String>,
+    hw_latency_ms: f32,
+    sync_error_ms: f32,
+    rtt_ms: f32,
+}
+
+fn handle_client_telemetry_text(text: &str) -> Option<ClientTelemetry> {
+    let msg: ClientTelemetryMessage = serde_json::from_str(text).ok()?;
+    if msg.msg_type != "client_telemetry" {
+        return None;
+    }
+    let clean_f32 = |v: f32, lo: f32, hi: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            0.0
+        }
+    };
+    Some(ClientTelemetry {
+        client_kind: msg.client_kind.chars().take(24).collect(),
+        device_name: msg
+            .device_name
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty()),
+        output_route: msg.output_route.chars().take(24).collect(),
+        output_name: msg
+            .output_name
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty()),
+        hw_latency_ms: clean_f32(msg.hw_latency_ms, 0.0, 2000.0),
+        sync_error_ms: clean_f32(msg.sync_error_ms, -2000.0, 2000.0),
+        rtt_ms: clean_f32(msg.rtt_ms, 0.0, 5000.0),
+    })
+}
+
 fn encode_audio_ws_frame(seq: u32, sample_rate: u32, capture_ts_us: i64, pcm_bytes: &[u8]) -> Bytes {
     let mut frame = BytesMut::with_capacity(16 + pcm_bytes.len());
     frame.put_u32_le(seq);
@@ -332,6 +378,8 @@ async fn handle_ws_audio(
                             if socket.send(Message::Text(pong.into())).await.is_err() {
                                 break;
                             }
+                        } else if let Some(telemetry) = handle_client_telemetry_text(&txt) {
+                            state.update_client_telemetry(client_id, telemetry);
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -699,5 +747,17 @@ mod tests {
         assert_eq!(pong["t1"], 1050.25);
         assert_eq!(pong["t2"], 5000.0);
         assert_eq!(pong["sync_delay_ms"], 280);
+    }
+
+    #[test]
+    fn parses_optional_client_telemetry_text_frame() {
+        let raw = r#"{"type":"client_telemetry","client_kind":"android_native","device_name":"Pixel 8","output_route":"bluetooth","output_name":"AirPods Pro","hw_latency_ms":176.4,"sync_error_ms":0.6,"rtt_ms":3.2}"#;
+        let tel = handle_client_telemetry_text(raw).expect("expected telemetry");
+        assert_eq!(tel.client_kind, "android_native");
+        assert_eq!(tel.device_name.as_deref(), Some("Pixel 8"));
+        assert_eq!(tel.output_route, "bluetooth");
+        assert_eq!(tel.output_name.as_deref(), Some("AirPods Pro"));
+        assert!((tel.hw_latency_ms - 176.4).abs() < 0.01);
+        assert!(handle_client_telemetry_text(r#"{"type":"sync_ping","t1":1.0}"#).is_none());
     }
 }
