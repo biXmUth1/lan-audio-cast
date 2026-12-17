@@ -36,12 +36,12 @@ const ADMIN_HTML: &str = include_str!("../../web/admin.html");
 const DESKTOP_ONLY_NOTICE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>LAN Audio Cast</title>
 <style>
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0a0e14; color:#e6edf6;
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#000000; color:#f4f4f5;
          font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; padding:24px; }
-  .box { max-width:440px; text-align:center; background:#111824; border:1px solid #1f2b3d;
+  .box { max-width:440px; text-align:center; background:#0e0e10; border:1px solid rgba(255,255,255,0.35);
          border-radius:6px; padding:24px 22px; }
-  h1 { margin:0 0 10px; font-size:1.15rem; color:#0ea5e9; }
-  p { margin:0; color:#8496ae; line-height:1.55; font-size:0.9rem; }
+  h1 { margin:0 0 10px; font-size:1.15rem; color:#ffffff; }
+  p { margin:0; color:#9ca3af; line-height:1.55; font-size:0.9rem; }
 </style></head>
 <body><div class="box">
   <h1>Desktop App Only</h1>

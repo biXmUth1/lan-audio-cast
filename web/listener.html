@@ -3,23 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="theme-color" content="#0b1120" />
+  <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>LAN Audio Cast — Synced Listener</title>
   <style>
     :root {
-      --bg: #0a0e14;
-      --card: #111824;
-      --well: #0b1018;
-      --card-border: #1f2b3d;
-      --border-hi: #334663;
-      --text: #e6edf6;
-      --muted: #8496ae;
-      --accent: #0ea5e9;
-      --blue: #2563eb;
-      --green: #10b981;
-      --amber: #f59e0b;
-      --red: #dc2626;
+      --bg: #000000;
+      --card: #0e0e10;
+      --well: #060607;
+      --card-border: rgba(255, 255, 255, 0.28);
+      --border-hi: rgba(255, 255, 255, 0.75);
+      --text: #f4f4f5;
+      --muted: #9ca3af;
+      --accent: #ffffff;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
@@ -38,7 +34,7 @@
       max-width: 420px;
       background: var(--card);
       border: 1px solid var(--card-border);
-      border-radius: 8px;
+      border-radius: 6px;
       padding: 20px 18px;
     }
     .header {
@@ -59,23 +55,23 @@
       width: 9px;
       height: 9px;
       border-radius: 2px;
-      background: var(--muted);
+      background: #52525b;
       transition: background 0.2s;
     }
-    .brand-dot.live { background: var(--green); }
-    .brand-dot.wait { background: var(--amber); }
-    .brand-dot.err { background: var(--red); }
+    .brand-dot.live { background: #ffffff; }
+    .brand-dot.wait { background: #a1a1aa; }
+    .brand-dot.err { background: #71717a; }
     .pill {
       font-size: 0.74rem;
       font-weight: 700;
       padding: 4px 9px;
       border-radius: 4px;
-      background: #161f2e;
+      background: #141416;
       border: 1px solid var(--card-border);
       color: var(--muted);
     }
-    .pill.live { background: #0c241f; border-color: #17493d; color: #6ee7b7; }
-    .pill.wait { background: #261c0c; border-color: #4a3512; color: #fcd34d; }
+    .pill.live { background: #ffffff; border-color: #ffffff; color: #000000; }
+    .pill.wait { background: #18181b; border-color: rgba(255,255,255,0.45); color: #e4e4e7; }
 
     .mode-switch {
       display: grid;
@@ -83,16 +79,16 @@
       gap: 4px;
       background: var(--well);
       padding: 4px;
-      border-radius: 6px;
+      border-radius: 5px;
       border: 1px solid var(--card-border);
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .mode-btn {
       border: none;
       background: transparent;
       color: var(--muted);
       padding: 9px 8px;
-      border-radius: 4px;
+      border-radius: 3px;
       cursor: pointer;
       text-align: center;
       transition: background 0.16s, color 0.16s;
@@ -100,8 +96,8 @@
     .mode-btn strong { display: block; font-size: 0.86rem; color: inherit; }
     .mode-btn span { display: block; font-size: 0.71rem; margin-top: 2px; opacity: 0.82; }
     .mode-btn.active {
-      background: var(--blue);
-      color: #fff;
+      background: #ffffff;
+      color: #000000;
     }
     .mode-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
@@ -113,11 +109,11 @@
     }
     .play-btn {
       width: 100%;
-      height: 76px;
-      border-radius: 6px;
-      border: 1px solid #3b82f6;
-      background: var(--blue);
-      color: #fff;
+      height: 74px;
+      border-radius: 5px;
+      border: 1px solid #ffffff;
+      background: #f4f4f5;
+      color: #000000;
       cursor: pointer;
       display: flex;
       align-items: center;
@@ -125,12 +121,13 @@
       gap: 12px;
       font-weight: 700;
       font-size: 1.05rem;
-      transition: transform 0.12s ease, background 0.16s ease, border-color 0.16s ease;
+      transition: transform 0.12s ease, background 0.16s ease, color 0.16s ease;
     }
     .play-btn:active { transform: scale(0.98); }
     .play-btn.playing {
-      background: var(--red);
-      border-color: #ef4444;
+      background: #141416;
+      color: #ffffff;
+      border: 1.5px solid #ffffff;
     }
     .play-icon { font-size: 1.45rem; line-height: 1; }
     .status-msg {
@@ -144,7 +141,7 @@
     .panel {
       background: var(--well);
       border: 1px solid var(--card-border);
-      border-radius: 6px;
+      border-radius: 5px;
       padding: 13px 14px;
       margin-top: 10px;
     }
@@ -157,17 +154,17 @@
       font-size: 0.83rem;
     }
     .control-row:last-child { margin-bottom: 0; }
-    .val { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
-    .val.good { color: #6ee7b7; }
-    .val.warn { color: #fcd34d; }
+    .val { font-variant-numeric: tabular-nums; color: #ffffff; font-weight: 600; }
+    .val.good { color: #ffffff; }
+    .val.warn { color: #a1a1aa; }
     input[type="range"] {
       width: 100%;
-      accent-color: var(--accent);
+      accent-color: #ffffff;
       cursor: pointer;
     }
     .chip-btn {
       border: 1px solid var(--card-border);
-      background: #151e2e;
+      background: #18181b;
       color: var(--text);
       border-radius: 4px;
       padding: 4px 10px;
@@ -175,14 +172,14 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .chip-btn.muted { background: #291216; border-color: #dc2626; color: #fca5a5; }
+    .chip-btn.muted { background: #ffffff; border-color: #ffffff; color: #000000; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
       margin-top: 10px;
       padding-top: 10px;
-      border-top: 1px solid var(--card-border);
+      border-top: 1px solid rgba(255, 255, 255, 0.18);
       text-align: center;
     }
     .metric-label { font-size: 0.67rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }

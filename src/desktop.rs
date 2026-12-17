@@ -65,7 +65,7 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
     let ipc_proxy = proxy.clone();
     let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&admin_url)
-        .with_background_color((10, 14, 20, 255))
+        .with_background_color((0, 0, 0, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(DesktopEvent::Ipc(req.body().to_string()));

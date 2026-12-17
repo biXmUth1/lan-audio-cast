@@ -6,28 +6,20 @@
   <title>LAN Audio Cast</title>
   <style>
     :root {
-      --bg: #0a0e14;
-      --bg-title: #070a0f;
-      --card: #111824;
-      --well: #0b1018;
-      --border: #1f2b3d;
-      --border-hi: #334663;
-      --text: #e6edf6;
-      --muted: #8496ae;
-      --accent: #0ea5e9;
-      --accent-hover: #38bdf8;
-      --blue: #2563eb;
-      --blue-hover: #3b82f6;
-      --green: #10b981;
-      --green-bg: #0c241f;
-      --green-border: #17493d;
-      --amber: #f59e0b;
-      --amber-bg: #261c0c;
-      --amber-border: #4a3512;
-      --red: #dc2626;
-      --red-hover: #ef4444;
-      --red-bg: #291216;
-      --red-border: #521f27;
+      --bg: #000000;
+      --bg-title: #060606;
+      --card: #0e0e10;
+      --well: #060607;
+      --surface-btn: #18181b;
+      --surface-hover: #242429;
+      --border: rgba(255, 255, 255, 0.28);
+      --border-soft: rgba(255, 255, 255, 0.18);
+      --border-hi: rgba(255, 255, 255, 0.72);
+      --text: #f4f4f5;
+      --muted: #9ca3af;
+      --accent: #ffffff;
+      --accent-dim: #d4d4d8;
+      --gray-mid: #71717a;
       --spring: cubic-bezier(0.22, 1.32, 0.36, 1);
       --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
@@ -71,13 +63,18 @@
       width: 22px;
       height: 22px;
       border-radius: 4px;
-      background: var(--blue);
+      background: #18181b;
+      border: 1px solid var(--border-hi);
       display: grid;
       place-items: center;
-      transition: background 0.25s;
+      transition: background 0.2s, border-color 0.2s;
     }
     body.is-live .app-logo {
-      background: var(--green);
+      background: #ffffff;
+      border-color: #ffffff;
+    }
+    body.is-live .app-logo rect {
+      fill: #000000;
     }
     .app-title {
       font-size: 0.86rem;
@@ -94,7 +91,7 @@
       font-weight: 700;
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      background: #161f2e;
+      background: #141416;
       border: 1px solid var(--border);
       color: var(--muted);
       transition: all 0.2s var(--ease);
@@ -106,16 +103,16 @@
       background: currentColor;
     }
     body.is-live .live-pill {
-      background: var(--green-bg);
-      border-color: var(--green-border);
-      color: #6ee7b7;
+      background: #ffffff;
+      border-color: #ffffff;
+      color: #000000;
     }
     body.is-live .live-pill .dot {
       animation: livePulse 1.5s infinite ease-in-out;
     }
     @keyframes livePulse {
       0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.3); opacity: 0.5; }
+      50% { transform: scale(1.3); opacity: 0.45; }
     }
 
     .tb-right {
@@ -132,7 +129,7 @@
       border-radius: 4px;
       border: 1px solid var(--border);
       background: var(--card);
-      color: var(--muted);
+      color: var(--accent-dim);
       font-size: 0.72rem;
       font-weight: 600;
       cursor: pointer;
@@ -140,17 +137,17 @@
     }
     .close-mode-pill:hover {
       border-color: var(--border-hi);
-      background: #172132;
-      color: var(--text);
+      background: var(--surface-hover);
+      color: #ffffff;
     }
     .close-mode-pill .mode-dot {
       width: 6px;
       height: 6px;
       border-radius: 2px;
-      background: var(--accent);
+      background: #ffffff;
     }
     .close-mode-pill.exit-mode .mode-dot {
-      background: var(--amber);
+      background: #71717a;
     }
 
     .win-controls {
@@ -162,7 +159,7 @@
     .win-btn {
       width: 34px;
       height: 26px;
-      border: none;
+      border: 1px solid transparent;
       border-radius: 4px;
       background: transparent;
       color: var(--muted);
@@ -170,10 +167,10 @@
       display: grid;
       place-items: center;
       font-size: 0.84rem;
-      transition: background 0.14s, color 0.14s;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
     }
-    .win-btn:hover { background: #1a2436; color: var(--text); }
-    .win-btn.close:hover { background: var(--red); color: #fff; }
+    .win-btn:hover { background: var(--surface-hover); border-color: var(--border-soft); color: #ffffff; }
+    .win-btn.close:hover { background: #ffffff; border-color: #ffffff; color: #000000; }
     .win-btn:active { transform: scale(0.94); }
 
     /* Main Scrollable Studio Workspace */
@@ -185,9 +182,9 @@
       padding: 14px 16px 20px;
     }
     .workspace::-webkit-scrollbar { width: 8px; }
-    .workspace::-webkit-scrollbar-track { background: var(--bg); }
-    .workspace::-webkit-scrollbar-thumb { background: #233146; border-radius: 3px; }
-    .workspace::-webkit-scrollbar-thumb:hover { background: #334663; }
+    .workspace::-webkit-scrollbar-track { background: #000000; }
+    .workspace::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; border: 1px solid rgba(255,255,255,0.18); }
+    .workspace::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
 
     .layout {
       max-width: 1280px;
@@ -209,7 +206,7 @@
       padding: 15px 16px;
       transition: border-color 0.2s var(--ease);
     }
-    .card:hover { border-color: #2b3c55; }
+    .card:hover { border-color: rgba(255, 255, 255, 0.45); }
     .card-head {
       display: flex;
       align-items: center;
@@ -246,10 +243,10 @@
       cursor: pointer;
       transition: background 0.16s, color 0.16s;
     }
-    .seg-btn:hover { color: var(--text); background: #151e2e; }
+    .seg-btn:hover { color: #ffffff; background: var(--surface-btn); }
     .seg-btn.active {
-      background: var(--blue);
-      color: #fff;
+      background: #ffffff;
+      color: #000000;
     }
 
     /* 60fps Audio Spectrum & Waveform Canvas */
@@ -281,7 +278,7 @@
       height: 8px;
       border-radius: 2px;
       background: var(--well);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-soft);
       overflow: hidden;
       position: relative;
     }
@@ -289,13 +286,13 @@
       height: 100%;
       width: 0%;
       border-radius: 1px;
-      background: var(--accent);
+      background: #d4d4d8;
     }
     .vu-peak {
       position: absolute;
       top: 0; bottom: 0;
       width: 2px;
-      background: #f8fafc;
+      background: #ffffff;
       left: 0%;
       opacity: 0;
     }
@@ -311,7 +308,7 @@
       font-size: 0.8rem;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
-      color: var(--accent);
+      color: #ffffff;
     }
 
     /* Tape-Glide Delay Studio Controls */
@@ -331,9 +328,9 @@
     .delay-input {
       width: 94px;
       background: var(--well);
-      border: 1px solid var(--border-hi);
+      border: 1px solid var(--border);
       border-radius: 5px;
-      color: var(--text);
+      color: #ffffff;
       font-size: 1.3rem;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
@@ -343,7 +340,7 @@
       transition: border-color 0.16s;
     }
     .delay-input:focus {
-      border-color: var(--accent);
+      border-color: #ffffff;
     }
     .delay-unit { font-size: 0.84rem; color: var(--muted); font-weight: 700; }
     .rate-badge {
@@ -355,15 +352,15 @@
       font-size: 0.74rem;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
-      background: var(--green-bg);
-      color: #6ee7b7;
-      border: 1px solid var(--green-border);
+      background: #141416;
+      color: #d4d4d8;
+      border: 1px solid var(--border);
       transition: background 0.18s, border-color 0.18s, color 0.18s;
     }
     .rate-badge.gliding {
-      background: var(--amber-bg);
-      color: #fcd34d;
-      border-color: var(--amber-border);
+      background: #ffffff;
+      color: #000000;
+      border-color: #ffffff;
     }
 
     .nudge-row {
@@ -380,28 +377,28 @@
     }
     .chip-btn {
       border: 1px solid var(--border);
-      background: #151e2e;
+      background: var(--surface-btn);
       color: var(--text);
       border-radius: 4px;
       padding: 5px 10px;
       font-size: 0.75rem;
       font-weight: 600;
       cursor: pointer;
-      transition: transform 0.12s var(--spring), border-color 0.15s, background 0.15s;
+      transition: transform 0.12s var(--spring), border-color 0.15s, background 0.15s, color 0.15s;
     }
-    .chip-btn:hover { border-color: var(--border-hi); background: #1c283d; }
+    .chip-btn:hover { border-color: var(--border-hi); background: var(--surface-hover); color: #ffffff; }
     .chip-btn:active { transform: scale(0.95); }
     .chip-btn.active {
-      background: #0c2940;
-      border-color: var(--accent);
-      color: #7dd3fc;
+      background: #ffffff;
+      border-color: #ffffff;
+      color: #000000;
     }
     .chip-btn.danger {
-      border-color: var(--red-border);
-      background: var(--red-bg);
-      color: #fca5a5;
+      border-color: rgba(255, 255, 255, 0.4);
+      background: #18181b;
+      color: #e4e4e7;
     }
-    .chip-btn.danger:hover { background: #3b171d; border-color: var(--red); }
+    .chip-btn.danger:hover { background: #ffffff; border-color: #ffffff; color: #000000; }
 
     /* Custom Range Sliders */
     input[type="range"] {
@@ -410,8 +407,8 @@
       width: 100%;
       height: 5px;
       border-radius: 2px;
-      background: var(--well);
-      border: 1px solid var(--border);
+      background: #18181b;
+      border: 1px solid var(--border-soft);
       outline: none;
       cursor: pointer;
     }
@@ -421,12 +418,12 @@
       width: 14px;
       height: 18px;
       border-radius: 3px;
-      background: var(--accent);
-      border: 1px solid #bae6fd;
+      background: #ffffff;
+      border: 1px solid #000000;
       transition: transform 0.14s var(--spring), background 0.14s;
     }
     input[type="range"]::-webkit-slider-thumb:hover {
-      background: var(--accent-hover);
+      background: #e4e4e7;
       transform: scale(1.08);
     }
     input[type="range"]::-webkit-slider-thumb:active {
@@ -468,9 +465,9 @@
       place-items: center;
       flex-shrink: 0;
       position: relative;
-      background: var(--green-bg);
-      border: 1.5px solid var(--green);
-      color: #6ee7b7;
+      background: #18181b;
+      border: 1.5px solid #ffffff;
+      color: #ffffff;
       font-size: 0.85rem;
     }
     .sync-ring::after {
@@ -478,19 +475,19 @@
       position: absolute;
       inset: -4px;
       border-radius: 7px;
-      border: 1px solid currentColor;
+      border: 1px solid rgba(255, 255, 255, 0.7);
       opacity: 0.4;
       animation: ringBreathe 2.1s infinite ease-out;
     }
     .sync-ring.locking {
-      background: var(--amber-bg);
-      border-color: var(--amber);
-      color: #fcd34d;
+      background: #18181b;
+      border-color: #a1a1aa;
+      color: #a1a1aa;
     }
     .sync-ring.mp3 {
-      background: #0c2438;
-      border-color: var(--accent);
-      color: #7dd3fc;
+      background: #141416;
+      border-color: #71717a;
+      color: #d4d4d8;
     }
     @keyframes ringBreathe {
       0% { transform: scale(0.94); opacity: 0.55; }
@@ -506,11 +503,11 @@
       font-weight: 700;
       padding: 3px 7px;
       border-radius: 4px;
-      background: #1b2238;
-      border: 1px solid #2e3b5c;
-      color: #c7d2fe;
+      background: #18181b;
+      border: 1px solid var(--border);
+      color: #e4e4e7;
     }
-    .mode-pill.mp3 { background: #0c2438; border-color: #1a4769; color: #7dd3fc; }
+    .mode-pill.mp3 { background: #141416; border-color: var(--border-soft); color: #a1a1aa; }
     .empty-phones {
       text-align: center;
       padding: 18px 12px;
@@ -525,21 +522,22 @@
       width: 100%;
       padding: 12px 16px;
       border-radius: 5px;
-      border: 1px solid #3b82f6;
-      color: #fff;
+      border: 1px solid #ffffff;
+      color: #000000;
       font-size: 0.92rem;
       font-weight: 700;
       cursor: pointer;
-      background: var(--blue);
-      transition: background 0.15s, border-color 0.15s, transform 0.12s var(--spring);
+      background: #f4f4f5;
+      transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.12s var(--spring);
     }
-    .btn-broadcast:hover { background: var(--blue-hover); }
+    .btn-broadcast:hover { background: #ffffff; }
     .btn-broadcast:active { transform: scale(0.985); }
     .btn-broadcast.stop {
-      background: var(--red);
-      border-color: #ef4444;
+      background: #141416;
+      color: #ffffff;
+      border: 1.5px solid #ffffff;
     }
-    .btn-broadcast.stop:hover { background: var(--red-hover); }
+    .btn-broadcast.stop:hover { background: #222226; }
 
     .toggle-box {
       margin-top: 12px;
@@ -558,17 +556,20 @@
     .switch input { opacity: 0; width: 0; height: 0; }
     .sw-slider {
       position: absolute; inset: 0;
-      background: #233146; border-radius: 4px; cursor: pointer;
-      transition: background 0.18s;
+      background: #18181b;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 0.18s, border-color 0.18s;
     }
     .sw-slider::before {
       content: "";
-      position: absolute; width: 14px; height: 14px; left: 3px; top: 3px;
-      background: #e6edf6; border-radius: 2px;
-      transition: transform 0.18s var(--spring);
+      position: absolute; width: 12px; height: 12px; left: 3px; top: 3px;
+      background: #a1a1aa; border-radius: 2px;
+      transition: transform 0.18s var(--spring), background 0.18s;
     }
-    .switch input:checked + .sw-slider { background: var(--green); }
-    .switch input:checked + .sw-slider::before { transform: translateX(20px); }
+    .switch input:checked + .sw-slider { background: #ffffff; border-color: #ffffff; }
+    .switch input:checked + .sw-slider::before { transform: translateX(20px); background: #000000; }
 
     .field { margin-top: 11px; }
     .field label {
@@ -584,7 +585,7 @@
       font-size: 0.81rem;
       outline: none;
     }
-    select:focus { border-color: var(--accent); }
+    select:focus { border-color: #ffffff; }
 
     .banner {
       margin-top: 10px;
@@ -592,10 +593,12 @@
       border-radius: 5px;
       font-size: 0.75rem;
       line-height: 1.4;
+      background: #141416;
+      border: 1px solid var(--border);
+      color: #d4d4d8;
     }
-    .banner.info { background: #0c2235; border: 1px solid #1a4466; color: #bae6fd; }
-    .banner.warn { background: var(--amber-bg); border: 1px solid var(--amber-border); color: #fde68a; }
-    .banner.err { background: var(--red-bg); border: 1px solid var(--red-border); color: #fecaca; }
+    .banner.warn { background: #18181b; border-color: rgba(255,255,255,0.45); color: #f4f4f5; }
+    .banner.err { background: #1c1c1f; border-color: #ffffff; color: #ffffff; }
 
     /* QR Panel */
     .qr-center {
@@ -605,10 +608,10 @@
       gap: 10px;
     }
     .qr-frame {
-      background: #f8fafc;
+      background: #ffffff;
       padding: 9px;
       border-radius: 5px;
-      border: 1px solid var(--border-hi);
+      border: 1px solid #ffffff;
       transition: transform 0.2s var(--spring);
     }
     .qr-frame:hover { transform: scale(1.015); }
@@ -622,14 +625,14 @@
       padding: 7px 10px;
       font-family: ui-monospace, Consolas, monospace;
       font-size: 0.79rem;
-      color: var(--accent);
+      color: #ffffff;
       overflow-x: auto;
       white-space: nowrap;
     }
 
     details {
       margin-top: 12px;
-      border-top: 1px solid var(--border);
+      border-top: 1px solid var(--border-soft);
       padding-top: 10px;
       font-size: 0.75rem;
       color: var(--muted);
@@ -642,7 +645,7 @@
       padding: 8px;
       overflow-x: auto;
       font-size: 0.72rem;
-      color: #cbd5e1;
+      color: #d4d4d8;
       margin: 8px 0;
     }
     .hidden { display: none !important; }
@@ -1476,15 +1479,15 @@
         }
         smoothBass += (bassSum / 6 - smoothBass) * Math.min(1, dtSec * 14);
 
-        // Subtle bass-reactive border accent on connected phone cards
+        // Subtle bass-reactive white border pulse on connected phone cards
         if (currentStatus.live && currentClients.length > 0) {
-          const highlight = smoothBass > 0.25 ? "#10b981" : "#1f2b3d";
+          const highlight = smoothBass > 0.25 ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.28)";
           document.querySelectorAll("[data-phone-card]").forEach((el) => {
             el.style.borderColor = highlight;
           });
         }
 
-        // 1. Spectrum Bars (crisp solid studio colors, no gradients)
+        // 1. Spectrum Bars (monochrome gray & white levels)
         if (vizMode === "both" || vizMode === "spectrum") {
           const padX = 12;
           const usableW = w - padX * 2;
@@ -1498,7 +1501,7 @@
             const barH = Math.max(2, val * maxH);
             const y = h - 8 - barH;
 
-            ctx.fillStyle = val > 0.85 ? "#f59e0b" : val > 0.65 ? "#10b981" : "#0ea5e9";
+            ctx.fillStyle = val > 0.82 ? "#ffffff" : val > 0.55 ? "#d4d4d8" : "#71717a";
             ctx.beginPath();
             ctx.roundRect(x, y, barW, barH, [2, 2, 0, 0]);
             ctx.fill();
@@ -1506,7 +1509,7 @@
             // Floating Peak Cap
             if (peakCaps[i] > 0.02) {
               const py = h - 8 - peakCaps[i] * maxH;
-              ctx.fillStyle = "#e6edf6";
+              ctx.fillStyle = "#ffffff";
               ctx.fillRect(x, py - 2, barW, 2);
             }
           }
@@ -1524,7 +1527,7 @@
 
           ctx.save();
           ctx.lineWidth = 2;
-          ctx.strokeStyle = currentStatus.live ? "#e6edf6" : "#475569";
+          ctx.strokeStyle = currentStatus.live ? "#ffffff" : "#52525b";
 
           ctx.beginPath();
           for (let i = 0; i < 64; i++) {
@@ -1559,14 +1562,14 @@
 
         ctx.beginPath();
         ctx.arc(0, 0, r, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(15, 23, 42, 0.95)";
+        ctx.fillStyle = "#0d0d0f";
         ctx.fill();
-        ctx.lineWidth = 1.8;
-        ctx.strokeStyle = isGliding ? "#f59e0b" : "rgba(56, 189, 248, 0.65)";
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = isGliding ? "#ffffff" : "#a1a1aa";
         ctx.stroke();
 
         // 3 analog reel spokes
-        ctx.strokeStyle = "rgba(248, 250, 252, 0.55)";
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.72)";
         ctx.lineWidth = 2;
         for (let k = 0; k < 3; k++) {
           const a = (k * Math.PI * 2) / 3;
@@ -1578,7 +1581,7 @@
 
         ctx.beginPath();
         ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = "#f8fafc";
+        ctx.fillStyle = "#ffffff";
         ctx.fill();
         ctx.restore();
       }
@@ -1608,22 +1611,22 @@
         drawTapeReel(ctx, 26, trackY, 15, reelAngle, isGliding);
         drawTapeReel(ctx, w - 26, trackY, 15, reelAngle * 0.92, isGliding);
 
-        // Tape track rail (solid crisp colors)
+        // Tape track rail (monochrome)
         ctx.lineCap = "butt";
         ctx.lineWidth = 5;
-        ctx.strokeStyle = "#1a2436";
+        ctx.strokeStyle = "#27272a";
         ctx.beginPath();
         ctx.moveTo(padX, trackY);
         ctx.lineTo(padX + trackW, trackY);
         ctx.stroke();
 
-        // Active delay fill bar (solid accent)
+        // Active delay fill bar (neutral white/gray)
         const curFrac = Math.max(0, Math.min(1, animCurrentDelayMs / 5000));
         const tgtFrac = Math.max(0, Math.min(1, targetDelayMs / 5000));
         const curX = padX + curFrac * trackW;
         const tgtX = padX + tgtFrac * trackW;
 
-        ctx.strokeStyle = isGliding ? "#f59e0b" : "#0ea5e9";
+        ctx.strokeStyle = isGliding ? "#ffffff" : "#d4d4d8";
         ctx.beginPath();
         ctx.moveTo(padX, trackY);
         ctx.lineTo(curX, trackY);
@@ -1632,7 +1635,7 @@
         // Target pin (dashed marker)
         ctx.save();
         ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = "#8496ae";
+        ctx.strokeStyle = "#a1a1aa";
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.moveTo(tgtX, trackY - 13);
@@ -1640,16 +1643,16 @@
         ctx.stroke();
         ctx.restore();
 
-        // Gliding Playhead Marker (crisp rounded rect instead of glowing orb)
+        // Gliding Playhead Marker
         ctx.save();
-        ctx.fillStyle = isGliding ? "#f59e0b" : "#10b981";
+        ctx.fillStyle = "#ffffff";
         ctx.beginPath();
         ctx.roundRect(curX - 4.5, trackY - 9, 9, 18, 2);
         ctx.fill();
         ctx.restore();
 
         // Scale labels
-        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
+        ctx.fillStyle = "#a1a1aa";
         ctx.font = "600 10px 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
         for (const sec of [0, 1, 2, 3, 4, 5]) {
@@ -1664,8 +1667,8 @@
         const span = Math.max(60, rightX - leftX);
 
         // Propagation conduit
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
         ctx.beginPath();
         ctx.moveTo(leftX + 18, waveY);
         ctx.lineTo(rightX - 18, waveY);
@@ -1677,50 +1680,50 @@
           const prog = Math.min(1, (now - p.bornMs) / p.travelMs);
           const px = leftX + 18 + prog * (span - 36);
           const alpha = Math.sin(prog * Math.PI) * 0.95;
-          const r = 4 + p.strength * 8;
+          const r = 4 + p.strength * 7;
 
           ctx.save();
           ctx.beginPath();
           ctx.arc(px, waveY, r, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(56, 189, 248, ${(alpha * 0.45).toFixed(2)})`;
+          ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.25).toFixed(2)})`;
           ctx.fill();
           ctx.beginPath();
-          ctx.arc(px, waveY, 3.2, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(186, 230, 253, ${alpha.toFixed(2)})`;
+          ctx.arc(px, waveY, 3, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
           ctx.fill();
           ctx.restore();
         }
 
-        // Left Node: Laptop Input (crisp solid rounded square)
+        // Left Node: Laptop Input (black/gray with white boundary)
         const inGlow = currentStatus.live ? Math.min(1, vizLevels.inRms * 3.5) : 0;
         ctx.save();
         const lSize = 26 + inGlow * 4;
         ctx.beginPath();
-        ctx.roundRect(leftX - lSize / 2, waveY - lSize / 2, lSize, lSize, 5);
-        ctx.fillStyle = inGlow > 0.2 ? "#0c2d44" : "#111824";
+        ctx.roundRect(leftX - lSize / 2, waveY - lSize / 2, lSize, lSize, 4);
+        ctx.fillStyle = inGlow > 0.2 ? "#27272a" : "#0e0e10";
         ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "#0ea5e9";
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#ffffff";
         ctx.stroke();
-        ctx.fillStyle = "#e6edf6";
+        ctx.fillStyle = "#f4f4f5";
         ctx.font = "700 10px 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
         ctx.fillText("LAPTOP", leftX, waveY + 29);
         ctx.restore();
 
-        // Right Node: Phones Output (crisp solid rounded square)
+        // Right Node: Phones Output (black/gray with white boundary)
         const outEnergy = Math.max(vizLevels.lRms, vizLevels.rRms);
         const outGlow = currentStatus.live ? Math.min(1, outEnergy * 3.5) : 0;
         ctx.save();
         const rSize = 26 + outGlow * 4;
         ctx.beginPath();
-        ctx.roundRect(rightX - rSize / 2, waveY - rSize / 2, rSize, rSize, 5);
-        ctx.fillStyle = outGlow > 0.2 ? "#0d2e26" : "#111824";
+        ctx.roundRect(rightX - rSize / 2, waveY - rSize / 2, rSize, rSize, 4);
+        ctx.fillStyle = outGlow > 0.2 ? "#3f3f46" : "#0e0e10";
         ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "#10b981";
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#ffffff";
         ctx.stroke();
-        ctx.fillStyle = "#e6edf6";
+        ctx.fillStyle = "#f4f4f5";
         ctx.font = "700 10px 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
         ctx.fillText(`PHONES (${currentClients.length})`, rightX, waveY + 29);
