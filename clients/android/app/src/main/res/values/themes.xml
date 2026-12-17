@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LANAudioCast" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/obsidian_chassis</item>
+        <item name="android:statusBarColor">@color/obsidian_chassis</item>
+        <item name="android:navigationBarColor">@color/obsidian_chassis</item>
+    </style>
+
+    <color name="obsidian_chassis">#08090B</color>
+</resources>

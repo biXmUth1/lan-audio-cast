@@ -1,0 +1,36 @@
+name: iOS Build Check
+
+on:
+  push:
+    branches: [ui-upgrade, main]
+    paths:
+      - "clients/ios/**"
+      - ".github/workflows/ios-build.yml"
+  pull_request:
+    paths:
+      - "clients/ios/**"
+
+jobs:
+  build-ios-simulator:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: clients/ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Simulator target
+        working-directory: clients/ios
+        run: |
+          xcodebuild \
+            -project LanAudioCast.xcodeproj \
+            -scheme LanAudioCast \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

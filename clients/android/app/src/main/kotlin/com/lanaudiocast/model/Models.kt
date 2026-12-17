@@ -1,0 +1,170 @@
+package com.lanaudiocast.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+@Serializable
+data class HostEndpoint(
+    val ip: String,
+    val port: Int = 8080,
+    val hostName: String = ip,
+    val live: Boolean = false,
+    val sampleRate: Int = 48_000,
+    val channels: Int = 2,
+    val lastSeenMs: Long = 0L,
+    val isRecentOnly: Boolean = false,
+) {
+    val addressKey: String get() = "$ip:$port"
+    val httpBaseUrl: String get() = "http://$ip:$port"
+    val wsAudioUrl: String get() = "ws://$ip:$port/ws/audio"
+    val mp3StreamUrl: String get() = "http://$ip:$port/stream.mp3"
+}
+
+@Serializable
+data class DiscoveryBeaconDto(
+    val app: String = "",
+    val version: String = "",
+    @SerialName("host_name") val hostName: String = "",
+    val ip: String = "",
+    val port: Int = 8080,
+    val live: Boolean = false,
+    @SerialName("sample_rate") val sampleRate: Int = 48_000,
+    val channels: Int = 2,
+)
+
+@Serializable
+data class PublicStatusDto(
+    val live: Boolean = false,
+    @SerialName("sample_rate") val sampleRate: Int = 48_000,
+    val channels: Int = 2,
+    @SerialName("sync_delay_ms") val syncDelayMs: Int = 280,
+    @SerialName("master_delay_ms") val masterDelayMs: Int = 0,
+    @SerialName("mp3_available") val mp3Available: Boolean = false,
+    @SerialName("client_count") val clientCount: Int = 0,
+)
+
+enum class OutputRouteType(val protocolKey: String, val label: String, val baselineLatencyMs: Float) {
+    SPEAKER("speaker", "Phone speaker", 32f),
+    WIRED("wired", "Wired headphones", 16f),
+    USB("usb", "USB audio DAC", 20f),
+    BLUETOOTH("bluetooth", "Bluetooth audio", 165f),
+    UNKNOWN("unknown", "Audio output", 35f),
+}
+
+data class AudioRouteInfo(
+    val type: OutputRouteType = OutputRouteType.SPEAKER,
+    val name: String = "Phone speaker",
+    val deviceKey: String = "speaker:builtin",
+)
+
+enum class StreamMode {
+    SYNCED_NATIVE,
+    MP3_FALLBACK,
+}
+
+enum class PlaybackPhase {
+    IDLE,
+    CONNECTING,
+    LOCKING_CLOCK,
+    BUFFERING,
+    LIVE,
+    RECONNECTING,
+    ERROR,
+}
+
+data class SyncTelemetry(
+    val clockOffsetMs: Double = 0.0,
+    val minRttMs: Double? = null,
+    val lockSamples: Int = 0,
+    val clockLocked: Boolean = false,
+    val hwLatencyMs: Float = 0f,
+    val hwTimestampActive: Boolean = false,
+    val syncErrorMs: Float? = null,
+    val pllRate: Float = 1.0f,
+    val underruns: Int = 0,
+    val audioRms: Float = 0f,
+    val syncDelayMs: Int = 280,
+    val mp3Available: Boolean = true,
+)
+
+data class DecodedAudioFrame(
+    val seq: Long,
+    val sampleRate: Int,
+    val captureTsUs: Long,
+    val pcmSamples: ShortArray,
+    val stereoFrames: Int,
+)
+
+object PcmFrameParser {
+    const val HEADER_BYTES = 16
+
+    fun parseBinaryFrame(bytes: ByteArray): DecodedAudioFrame? {
+        if (bytes.size <= HEADER_BYTES) return null
+        val pcmByteLen = bytes.size - HEADER_BYTES
+        val totalShorts = pcmByteLen / 2
+        val stereoFrames = totalShorts / 2
+        if (stereoFrames <= 0) return null
+
+        val header = ByteBuffer.wrap(bytes, 0, HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        val seq = header.int.toLong() and 0xFFFF_FFFFL
+        val sampleRate = header.int.takeIf { it > 0 } ?: 48_000
+        val captureTsUs = header.long
+
+        val pcm = ShortArray(stereoFrames * 2)
+        val pcmBuf = ByteBuffer.wrap(bytes, HEADER_BYTES, stereoFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        pcmBuf.asShortBuffer().get(pcm)
+
+        return DecodedAudioFrame(
+            seq = seq,
+            sampleRate = sampleRate,
+            captureTsUs = captureTsUs,
+            pcmSamples = pcm,
+            stereoFrames = stereoFrames,
+        )
+    }
+}
+
+object HostUrlParser {
+    private val IPV4_OR_HOST = Regex("^[A-Za-z0-9._-]+$")
+
+    /**
+     * Accepts raw inputs from QR codes or manual entry:
+     * - "http://192.168.1.14:8080"
+     * - "https://192.168.1.14:8080/"
+     * - "lan-audio-cast://192.168.1.14:8080"
+     * - "192.168.1.14:8080"
+     * - "192.168.1.14" (defaults to port 8080)
+     */
+    fun parse(raw: String): HostEndpoint? {
+        val cleaned = raw.trim()
+            .removePrefix("http://")
+            .removePrefix("https://")
+            .removePrefix("ws://")
+            .removePrefix("wss://")
+            .removePrefix("lan-audio-cast://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+        if (cleaned.isEmpty()) return null
+
+        val parts = cleaned.split(":")
+        val host = parts[0].trim()
+        if (host.isEmpty() || !IPV4_OR_HOST.matches(host)) return null
+
+        val port = if (parts.size >= 2) {
+            parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        } else {
+            8080
+        }
+
+        return HostEndpoint(
+            ip = host,
+            port = port,
+            hostName = host,
+            live = false,
+            lastSeenMs = System.currentTimeMillis(),
+        )
+    }
+}

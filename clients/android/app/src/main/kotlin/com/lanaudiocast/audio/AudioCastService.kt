@@ -1,0 +1,643 @@
+package com.lanaudiocast.audio
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.lanaudiocast.MainActivity
+import com.lanaudiocast.R
+import com.lanaudiocast.model.AudioRouteInfo
+import com.lanaudiocast.model.HostEndpoint
+import com.lanaudiocast.model.PlaybackPhase
+import com.lanaudiocast.model.StreamMode
+import com.lanaudiocast.model.SyncTelemetry
+import com.lanaudiocast.net.AudioWebSocketClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.math.min
+import kotlin.math.pow
+
+data class CastSessionState(
+    val host: HostEndpoint? = null,
+    val phase: PlaybackPhase = PlaybackPhase.IDLE,
+    val statusMessage: String = "Tap listen to lock onto laptop audio",
+    val mode: StreamMode = StreamMode.SYNCED_NATIVE,
+    val volume: Float = 1.0f,
+    val muted: Boolean = false,
+    val manualOffsetMs: Int = 0,
+    val autoHwComp: Boolean = true,
+    val autoReconnect: Boolean = true,
+    val route: AudioRouteInfo = AudioRouteInfo(),
+    val telemetry: SyncTelemetry = SyncTelemetry(),
+)
+
+/**
+ * Process-scoped reactive hub shared between MainActivity / Compose UI and AudioCastService.
+ */
+object AudioCastController {
+    private val _state = MutableStateFlow(CastSessionState())
+    val state: StateFlow<CastSessionState> = _state.asStateFlow()
+
+    internal var activeService: AudioCastService? = null
+
+    fun selectHost(host: HostEndpoint) {
+        val current = _state.value
+        val changed = current.host?.addressKey != host.addressKey
+        if (changed && current.phase != PlaybackPhase.IDLE) {
+            activeService?.stopPlaybackInternal()
+        }
+        _state.update {
+            it.copy(
+                host = host,
+                phase = if (changed) PlaybackPhase.IDLE else it.phase,
+                statusMessage = if (host.live) "Host is live — tap listen to sync" else "Ready to connect",
+            )
+        }
+    }
+
+    fun startPlayback(context: Context, host: HostEndpoint) {
+        _state.update {
+            it.copy(
+                host = host,
+                phase = PlaybackPhase.CONNECTING,
+                statusMessage = "Connecting to ${host.hostName}…",
+            )
+        }
+        val intent = Intent(context, AudioCastService::class.java).apply {
+            action = AudioCastService.ACTION_START
+            putExtra(AudioCastService.EXTRA_IP, host.ip)
+            putExtra(AudioCastService.EXTRA_PORT, host.port)
+            putExtra(AudioCastService.EXTRA_NAME, host.hostName)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun stopPlayback(context: Context) {
+        activeService?.stopPlaybackInternal()
+        val intent = Intent(context, AudioCastService::class.java).apply {
+            action = AudioCastService.ACTION_STOP
+        }
+        runCatching { context.stopService(intent) }
+        _state.update {
+            it.copy(
+                phase = PlaybackPhase.IDLE,
+                statusMessage = "Stopped — tap listen to resume sync",
+                telemetry = it.telemetry.copy(
+                    clockLocked = false,
+                    lockSamples = 0,
+                    syncErrorMs = null,
+                    audioRms = 0f,
+                ),
+            )
+        }
+    }
+
+    fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        _state.update { it.copy(volume = clamped, muted = if (clamped > 0f) false else it.muted) }
+        activeService?.applyGain()
+    }
+
+    fun toggleMute() {
+        _state.update { it.copy(muted = !it.muted) }
+        activeService?.applyGain()
+    }
+
+    fun setManualOffsetMs(offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(-250, 250)
+        _state.update { it.copy(manualOffsetMs = clamped) }
+        activeService?.applyManualOffset(clamped)
+    }
+
+    fun setAutoHwComp(enabled: Boolean) {
+        _state.update { it.copy(autoHwComp = enabled) }
+        activeService?.applyAutoHwComp(enabled)
+    }
+
+    fun setAutoReconnect(enabled: Boolean) {
+        _state.update { it.copy(autoReconnect = enabled) }
+    }
+
+    fun setStreamMode(context: Context, mode: StreamMode) {
+        val prev = _state.value
+        if (prev.mode == mode) return
+        _state.update { it.copy(mode = mode) }
+        if (prev.phase != PlaybackPhase.IDLE && prev.host != null) {
+            startPlayback(context, prev.host)
+        }
+    }
+
+    internal fun updateState(transform: (CastSessionState) -> CastSessionState) {
+        _state.update(transform)
+    }
+}
+
+/**
+ * Foreground MediaPlayback Service that keeps low-latency synced audio streaming cleanly
+ * with the phone screen off via PARTIAL_WAKE_LOCK, WIFI_MODE_FULL_LOW_LATENCY, and MediaSession.
+ */
+class AudioCastService : Service() {
+    companion object {
+        const val ACTION_START = "com.lanaudiocast.action.START"
+        const val ACTION_STOP = "com.lanaudiocast.action.STOP"
+        const val EXTRA_IP = "extra_ip"
+        const val EXTRA_PORT = "extra_port"
+        const val EXTRA_NAME = "extra_name"
+        private const val CHANNEL_ID = "lan_audio_cast_playback"
+        private const val NOTIFICATION_ID = 4829
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val clockSync = NtpClockSync()
+    private val ringBuffer = RingPcmBuffer(48_000)
+
+    private var audioPlayer: LowLatencyAudioPlayer? = null
+    private var wsClient: AudioWebSocketClient? = null
+    private var mp3Player: MediaPlayer? = null
+    private var routeMonitor: HardwareRouteMonitor? = null
+    private var mediaSession: MediaSessionCompat? = null
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var reconnectJob: Job? = null
+    private var connectJob: Job? = null
+    private var reconnectAttempt = 0
+    private var wantsPlayback = false
+    private var activeHost: HostEndpoint? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        AudioCastController.activeService = this
+        ensureNotificationChannel()
+        setupMediaSession()
+
+        routeMonitor = HardwareRouteMonitor(this) { route ->
+            AudioCastController.updateState { it.copy(route = route) }
+            audioPlayer?.updateRoute(route)
+            wsClient?.sendImmediateSyncPing()
+        }.also { monitor ->
+            monitor.start()
+            AudioCastController.updateState { it.copy(route = monitor.route.value) }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopPlaybackInternal()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                val ip = intent.getStringExtra(EXTRA_IP) ?: return START_NOT_STICKY
+                val port = intent.getIntExtra(EXTRA_PORT, 8080)
+                val name = intent.getStringExtra(EXTRA_NAME) ?: ip
+                val host = HostEndpoint(ip = ip, port = port, hostName = name, live = true)
+                startForegroundSafe(buildNotification("Connecting to $name…"))
+                startPlaybackInternal(host)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        stopPlaybackInternal()
+        routeMonitor?.stop()
+        mediaSession?.release()
+        scope.cancel()
+        if (AudioCastController.activeService === this) {
+            AudioCastController.activeService = null
+        }
+        super.onDestroy()
+    }
+
+    private fun startPlaybackInternal(host: HostEndpoint) {
+        stopTransportsOnly()
+        activeHost = host
+        wantsPlayback = true
+        reconnectAttempt = 0
+        acquireLocks()
+
+        connectJob = scope.launch(Dispatchers.IO) {
+            val probeClient = ensureWsClient()
+            val status = probeClient.fetchHostStatus(host)
+            if (!wantsPlayback) return@launch
+
+            if (status == null) {
+                scheduleReconnect("Cannot reach ${host.hostName}")
+                return@launch
+            }
+
+            AudioCastController.updateState {
+                it.copy(
+                    telemetry = it.telemetry.copy(
+                        syncDelayMs = status.syncDelayMs,
+                        mp3Available = status.mp3Available,
+                    )
+                )
+            }
+
+            if (!status.live) {
+                scheduleReconnect("${host.hostName} is idle")
+                return@launch
+            }
+
+            val currentMode = AudioCastController.state.value.mode
+            if (currentMode == StreamMode.MP3_FALLBACK && status.mp3Available) {
+                startMp3Transport(host)
+            } else {
+                startSyncedNativeTransport(host, status.syncDelayMs)
+            }
+        }
+    }
+
+    private fun startSyncedNativeTransport(host: HostEndpoint, syncDelayMs: Int) {
+        ringBuffer.reset()
+        clockSync.reset()
+
+        val snap = AudioCastController.state.value
+        val player = LowLatencyAudioPlayer(
+            sampleRate = 48_000,
+            clockSync = clockSync,
+            ringBuffer = ringBuffer,
+        ) { stats ->
+            AudioCastController.updateState { st ->
+                val phase = when {
+                    !wantsPlayback -> PlaybackPhase.IDLE
+                    !st.telemetry.clockLocked -> PlaybackPhase.LOCKING_CLOCK
+                    !stats.synced -> PlaybackPhase.BUFFERING
+                    else -> PlaybackPhase.LIVE
+                }
+                val msg = when (phase) {
+                    PlaybackPhase.LIVE -> "Locked to ${host.hostName}"
+                    PlaybackPhase.BUFFERING -> "Filling sync buffer…"
+                    PlaybackPhase.LOCKING_CLOCK -> "Locking clock (${st.telemetry.lockSamples.coerceAtMost(8)}/8)…"
+                    else -> st.statusMessage
+                }
+                st.copy(
+                    phase = phase,
+                    statusMessage = msg,
+                    telemetry = st.telemetry.copy(
+                        hwLatencyMs = stats.hwLatencyMs,
+                        hwTimestampActive = stats.hwTimestampActive,
+                        syncErrorMs = stats.syncErrorMs,
+                        pllRate = stats.pllRate,
+                        underruns = stats.underruns,
+                        audioRms = stats.audioRms,
+                    ),
+                )
+            }
+        }
+
+        player.setSyncDelayMs(syncDelayMs)
+        player.setManualOffsetMs(snap.manualOffsetMs)
+        player.setAutoHardwareCompensation(snap.autoHwComp)
+        player.setGain(if (snap.muted) 0f else snap.volume)
+        player.updateRoute(snap.route)
+        player.start()
+        audioPlayer = player
+
+        AudioCastController.updateState {
+            it.copy(
+                phase = PlaybackPhase.LOCKING_CLOCK,
+                statusMessage = "Locking clock to ${host.hostName}…",
+            )
+        }
+        updateNotification("Syncing with ${host.hostName}…")
+        updateMediaSessionState(isPlaying = true, hostName = host.hostName)
+
+        ensureWsClient().connect(host, scope) {
+            val st = AudioCastController.state.value
+            AudioWebSocketClient.TelemetrySnapshot(
+                route = st.route,
+                hwLatencyMs = st.telemetry.hwLatencyMs,
+                syncErrorMs = st.telemetry.syncErrorMs ?: 0f,
+                rttMs = st.telemetry.minRttMs?.toFloat() ?: 0f,
+            )
+        }
+    }
+
+    private fun startMp3Transport(host: HostEndpoint) {
+        scope.launch(Dispatchers.Main) {
+            AudioCastController.updateState {
+                it.copy(
+                    phase = PlaybackPhase.CONNECTING,
+                    statusMessage = "Opening MP3 radio stream…",
+                )
+            }
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setOnPreparedListener { player ->
+                    if (!wantsPlayback) return@setOnPreparedListener
+                    reconnectAttempt = 0
+                    val st = AudioCastController.state.value
+                    val vol = if (st.muted) 0f else st.volume
+                    player.setVolume(vol, vol)
+                    player.start()
+                    AudioCastController.updateState {
+                        it.copy(
+                            phase = PlaybackPhase.LIVE,
+                            statusMessage = "Live MP3 radio (unsynced fallback)",
+                        )
+                    }
+                    updateNotification("MP3 Radio · ${host.hostName}")
+                    updateMediaSessionState(isPlaying = true, hostName = host.hostName)
+                }
+                setOnErrorListener { _, _, _ ->
+                    scheduleReconnect("MP3 stream interrupted")
+                    true
+                }
+                setOnCompletionListener {
+                    scheduleReconnect("MP3 stream ended")
+                }
+                runCatching {
+                    setDataSource("${host.mp3StreamUrl}?t=${System.currentTimeMillis()}")
+                    prepareAsync()
+                }.onFailure {
+                    scheduleReconnect("Could not open MP3 stream")
+                }
+            }
+            mp3Player = mp
+        }
+    }
+
+    private fun ensureWsClient(): AudioWebSocketClient {
+        wsClient?.let { return it }
+        return AudioWebSocketClient(
+            clockSync = clockSync,
+            onAudioFrame = { frame ->
+                ringBuffer.pushChunk(
+                    seq = frame.seq,
+                    captureTsUs = frame.captureTsUs,
+                    pcmStereo = frame.pcmSamples,
+                    stereoFrames = frame.stereoFrames,
+                )
+            },
+            onSyncConfig = { delayMs ->
+                audioPlayer?.setSyncDelayMs(delayMs)
+                AudioCastController.updateState {
+                    it.copy(telemetry = it.telemetry.copy(syncDelayMs = delayMs))
+                }
+            },
+            onClockUpdated = { clk ->
+                AudioCastController.updateState { st ->
+                    val newlyLocked = clk.locked && !st.telemetry.clockLocked
+                    if (newlyLocked) {
+                        activeHost?.let { updateNotification("Synced · ${it.hostName}") }
+                    }
+                    st.copy(
+                        telemetry = st.telemetry.copy(
+                            clockOffsetMs = clk.clockOffsetMs,
+                            minRttMs = clk.minRttMs,
+                            lockSamples = clk.sampleCount,
+                            clockLocked = clk.locked,
+                        )
+                    )
+                }
+            },
+            onConnected = {
+                reconnectAttempt = 0
+            },
+            onDisconnected = { reason ->
+                if (wantsPlayback) {
+                    scheduleReconnect(reason)
+                }
+            },
+        ).also { wsClient = it }
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (!wantsPlayback) return
+        stopTransportsOnly()
+        val shouldRetry = AudioCastController.state.value.autoReconnect
+        if (!shouldRetry) {
+            wantsPlayback = false
+            releaseLocks()
+            AudioCastController.updateState {
+                it.copy(
+                    phase = PlaybackPhase.ERROR,
+                    statusMessage = reason,
+                )
+            }
+            updateNotification("Disconnected: $reason")
+            return
+        }
+
+        val delayMs = min(5_000L, (1_000.0 * 1.6.pow(reconnectAttempt.toDouble())).toLong())
+        reconnectAttempt = min(reconnectAttempt + 1, 6)
+
+        AudioCastController.updateState {
+            it.copy(
+                phase = PlaybackPhase.RECONNECTING,
+                statusMessage = "$reason — retrying in ${"%.1f".format(delayMs / 1000.0)}s",
+                telemetry = it.telemetry.copy(clockLocked = false, lockSamples = 0, audioRms = 0f),
+            )
+        }
+        updateNotification("Reconnecting ($reason)…")
+
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            val host = activeHost
+            if (wantsPlayback && host != null) {
+                startPlaybackInternal(host)
+            }
+        }
+    }
+
+    internal fun stopPlaybackInternal() {
+        wantsPlayback = false
+        connectJob?.cancel()
+        reconnectJob?.cancel()
+        stopTransportsOnly()
+        releaseLocks()
+        updateMediaSessionState(isPlaying = false, hostName = "")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun stopTransportsOnly() {
+        connectJob?.cancel()
+        reconnectJob?.cancel()
+        wsClient?.disconnect()
+        audioPlayer?.stop()
+        audioPlayer = null
+        ringBuffer.reset()
+        mp3Player?.let { mp ->
+            runCatching { mp.stop() }
+            runCatching { mp.release() }
+        }
+        mp3Player = null
+    }
+
+    internal fun applyGain() {
+        val st = AudioCastController.state.value
+        val eff = if (st.muted) 0f else st.volume
+        audioPlayer?.setGain(eff)
+        runCatching { mp3Player?.setVolume(eff, eff) }
+    }
+
+    internal fun applyManualOffset(offsetMs: Int) {
+        audioPlayer?.setManualOffsetMs(offsetMs)
+    }
+
+    internal fun applyAutoHwComp(enabled: Boolean) {
+        audioPlayer?.setAutoHardwareCompensation(enabled)
+    }
+
+    private fun acquireLocks() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanAudioCast::AudioSync").apply {
+                setReferenceCounted(false)
+            }
+        }
+        runCatching { if (wakeLock?.isHeld == false) wakeLock?.acquire() }
+
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(lockMode, "LanAudioCast::LowLatencyWifi")?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        runCatching { if (wifiLock?.isHeld == false) wifiLock?.acquire() }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "LAN Audio Cast Playback",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Keeps synchronized multi-phone audio active while screen is locked"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun setupMediaSession() {
+        mediaSession = MediaSessionCompat(this, "LanAudioCastSession").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onStop() {
+                    AudioCastController.stopPlayback(this@AudioCastService)
+                }
+
+                override fun onPause() {
+                    AudioCastController.stopPlayback(this@AudioCastService)
+                }
+
+                override fun onPlay() {
+                    activeHost?.let { startPlaybackInternal(it) }
+                }
+            })
+            isActive = true
+        }
+    }
+
+    private fun updateMediaSessionState(isPlaying: Boolean, hostName: String) {
+        val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_STOPPED
+        mediaSession?.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_PAUSE or PlaybackStateCompat.ACTION_PLAY)
+                .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                .build()
+        )
+        if (hostName.isNotEmpty()) {
+            mediaSession?.setMetadata(
+                MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, "LAN Audio Cast")
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, hostName)
+                    .build()
+            )
+        }
+    }
+
+    private fun buildNotification(subtitle: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AudioCastService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("LAN Audio Cast")
+            .setContentText(subtitle)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(0, "Stop", stopIntent)
+            .setStyle(
+                androidx.media.app.NotificationCompat.MediaStyle()
+                    .setMediaSession(mediaSession?.sessionToken)
+                    .setShowActionsInCompactView(0)
+            )
+            .build()
+    }
+
+    private fun startForegroundSafe(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(subtitle: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(subtitle))
+    }
+}

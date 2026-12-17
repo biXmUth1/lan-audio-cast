@@ -1,0 +1,35 @@
+name: LanAudioCast
+options:
+  bundleIdPrefix: com.lanaudiocast
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    PRODUCT_NAME: "LAN Audio Cast"
+targets:
+  LanAudioCast:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: LAN Audio Cast
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+          UIImageName: ""
+        UIBackgroundModes:
+          - audio
+        NSLocalNetworkUsageDescription: LAN Audio Cast discovers your Windows host on Wi-Fi to stream synchronized low-latency audio.
+        NSCameraUsageDescription: Camera access is used only to scan the desktop QR code for instant pairing.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
