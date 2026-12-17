@@ -12,14 +12,27 @@ android {
     applicationId = "com.lanaudiocast"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "0.2.0"
+    versionCode = 2
+    versionName = "0.3.0"
+  }
+
+  signingConfigs {
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    if (!keystorePath.isNullOrBlank()) {
+      create("release") {
+        storeFile = file(keystorePath)
+        storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+        keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+        keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+      }
+    }
   }
 
   buildTypes {
     release {
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfigs.findByName("release")?.let { signingConfig = it }
     }
   }
 
@@ -31,7 +44,7 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
     shaders = false
   }
 

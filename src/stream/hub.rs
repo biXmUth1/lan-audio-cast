@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex, RwLock,
@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::audio::capture::{start_capture, CaptureHandle, CaptureMode, PcmChunk};
+use crate::audio::chirp::ChirpScheduleEvent;
 use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
 use crate::audio::monitor::{start_local_monitor, LocalMonitorHandle};
@@ -59,6 +60,10 @@ struct ClientEntry {
     info: ClientInfo,
     kick_tx: Option<oneshot::Sender<()>>,
     last_telemetry_broadcast: Option<Instant>,
+    udp_token: Option<u64>,
+    udp_addr: Option<SocketAddr>,
+    udp_last_seen: Option<Instant>,
+    udp_fallback: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +100,7 @@ pub struct BroadcastStatusSnapshot {
     pub tape_rate: f32,
     pub glide_speed: GlideSpeed,
     pub sync_delay_ms: u32,
+    pub auto_sync_delay: bool,
     pub close_to_tray: bool,
     pub sample_rate: u32,
     pub channels: u16,
@@ -129,14 +135,19 @@ pub struct AppState {
     pub pcm_tx: broadcast::Sender<PcmChunk>,
     pub mp3_tx: broadcast::Sender<Bytes>,
     pub admin_tx: broadcast::Sender<AdminEvent>,
+    pub chirp_tx: broadcast::Sender<ChirpScheduleEvent>,
     pub controls: SharedAudioControls,
     pub ffmpeg_available: bool,
     sync_delay_ms: Arc<AtomicU32>,
+    manual_sync_delay_ms: AtomicU32,
+    auto_sync_delay: AtomicBool,
+    last_sync_step_down: Mutex<Option<Instant>>,
     sync_config_tx: watch::Sender<u32>,
     close_to_tray: AtomicBool,
     seq_counter: Arc<AtomicU32>,
     session: Mutex<Option<ActiveSession>>,
     clients: RwLock<HashMap<Uuid, ClientEntry>>,
+    kicked_mp3_ips: RwLock<HashMap<IpAddr, Instant>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -145,6 +156,7 @@ impl AppState {
         let (pcm_tx, _) = broadcast::channel(128);
         let (mp3_tx, _) = broadcast::channel(128);
         let (admin_tx, _) = broadcast::channel(96);
+        let (chirp_tx, _) = broadcast::channel(16);
         let (shutdown_tx, _) = watch::channel(false);
         let (sync_config_tx, _) = watch::channel(DEFAULT_SYNC_DELAY_MS);
         let ffmpeg_available = is_ffmpeg_available();
@@ -161,14 +173,19 @@ impl AppState {
             pcm_tx,
             mp3_tx,
             admin_tx,
+            chirp_tx,
             controls: Arc::new(AudioControls::default()),
             ffmpeg_available,
             sync_delay_ms: Arc::new(AtomicU32::new(DEFAULT_SYNC_DELAY_MS)),
+            manual_sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
+            auto_sync_delay: AtomicBool::new(true),
+            last_sync_step_down: Mutex::new(None),
             sync_config_tx,
             close_to_tray: AtomicBool::new(true),
             seq_counter: Arc::new(AtomicU32::new(1)),
             session: Mutex::new(None),
             clients: RwLock::new(HashMap::new()),
+            kicked_mp3_ips: RwLock::new(HashMap::new()),
             shutdown_tx,
         })
     }
@@ -177,17 +194,113 @@ impl AppState {
         self.sync_delay_ms.load(Ordering::Relaxed)
     }
 
+    pub fn is_auto_sync_delay(&self) -> bool {
+        self.auto_sync_delay.load(Ordering::Relaxed)
+    }
+
     pub fn subscribe_sync_delay(&self) -> watch::Receiver<u32> {
         self.sync_config_tx.subscribe()
     }
 
-    pub fn set_sync_delay_ms(&self, ms: u32) -> BroadcastStatusSnapshot {
-        let clamped = ms.clamp(MIN_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS);
-        self.sync_delay_ms.store(clamped, Ordering::Relaxed);
-        let _ = self.sync_config_tx.send(clamped);
+    pub fn subscribe_chirps(&self) -> broadcast::Receiver<ChirpScheduleEvent> {
+        self.chirp_tx.subscribe()
+    }
+
+    pub fn request_acoustic_chirp(&self) -> bool {
+        self.is_live() && self.controls.chirp.request_chirp().is_some()
+    }
+
+    pub fn set_sync_delay_config(
+        &self,
+        sync_delay_ms: Option<u32>,
+        auto_sync_delay: Option<bool>,
+    ) -> BroadcastStatusSnapshot {
+        if let Some(auto) = auto_sync_delay {
+            self.auto_sync_delay.store(auto, Ordering::Relaxed);
+        }
+        if let Some(ms) = sync_delay_ms {
+            let clamped = ms.clamp(MIN_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS);
+            self.manual_sync_delay_ms.store(clamped, Ordering::Relaxed);
+            if !self.is_auto_sync_delay() {
+                self.apply_effective_sync_delay(clamped);
+            }
+        }
+        if self.is_auto_sync_delay() {
+            self.recompute_fleet_sync_delay();
+        }
         let snapshot = self.status_snapshot();
         let _ = self.admin_tx.send(AdminEvent::Status(snapshot.clone()));
         snapshot
+    }
+
+    fn apply_effective_sync_delay(&self, ms: u32) {
+        let clamped = ms.clamp(MIN_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS);
+        let prev = self.sync_delay_ms.swap(clamped, Ordering::Relaxed);
+        if prev != clamped {
+            let _ = self.sync_config_tx.send(clamped);
+        }
+    }
+
+    /// Computes fleet-optimal `sync_delay_ms` so the slowest connected phone (Bluetooth or high-HAL
+    /// Android) never clamps ahead of faster phones — keeping every phone locked at 0 ms spread.
+    fn recompute_fleet_sync_delay(&self) {
+        if !self.is_auto_sync_delay() {
+            return;
+        }
+        let floor_ms = self.manual_sync_delay_ms.load(Ordering::Relaxed);
+        let fleet_req = {
+            let map = self.clients.read().unwrap();
+            let mut max_req = floor_ms as f32;
+            for entry in map.values() {
+                if entry.info.mode != ClientMode::LowLatencyWs {
+                    continue;
+                }
+                if let Some(ref tel) = entry.info.telemetry {
+                    let needed = tel.hw_latency_ms + (tel.rtt_ms * 0.5) + 22.0;
+                    if needed.is_finite() && needed > max_req {
+                        max_req = needed;
+                    }
+                }
+            }
+            (max_req.ceil() as u32).clamp(MIN_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS)
+        };
+
+        let cur = self.sync_delay_ms();
+        if fleet_req > cur {
+            // Immediate step-up so zero phones clamp or echo
+            if let Ok(mut ts) = self.last_sync_step_down.lock() {
+                *ts = None;
+            }
+            self.apply_effective_sync_delay(fleet_req);
+            let _ = self.admin_tx.send(AdminEvent::Status(self.status_snapshot()));
+        } else if cur.saturating_sub(fleet_req) >= 10 {
+            // Asymmetric 3s hold + 10ms deadband before stepping down so target stays rock-steady
+            let can_step_down = self
+                .last_sync_step_down
+                .lock()
+                .ok()
+                .map(|mut slot| {
+                    let now = Instant::now();
+                    match *slot {
+                        None => {
+                            *slot = Some(now);
+                            false
+                        }
+                        Some(started) if now.duration_since(started) >= Duration::from_secs(3) => {
+                            *slot = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .unwrap_or(false);
+            if can_step_down {
+                self.apply_effective_sync_delay(fleet_req);
+                let _ = self.admin_tx.send(AdminEvent::Status(self.status_snapshot()));
+            }
+        } else if let Ok(mut ts) = self.last_sync_step_down.lock() {
+            *ts = None;
+        }
     }
 
     pub fn set_master_delay(
@@ -277,6 +390,7 @@ impl AppState {
             tape_rate: self.controls.current_tape_rate(),
             glide_speed: self.controls.glide_speed(),
             sync_delay_ms: self.sync_delay_ms(),
+            auto_sync_delay: self.is_auto_sync_delay(),
             close_to_tray: self.close_to_tray(),
             sample_rate: TARGET_SAMPLE_RATE,
             channels: TARGET_CHANNELS,
@@ -378,6 +492,7 @@ impl AppState {
         let controls = Arc::clone(&self.controls);
         let weak_change = Arc::downgrade(self);
         let weak_end = Arc::downgrade(self);
+        let chirp_tx = self.chirp_tx.clone();
 
         let capture_res = start_capture(
             capture_mode,
@@ -415,6 +530,9 @@ impl AppState {
                     let snap = st.status_snapshot();
                     let _ = st.admin_tx.send(AdminEvent::Status(snap));
                 }
+            },
+            move |ev| {
+                let _ = chirp_tx.send(ev);
             },
         );
 
@@ -552,6 +670,11 @@ impl AppState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let udp_token = if mode == ClientMode::LowLatencyWs {
+            Some((Uuid::new_v4().as_u128() as u64) | 1)
+        } else {
+            None
+        };
 
         let info = ClientInfo {
             id,
@@ -570,6 +693,10 @@ impl AppState {
                     info,
                     kick_tx: Some(kick_tx),
                     last_telemetry_broadcast: None,
+                    udp_token,
+                    udp_addr: None,
+                    udp_last_seen: None,
+                    udp_fallback: false,
                 },
             );
         }
@@ -578,12 +705,84 @@ impl AppState {
         (id, kick_rx)
     }
 
+    pub fn client_udp_token(&self, id: Uuid) -> Option<u64> {
+        self.clients
+            .read()
+            .ok()
+            .and_then(|m| m.get(&id).and_then(|e| e.udp_token))
+    }
+
+    pub fn refresh_udp_peer(&self, token: u64, peer: SocketAddr) -> bool {
+        if let Ok(mut map) = self.clients.write() {
+            for entry in map.values_mut() {
+                if entry.udp_token == Some(token) && !entry.udp_fallback {
+                    entry.udp_addr = Some(peer);
+                    entry.udp_last_seen = Some(Instant::now());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn mark_udp_fallback(&self, id: Uuid) {
+        if let Ok(mut map) = self.clients.write() {
+            if let Some(entry) = map.get_mut(&id) {
+                entry.udp_fallback = true;
+                entry.udp_addr = None;
+                entry.udp_last_seen = None;
+            }
+        }
+    }
+
+    pub fn active_udp_peers(&self) -> Vec<SocketAddr> {
+        let now = Instant::now();
+        self.clients
+            .read()
+            .ok()
+            .map(|map| {
+                map.values()
+                    .filter_map(|e| {
+                        if e.udp_fallback {
+                            return None;
+                        }
+                        let addr = e.udp_addr?;
+                        let seen = e.udp_last_seen?;
+                        if now.duration_since(seen) <= Duration::from_secs(5) {
+                            Some(addr)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_client_using_udp(&self, id: Uuid) -> bool {
+        let now = Instant::now();
+        self.clients
+            .read()
+            .ok()
+            .and_then(|map| {
+                let e = map.get(&id)?;
+                if e.udp_fallback {
+                    return Some(false);
+                }
+                let _ = e.udp_addr?;
+                let seen = e.udp_last_seen?;
+                Some(now.duration_since(seen) <= Duration::from_secs(5))
+            })
+            .unwrap_or(false)
+    }
+
     pub fn unregister_client(&self, id: Uuid) {
         let removed = {
             let mut map = self.clients.write().unwrap();
             map.remove(&id).is_some()
         };
         if removed {
+            self.recompute_fleet_sync_delay();
             self.broadcast_clients();
         }
     }
@@ -613,6 +812,7 @@ impl AppState {
             }
         };
 
+        self.recompute_fleet_sync_delay();
         if should_broadcast {
             let clients = self.list_clients();
             let _ = self.admin_tx.send(AdminEvent::Clients { clients });
@@ -625,13 +825,40 @@ impl AppState {
             map.remove(&id)
         };
         if let Some(mut entry) = entry {
+            if entry.info.mode == ClientMode::PocketMp3 {
+                if let Ok(ip) = entry.info.ip.parse::<IpAddr>() {
+                    if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
+                        kicks.insert(ip.to_canonical(), Instant::now());
+                    }
+                }
+            }
             if let Some(tx) = entry.kick_tx.take() {
                 let _ = tx.send(());
             }
+            self.recompute_fleet_sync_delay();
             self.broadcast_clients();
             true
         } else {
             false
+        }
+    }
+
+    pub fn is_mp3_kicked(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
+            if let Some(at) = kicks.get(&canonical).copied() {
+                if at.elapsed() <= Duration::from_secs(12) {
+                    return true;
+                }
+                kicks.remove(&canonical);
+            }
+        }
+        false
+    }
+
+    pub fn clear_mp3_kick(&self, ip: IpAddr) {
+        if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
+            kicks.remove(&ip.to_canonical());
         }
     }
 
@@ -755,5 +982,22 @@ mod tests {
         let tel = clients[0].telemetry.as_ref().expect("telemetry attached");
         assert_eq!(tel.output_route, "bluetooth");
         assert!((tel.hw_latency_ms - 184.5).abs() < 0.01);
+        // Fleet Auto Sync Coordinator should immediately raise sync_delay_ms above 184.5 + 1.45 + 22 = 208ms
+        assert!(
+            state.sync_delay_ms() >= 208,
+            "Auto fleet sync should expand to prevent slow device clamping, got {}",
+            state.sync_delay_ms()
+        );
+    }
+
+    #[tokio::test]
+    async fn mp3_kick_enforces_cooldown_until_manual_retry() {
+        let state = AppState::new(8080);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let (id, _kick) = state.register_client(ip, Some("Android"), ClientMode::PocketMp3);
+        assert!(state.kick_client(id));
+        assert!(state.is_mp3_kicked(ip));
+        state.clear_mp3_kick(ip);
+        assert!(!state.is_mp3_kicked(ip));
     }
 }

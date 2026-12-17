@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Speaker
@@ -87,6 +88,8 @@ fun ReceiverScreen(
     onManualOffsetChange: (Int) -> Unit,
     onAutoHwCompChange: (Boolean) -> Unit,
     onAutoReconnectChange: (Boolean) -> Unit,
+    onStartAcousticCalibration: () -> Unit,
+    onOpenUpdates: () -> Unit,
     onResetAllCalibrations: () -> Unit,
 ) {
     var showInspector by remember { mutableStateOf(false) }
@@ -103,7 +106,7 @@ fun ReceiverScreen(
             }
         }
         session.phase == PlaybackPhase.LIVE -> "Live MP3"
-        session.phase == PlaybackPhase.LOCKING_CLOCK -> "Locking ${session.telemetry.lockSamples.coerceAtMost(8)}/8"
+        session.phase == PlaybackPhase.LOCKING_CLOCK -> "Locking ${session.telemetry.lockSamples.coerceAtMost(12)}/12"
         session.phase == PlaybackPhase.RECONNECTING -> "Reconnecting"
         session.phase == PlaybackPhase.CONNECTING || session.phase == PlaybackPhase.BUFFERING -> "Syncing"
         else -> "Standby"
@@ -311,6 +314,64 @@ fun ReceiverScreen(
                     Text("Saved per device", color = ObsidianColors.InkMuted, fontSize = 11.sp)
                     Text("+150 ms later", color = ObsidianColors.InkMuted, fontSize = 11.sp)
                 }
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ObsidianColors.Well)
+                        .border(
+                            1.dp,
+                            if (session.telemetry.calibrating) ObsidianColors.Signal else ObsidianColors.HairlineStrong,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .clickable(
+                            enabled = session.phase == PlaybackPhase.LIVE && !session.telemetry.calibrating,
+                            onClick = onStartAcousticCalibration,
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = ObsidianColors.Signal,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(9.dp))
+                        Column {
+                            Text(
+                                text = if (session.telemetry.calibrating) {
+                                    "Listening for chirp sweep…"
+                                } else {
+                                    "Acoustic auto-calibrate (2s)"
+                                },
+                                color = ObsidianColors.Ink,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = session.telemetry.calibrationStatus
+                                    ?: "Measures true speaker + DSP latency via phone mic",
+                                color = ObsidianColors.InkMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (session.telemetry.calibrating) "Active" else "Measure",
+                        color = ObsidianColors.Signal,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -390,6 +451,10 @@ fun ReceiverScreen(
                 session = session,
                 onAutoHwCompChange = onAutoHwCompChange,
                 onAutoReconnectChange = onAutoReconnectChange,
+                onOpenUpdates = {
+                    showInspector = false
+                    onOpenUpdates()
+                },
                 onResetAllCalibrations = onResetAllCalibrations,
             )
         }
@@ -401,6 +466,7 @@ private fun HardwareInspectorSheet(
     session: CastSessionState,
     onAutoHwCompChange: (Boolean) -> Unit,
     onAutoReconnectChange: (Boolean) -> Unit,
+    onOpenUpdates: () -> Unit,
     onResetAllCalibrations: () -> Unit,
 ) {
     val tel = session.telemetry
@@ -487,13 +553,14 @@ private fun HardwareInspectorSheet(
             }
             Row(modifier = Modifier.fillMaxWidth()) {
                 MetricCell(
-                    label = "Host sync buffer",
+                    label = if (tel.autoSyncDelay) "Fleet sync buffer" else "Manual sync buffer",
                     value = "${tel.syncDelayMs} ms",
                     modifier = Modifier.weight(1f),
                 )
                 MetricCell(
-                    label = "Buffer underruns",
-                    value = "${tel.underruns}",
+                    label = "Transport · drops",
+                    value = "${if (tel.udpActive) "UDP" else "WS"} · ${tel.underruns}",
+                    highlight = tel.udpActive,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -562,6 +629,33 @@ private fun HardwareInspectorSheet(
                     )
                 }
             }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ObsidianColors.Well)
+                .border(1.dp, ObsidianColors.Hairline, RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenUpdates)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Check for app updates",
+                color = ObsidianColors.Ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "GitHub",
+                color = ObsidianColors.Signal,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
         }
 
         Spacer(Modifier.height(18.dp))

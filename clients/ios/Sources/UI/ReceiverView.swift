@@ -16,7 +16,7 @@ struct ReceiverView: View {
         }
         switch vm.phase {
         case .live: return "Live MP3"
-        case .lockingClock: return "Locking \(min(vm.telemetry.lockSamples, 8))/8"
+        case .lockingClock: return "Locking \(min(vm.telemetry.lockSamples, 12))/12"
         case .reconnecting: return "Reconnecting"
         case .connecting, .buffering: return "Syncing"
         default: return "Standby"

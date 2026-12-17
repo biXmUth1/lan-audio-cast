@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod chirp;
 pub mod delay;
 pub mod devices;
 pub mod fft;
@@ -12,6 +13,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+use self::chirp::{ChirpController, SharedChirpController};
 use self::delay::{GlideSpeed, MAX_MASTER_DELAY_MS};
 
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
@@ -120,6 +122,8 @@ pub struct AudioControls {
     window_visible: AtomicBool,
     /// Optional fine-tune offset (ms) for synced local laptop speaker monitor (-150..=150).
     local_monitor_offset_ms: AtomicI32,
+    /// Shared acoustic chirp injector for automated 2s speaker/air calibration.
+    pub chirp: SharedChirpController,
 }
 
 impl Default for AudioControls {
@@ -133,6 +137,7 @@ impl Default for AudioControls {
             current_rate_milli: AtomicU32::new(1000),
             window_visible: AtomicBool::new(true),
             local_monitor_offset_ms: AtomicI32::new(0),
+            chirp: ChirpController::new(),
         }
     }
 }

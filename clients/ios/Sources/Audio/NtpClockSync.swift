@@ -52,20 +52,33 @@ final class NtpClockSync {
         }
 
         let byRtt = samples.sorted { $0.rttMs < $1.rttMs }
+        let bestRtt = byRtt.first?.rttMs ?? 0.0
         minRttMs = byRtt.first?.rttMs
-        let clusterSize = min(5, max(1, Int(ceil(Double(byRtt.count) / 3.0))))
-        let bestOffsets = byRtt.prefix(clusterSize).map(\.offsetMs).sorted()
-        let medianOffset = bestOffsets[bestOffsets.count / 2]
+        let clusterSize = min(6, max(1, Int(ceil(Double(byRtt.count) / 3.0))))
+        let cluster = byRtt.prefix(clusterSize)
+        let sortedOffsets = cluster.map(\.offsetMs).sorted()
+        let medianOffset = sortedOffsets[sortedOffsets.count / 2]
+
+        var wSum = 0.0
+        var wOffset = 0.0
+        for s in cluster {
+            if abs(s.offsetMs - medianOffset) <= 15.0 {
+                let w = 1.0 / (s.rttMs - bestRtt + 0.5)
+                wSum += w
+                wOffset += w * s.offsetMs
+            }
+        }
+        let bestEstimate = wSum > 0.0 ? (wOffset / wSum) : medianOffset
 
         if !locked {
-            clockOffsetMs = medianOffset
+            clockOffsetMs = bestEstimate
             if samples.count >= 3 {
                 locked = true
             }
-        } else if abs(medianOffset - clockOffsetMs) > 25.0 {
-            clockOffsetMs = medianOffset
+        } else if abs(bestEstimate - clockOffsetMs) > 25.0 {
+            clockOffsetMs = bestEstimate
         } else {
-            clockOffsetMs += (medianOffset - clockOffsetMs) * 0.25
+            clockOffsetMs += (bestEstimate - clockOffsetMs) * 0.25
         }
 
         return snapshotUnlocked()

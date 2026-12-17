@@ -129,9 +129,9 @@ pub fn build_icon_rgba(live: bool) -> Vec<u8> {
             let idx = (y * SIZE + x) * 4;
 
             if dist <= 14.8 {
-                let in_bar = (x >= 9 && x <= 11 && y >= 13 && y <= 19)
-                    || (x >= 14 && x <= 17 && y >= 8 && y <= 23)
-                    || (x >= 20 && x <= 22 && y >= 11 && y <= 21);
+                let in_bar = ((9..=11).contains(&x) && (13..=19).contains(&y))
+                    || ((14..=17).contains(&x) && (8..=23).contains(&y))
+                    || ((20..=22).contains(&x) && (11..=21).contains(&y));
 
                 let px = if in_bar {
                     fg

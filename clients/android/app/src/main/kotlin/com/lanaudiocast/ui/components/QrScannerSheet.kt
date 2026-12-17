@@ -55,8 +55,46 @@ import com.google.zxing.common.HybridBinarizer
 import com.lanaudiocast.model.HostEndpoint
 import com.lanaudiocast.model.HostUrlParser
 import com.lanaudiocast.ui.theme.ObsidianColors
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+object YuvLuminanceExtractor {
+    fun extractCompactLuminance(
+        planeBuffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        reusableOut: ByteArray? = null,
+    ): ByteArray {
+        val needed = width * height
+        val out = if (reusableOut != null && reusableOut.size == needed) reusableOut else ByteArray(needed)
+        val dup = planeBuffer.duplicate().apply { rewind() }
+        if (rowStride == width && pixelStride == 1 && dup.remaining() >= needed) {
+            dup.get(out, 0, needed)
+            return out
+        }
+        val rowBuf = ByteArray(rowStride)
+        var dstIdx = 0
+        for (y in 0 until height) {
+            val toRead = minOf(rowStride, dup.remaining())
+            if (toRead <= 0) break
+            dup.get(rowBuf, 0, toRead)
+            if (pixelStride == 1) {
+                val copyLen = minOf(width, toRead)
+                System.arraycopy(rowBuf, 0, out, dstIdx, copyLen)
+                dstIdx += width
+            } else {
+                for (x in 0 until width) {
+                    val srcIdx = x * pixelStride
+                    out[dstIdx++] = if (srcIdx < toRead) rowBuf[srcIdx] else 0
+                }
+            }
+        }
+        return out
+    }
+}
 
 @Composable
 fun QrScannerSheetContent(
@@ -179,9 +217,13 @@ fun QrScannerSheetContent(
                                     try {
                                         if (!handled.get()) {
                                             val plane = imageProxy.planes[0]
-                                            val buf = plane.buffer
-                                            val bytes = ByteArray(buf.remaining())
-                                            buf.get(bytes)
+                                            val bytes = YuvLuminanceExtractor.extractCompactLuminance(
+                                                planeBuffer = plane.buffer,
+                                                width = imageProxy.width,
+                                                height = imageProxy.height,
+                                                rowStride = plane.rowStride,
+                                                pixelStride = plane.pixelStride,
+                                            )
                                             val src = PlanarYUVLuminanceSource(
                                                 bytes,
                                                 imageProxy.width,

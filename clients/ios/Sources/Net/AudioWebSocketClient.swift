@@ -11,7 +11,7 @@ final class AudioWebSocketClient {
     private var burstCount = 0
 
     var onAudioFrame: ((DecodedAudioFrame) -> Void)?
-    var onSyncConfig: ((Int) -> Void)?
+    var onSyncConfig: ((_ syncDelayMs: Int, _ autoSyncDelay: Bool, _ udpPort: UInt16?, _ udpToken: String?) -> Void)?
     var onClockUpdated: ((NtpClockSync.Snapshot) -> Void)?
     var onKicked: ((String) -> Void)?
     var onDisconnected: ((String) -> Void)?
@@ -25,8 +25,14 @@ final class AudioWebSocketClient {
         self.session = URLSession(configuration: cfg)
     }
 
-    func fetchStatus(host: HostEndpoint) async -> PublicStatusDTO? {
-        guard let url = host.httpBaseURL?.appendingPathComponent("api/status") else { return nil }
+    func fetchStatus(host: HostEndpoint, checkKick: Bool = false) async -> PublicStatusDTO? {
+        guard var components = URLComponents(string: "\(host.httpBaseURL?.absoluteString ?? "")/api/status") else {
+            return nil
+        }
+        if checkKick {
+            components.queryItems = [URLQueryItem(name: "check_kick", value: "1")]
+        }
+        guard let url = components.url else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue(Self.userAgent(), forHTTPHeaderField: "User-Agent")
@@ -87,12 +93,16 @@ final class AudioWebSocketClient {
         task = nil
     }
 
+    func sendUdpFallback() {
+        task?.send(.string("{\"type\":\"udp_fallback\"}")) { _ in }
+    }
+
     private func scheduleNextPing(ws: URLSessionWebSocketTask) {
         guard task === ws else { return }
         let t1 = CACurrentMediaTime() * 1000.0
         ws.send(.string("{\"type\":\"sync_ping\",\"t1\":\(t1)}")) { _ in }
         burstCount += 1
-        let delaySec = burstCount < 8 ? 0.1 : 1.5
+        let delaySec = burstCount < 12 ? 0.06 : 1.0
         DispatchQueue.main.async { [weak self] in
             self?.pingTimer?.invalidate()
             self?.pingTimer = Timer.scheduledTimer(withTimeInterval: delaySec, repeats: false) { [weak self] _ in
@@ -140,12 +150,15 @@ final class AudioWebSocketClient {
            let t3 = obj["t3"] as? Double {
             let t4 = CACurrentMediaTime() * 1000.0
             if let delayMs = obj["sync_delay_ms"] as? Int {
-                onSyncConfig?(delayMs)
+                onSyncConfig?(delayMs, true, nil, nil)
             }
             let snap = clockSync.onPong(t1Ms: t1, t2Ms: t2, t3Ms: t3, t4Ms: t4)
             onClockUpdated?(snap)
         } else if type == "sync_config", let delayMs = obj["sync_delay_ms"] as? Int {
-            onSyncConfig?(delayMs)
+            let autoSync = obj["auto_sync_delay"] as? Bool ?? true
+            let udpPort = (obj["udp_audio_port"] as? Int).map { UInt16($0) }
+            let udpToken = obj["udp_token"] as? String
+            onSyncConfig?(delayMs, autoSync, udpPort, udpToken)
         } else if type == "kicked" {
             let reason = obj["reason"] as? String ?? "Disconnected by host"
             kickedByHost = true
@@ -155,6 +168,6 @@ final class AudioWebSocketClient {
     }
 
     private static func userAgent() -> String {
-        "LanAudioCast-iOS/0.2.0 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
+        "LanAudioCast-iOS/0.3.0 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
     }
 }

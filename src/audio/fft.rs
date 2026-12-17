@@ -29,7 +29,7 @@ impl AudioAnalyzer {
         let max_bin = FFT_SIZE / 2 - 1;
 
         let mut band_ranges = [(1usize, 1usize); SPECTRUM_BANDS];
-        for b in 0..SPECTRUM_BANDS {
+        for (b, slot) in band_ranges.iter_mut().enumerate() {
             let t0 = b as f32 / SPECTRUM_BANDS as f32;
             let t1 = (b + 1) as f32 / SPECTRUM_BANDS as f32;
             let hz0 = f_min * (f_max / f_min).powf(t0);
@@ -37,7 +37,7 @@ impl AudioAnalyzer {
 
             let lo = ((hz0 / bin_hz).floor() as usize).clamp(1, max_bin);
             let hi = ((hz1 / bin_hz).ceil() as usize).clamp(lo, max_bin);
-            band_ranges[b] = (lo, hi);
+            *slot = (lo, hi);
         }
 
         Self {

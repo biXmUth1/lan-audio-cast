@@ -64,20 +64,34 @@ class NtpClockSync {
         }
 
         val byRtt = samples.sortedBy { it.rttMs }
-        minRttMs = byRtt.first().rttMs
-        val clusterSize = min(5, maxOf(1, ceil(byRtt.size / 3.0).toInt()))
-        val bestOffsets = byRtt.take(clusterSize).map { it.offsetMs }.sorted()
-        val medianOffset = bestOffsets[bestOffsets.size / 2]
+        val bestRtt = byRtt.first().rttMs
+        minRttMs = bestRtt
+        val clusterSize = min(6, maxOf(1, ceil(byRtt.size / 3.0).toInt()))
+        val cluster = byRtt.take(clusterSize)
+        val sortedOffsets = cluster.map { it.offsetMs }.sorted()
+        val medianOffset = sortedOffsets[sortedOffsets.size / 2]
+
+        // Inverse-jitter weighted average constrained around cluster median
+        var wSum = 0.0
+        var wOffset = 0.0
+        for (s in cluster) {
+            if (abs(s.offsetMs - medianOffset) <= 15.0) {
+                val w = 1.0 / (s.rttMs - bestRtt + 0.5)
+                wSum += w
+                wOffset += w * s.offsetMs
+            }
+        }
+        val bestEstimate = if (wSum > 0.0) wOffset / wSum else medianOffset
 
         if (!locked) {
-            clockOffsetMs = medianOffset
+            clockOffsetMs = bestEstimate
             if (samples.size >= 3) {
                 locked = true
             }
-        } else if (abs(medianOffset - clockOffsetMs) > 25.0) {
-            clockOffsetMs = medianOffset
+        } else if (abs(bestEstimate - clockOffsetMs) > 25.0) {
+            clockOffsetMs = bestEstimate
         } else {
-            clockOffsetMs += (medianOffset - clockOffsetMs) * 0.25
+            clockOffsetMs += (bestEstimate - clockOffsetMs) * 0.25
         }
 
         return snapshot()

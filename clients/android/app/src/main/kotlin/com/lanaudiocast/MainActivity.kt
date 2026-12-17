@@ -16,6 +16,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -30,19 +33,40 @@ import com.lanaudiocast.data.HostRepository
 import com.lanaudiocast.model.HostEndpoint
 import com.lanaudiocast.model.PlaybackPhase
 import com.lanaudiocast.net.LanDiscoveryClient
+import com.lanaudiocast.ui.components.AppUpdateSheetContent
 import com.lanaudiocast.ui.screens.DiscoverScreen
 import com.lanaudiocast.ui.screens.ReceiverScreen
+import com.lanaudiocast.ui.theme.ObsidianColors
 import com.lanaudiocast.ui.theme.ObsidianTheme
+import com.lanaudiocast.update.AppUpdateManager
+import com.lanaudiocast.update.UpdateUiState
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
     private lateinit var discoveryClient: LanDiscoveryClient
     private lateinit var hostRepository: HostRepository
+    private lateinit var updateManager: AppUpdateManager
 
     private val runtimePermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { /* Foreground playback & route detection adapt gracefully to granted permissions */ }
+
+    private var pendingCalibrationAction: (() -> Unit)? = null
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val action = pendingCalibrationAction
+        pendingCalibrationAction = null
+        if (granted) action?.invoke()
+    }
+
+    private val installPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        updateManager.resumePendingInstallIfPermitted()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -53,13 +77,20 @@ class MainActivity : ComponentActivity() {
 
         discoveryClient = LanDiscoveryClient(applicationContext)
         hostRepository = HostRepository(applicationContext)
+        updateManager = AppUpdateManager(applicationContext)
 
-        // Hydrate saved preferences into AudioCastController
+        if (savedInstanceState == null) {
+            // Hydrate saved preferences into AudioCastController once per app launch
+            lifecycleScope.launch {
+                AudioCastController.setAutoHwComp(hostRepository.autoHwComp.first())
+                AudioCastController.setAutoReconnect(hostRepository.autoReconnect.first())
+                val savedMode = hostRepository.streamMode.first()
+                AudioCastController.setStreamMode(this@MainActivity, savedMode)
+            }
+        }
+
         lifecycleScope.launch {
-            AudioCastController.setAutoHwComp(hostRepository.autoHwComp.first())
-            AudioCastController.setAutoReconnect(hostRepository.autoReconnect.first())
-            val savedMode = hostRepository.streamMode.first()
-            AudioCastController.setStreamMode(this@MainActivity, savedMode)
+            updateManager.checkForUpdates(force = false)
         }
 
         requestRuntimePermissionsIfNeeded()
@@ -71,9 +102,23 @@ class MainActivity : ComponentActivity() {
                 val discoveredHosts by discoveryClient.hosts.collectAsState()
                 val isScanning by discoveryClient.scanning.collectAsState()
                 val recentHosts by hostRepository.recentHosts.collectAsState(initial = emptyList())
+                val updateState by updateManager.state.collectAsState()
+                val skippedTag by hostRepository.skippedUpdateTag.collectAsState(initial = null)
+                var showUpdateSheet by remember { mutableStateOf(false) }
 
                 var onReceiverScreen by remember {
                     mutableStateOf(session.host != null && session.phase != PlaybackPhase.IDLE)
+                }
+
+                // Auto-open update sheet once if a non-skipped release was discovered
+                LaunchedEffect(updateState, skippedTag) {
+                    if (updateState is UpdateUiState.NeedsInstallPermission) {
+                        showUpdateSheet = true
+                    } else if (updateState is UpdateUiState.Available &&
+                        (updateState as UpdateUiState.Available).release.tagName != skippedTag
+                    ) {
+                        // Subtle badge on Discover handles discovery without interrupting active audio
+                    }
                 }
 
                 // Manage UDP MulticastLock cleanly: scan on Discover screen, pause when listening
@@ -97,6 +142,24 @@ class MainActivity : ComponentActivity() {
                     onReceiverScreen = true
                 }
 
+                fun triggerAcousticCalibration() {
+                    val runCalib = {
+                        AudioCastController.startAcousticCalibration { calibratedOffsetMs ->
+                            scope.launch {
+                                hostRepository.saveOffsetForDevice(session.route.deviceKey, calibratedOffsetMs)
+                            }
+                        }
+                    }
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        runCalib()
+                    } else {
+                        pendingCalibrationAction = runCalib
+                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+
                 AnimatedContent(
                     targetState = onReceiverScreen,
                     transitionSpec = {
@@ -115,9 +178,15 @@ class MainActivity : ComponentActivity() {
                             discoveredHosts = discoveredHosts,
                             recentHosts = recentHosts,
                             isScanning = isScanning,
+                            currentVersion = updateManager.currentVersionName(),
+                            updateState = updateState,
                             onRefreshScan = { discoveryClient.triggerProbe(lifecycleScope) },
                             onSelectHost = ::openHost,
                             onForgetHost = { key -> scope.launch { hostRepository.forgetHost(key) } },
+                            onOpenUpdates = {
+                                showUpdateSheet = true
+                                scope.launch { updateManager.checkForUpdates(force = true) }
+                            },
                         )
                     } else {
                         ReceiverScreen(
@@ -151,10 +220,36 @@ class MainActivity : ComponentActivity() {
                                 AudioCastController.setAutoReconnect(enabled)
                                 scope.launch { hostRepository.setAutoReconnect(enabled) }
                             },
+                            onStartAcousticCalibration = ::triggerAcousticCalibration,
+                            onOpenUpdates = {
+                                showUpdateSheet = true
+                                scope.launch { updateManager.checkForUpdates(force = true) }
+                            },
                             onResetAllCalibrations = {
                                 AudioCastController.setManualOffsetMs(0)
                                 scope.launch { hostRepository.clearAllOffsets() }
                             },
+                        )
+                    }
+                }
+
+                if (showUpdateSheet) {
+                    ModalBottomSheet(
+                        onDismissRequest = { showUpdateSheet = false },
+                        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                        containerColor = ObsidianColors.Plate,
+                    ) {
+                        AppUpdateSheetContent(
+                            currentVersion = updateManager.currentVersionName(),
+                            updateState = updateState,
+                            onCheckNow = { scope.launch { updateManager.checkForUpdates(force = true) } },
+                            onDownloadAndInstall = { rel -> scope.launch { updateManager.downloadAndInstall(rel) } },
+                            onRequestInstallPermission = {
+                                runCatching { installPermLauncher.launch(updateManager.buildInstallPermissionIntent()) }
+                            },
+                            onOpenApkInstaller = { file -> updateManager.launchInstaller(file) },
+                            onSkipRelease = { tag -> scope.launch { hostRepository.setSkippedUpdateTag(tag) } },
+                            onDismiss = { showUpdateSheet = false },
                         )
                     }
                 }

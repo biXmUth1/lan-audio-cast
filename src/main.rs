@@ -137,6 +137,11 @@ fn main() -> Result<()> {
         let _ = crate::server::discovery::spawn_discovery_service(discovery_state).await;
     });
 
+    let udp_audio_state = Arc::clone(&state);
+    let _udp_audio_handle = rt.spawn(async move {
+        let _ = crate::server::udp_audio::spawn_udp_audio_service(udp_audio_state).await;
+    });
+
     let mut shutdown_rx = state.subscribe_shutdown();
     let server_handle = rt.spawn(async move {
         let router = build_router(server_state);
@@ -177,7 +182,7 @@ fn main() -> Result<()> {
     // Final guaranteed cleanup
     state.trigger_shutdown();
     emergency_restore_default_device();
-    let _ = rt.block_on(async {
+    rt.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
     });
     info!("LAN Audio Cast exited cleanly");

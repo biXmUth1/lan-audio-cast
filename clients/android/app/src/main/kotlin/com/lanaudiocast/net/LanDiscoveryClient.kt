@@ -42,9 +42,18 @@ class LanDiscoveryClient(
             val dto = runCatching { json.decodeFromString<DiscoveryBeaconDto>(payload.trim()) }.getOrNull()
                 ?: return null
             if (dto.app != "lan-audio-cast") return null
-            val resolvedIp = dto.ip.trim().takeIf { it.isNotEmpty() && it != "127.0.0.1" }
-                ?: senderIp?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return null
+            val dtoIp = dto.ip.trim().takeIf { it.isNotEmpty() && it != "127.0.0.1" }
+            val cleanSender = senderIp?.trim()?.takeIf { it.isNotEmpty() && it != "127.0.0.1" && !it.contains(':') }
+            val resolvedIp = when {
+                dtoIp != null && cleanSender != null -> {
+                    val dtoPrefix = dtoIp.substringBeforeLast('.', "")
+                    val senderPrefix = cleanSender.substringBeforeLast('.', "")
+                    if (dtoPrefix.isNotEmpty() && dtoPrefix == senderPrefix) dtoIp else cleanSender
+                }
+                dtoIp != null -> dtoIp
+                cleanSender != null -> cleanSender
+                else -> return null
+            }
             return HostEndpoint(
                 ip = resolvedIp,
                 port = dto.port.coerceIn(1, 65535),

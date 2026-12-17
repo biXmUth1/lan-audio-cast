@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::server::network::{list_lan_interfaces, primary_lan_ip};
+use crate::server::udp_audio::same_subnet_v4;
 use crate::stream::hub::AppState;
 
 /// UDP port used for zero-config LAN host discovery by native Android/iOS apps.
@@ -35,13 +36,13 @@ fn local_host_name() -> String {
         .unwrap_or_else(|| "LAN Audio Cast Host".to_string())
 }
 
-pub fn build_beacon(state: &AppState) -> DiscoveryBeacon {
+pub fn build_beacon_for_ip(state: &AppState, ip: String) -> DiscoveryBeacon {
     let snap = state.status_snapshot();
     DiscoveryBeacon {
         app: "lan-audio-cast".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         host_name: local_host_name(),
-        ip: primary_lan_ip(),
+        ip,
         port: state.port,
         live: snap.live,
         sample_rate: snap.sample_rate,
@@ -49,30 +50,46 @@ pub fn build_beacon(state: &AppState) -> DiscoveryBeacon {
     }
 }
 
+#[cfg(test)]
+pub fn build_beacon(state: &AppState) -> DiscoveryBeacon {
+    build_beacon_for_ip(state, primary_lan_ip())
+}
+
+#[cfg(test)]
 pub fn build_beacon_json(state: &AppState) -> String {
     serde_json::to_string(&build_beacon(state)).unwrap_or_default()
 }
 
-/// Computes unique UDP broadcast destinations: global broadcast plus /24 directed
-/// broadcast for each active LAN interface so multi-homed Windows PCs reliably
-/// reach physical phones on Wi-Fi routers.
-fn broadcast_targets() -> Vec<SocketAddr> {
-    let mut addrs: HashSet<Ipv4Addr> = HashSet::new();
-    addrs.insert(Ipv4Addr::BROADCAST);
+/// Computes (destination broadcast SocketAddr, matching host LAN IPv4) pairs so multi-homed
+/// laptops (Wi-Fi + Hotspot/Ethernet/VPN) advertise each interface's own IP on its subnet.
+fn broadcast_targets() -> Vec<(SocketAddr, String)> {
+    let mut map: HashMap<Ipv4Addr, String> = HashMap::new();
+    map.insert(Ipv4Addr::BROADCAST, primary_lan_ip());
 
     for iface in list_lan_interfaces() {
         if let Ok(ip) = iface.ip.parse::<Ipv4Addr>() {
             if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
                 let [a, b, c, _] = ip.octets();
-                addrs.insert(Ipv4Addr::new(a, b, c, 255));
+                map.entry(Ipv4Addr::new(a, b, c, 255))
+                    .or_insert_with(|| iface.ip.clone());
             }
         }
     }
 
-    addrs
-        .into_iter()
-        .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, DISCOVERY_PORT)))
+    map.into_iter()
+        .map(|(bcast, iface_ip)| (SocketAddr::V4(SocketAddrV4::new(bcast, DISCOVERY_PORT)), iface_ip))
         .collect()
+}
+
+fn best_ip_for_peer(peer: IpAddr) -> String {
+    for iface in list_lan_interfaces() {
+        if let Ok(ip) = iface.ip.parse::<IpAddr>() {
+            if same_subnet_v4(ip, peer) {
+                return iface.ip;
+            }
+        }
+    }
+    primary_lan_ip()
 }
 
 /// Spawns a non-blocking UDP discovery beacon + probe responder that stops cleanly on shutdown.
@@ -114,8 +131,9 @@ pub fn spawn_discovery_service(state: Arc<AppState>) -> tokio::task::JoinHandle<
                     }
                 }
                 _ = ticker.tick() => {
-                    let payload = build_beacon_json(&state);
-                    for target in broadcast_targets() {
+                    for (target, iface_ip) in broadcast_targets() {
+                        let payload = serde_json::to_string(&build_beacon_for_ip(&state, iface_ip))
+                            .unwrap_or_default();
                         if let Err(err) = socket.send_to(payload.as_bytes(), target).await {
                             debug!("UDP beacon send to {target} skipped: {err}");
                         }
@@ -125,7 +143,9 @@ pub fn spawn_discovery_service(state: Arc<AppState>) -> tokio::task::JoinHandle<
                     if let Ok((len, peer)) = recv {
                         if let Ok(text) = std::str::from_utf8(&buf[..len]) {
                             if text.trim() == DISCOVERY_PROBE_MAGIC {
-                                let payload = build_beacon_json(&state);
+                                let host_ip = best_ip_for_peer(peer.ip());
+                                let payload = serde_json::to_string(&build_beacon_for_ip(&state, host_ip))
+                                    .unwrap_or_default();
                                 let _ = socket.send_to(payload.as_bytes(), peer).await;
                             }
                         }

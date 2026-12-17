@@ -10,18 +10,13 @@ const RING_LEN: usize = 1 << 18;
 const RING_MASK: usize = RING_LEN - 1;
 const SAMPLES_PER_MS: f64 = TARGET_SAMPLE_RATE as f64 / 1000.0; // 48.0
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GlideSpeed {
     Fast,
+    #[default]
     Classic,
     Slow,
-}
-
-impl Default for GlideSpeed {
-    fn default() -> Self {
-        Self::Classic
-    }
 }
 
 impl GlideSpeed {
@@ -93,7 +88,7 @@ impl TapeDelayLine {
         let mut rate_sum = 0.0f64;
         let frames = samples.len() / 2;
 
-        for pair in samples.chunks_exact_mut(2) {
+        for pair in samples.as_chunks_mut::<2>().0 {
             let in_l = pair[0] as f32 / 32768.0;
             let in_r = pair[1] as f32 / 32768.0;
 

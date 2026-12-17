@@ -24,6 +24,7 @@ class HostRepository(private val context: Context) {
         private val KEY_AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect_v1")
         private val KEY_AUTO_HW_COMP = booleanPreferencesKey("auto_hw_comp_v1")
         private val KEY_STREAM_MODE = stringPreferencesKey("stream_mode_v1")
+        private val KEY_SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag_v1")
     }
 
     val recentHosts: Flow<List<HostEndpoint>> = context.dataStore.data.map { prefs ->
@@ -43,6 +44,8 @@ class HostRepository(private val context: Context) {
             else -> StreamMode.SYNCED_NATIVE
         }
     }
+
+    val skippedUpdateTag: Flow<String?> = context.dataStore.data.map { it[KEY_SKIPPED_UPDATE_TAG] }
 
     val deviceOffsets: Flow<Map<String, Int>> = context.dataStore.data.map { prefs ->
         val raw = prefs[KEY_DEVICE_OFFSETS] ?: return@map emptyMap()
@@ -102,5 +105,12 @@ class HostRepository(private val context: Context) {
 
     suspend fun setStreamMode(mode: StreamMode) {
         context.dataStore.edit { it[KEY_STREAM_MODE] = mode.name }
+    }
+
+    suspend fun setSkippedUpdateTag(tag: String?) {
+        context.dataStore.edit { prefs ->
+            if (tag.isNullOrBlank()) prefs.remove(KEY_SKIPPED_UPDATE_TAG)
+            else prefs[KEY_SKIPPED_UPDATE_TAG] = tag
+        }
     }
 }

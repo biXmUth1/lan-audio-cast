@@ -32,9 +32,11 @@ struct PublicStatusDTO: Codable {
     let sample_rate: Int
     let channels: Int
     let sync_delay_ms: Int
+    let auto_sync_delay: Bool?
     let master_delay_ms: Int
     let mp3_available: Bool
     let client_count: Int
+    let kicked: Bool?
 }
 
 enum OutputRouteKind: String {
@@ -86,8 +88,10 @@ struct SyncTelemetry: Equatable {
     var pllRate: Float = 1.0
     var underruns: Int = 0
     var audioRms: Float = 0
-    var syncDelayMs: Int = 280
+    var syncDelayMs: Int = 80
     var mp3Available: Bool = true
+    var udpActive: Bool = false
+    var autoSyncDelay: Bool = true
 }
 
 struct DecodedAudioFrame {

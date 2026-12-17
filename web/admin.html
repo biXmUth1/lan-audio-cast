@@ -1095,9 +1095,21 @@
       </label>
     </div>
 
+    <div class="setting-row" style="margin-top:10px;">
+      <div>
+        <strong>Auto fleet sync (0 ms multi-phone)</strong>
+        <small id="autoSyncDesc">Dynamically matches buffer to your slowest phone/Bluetooth HAL so every device hits the air together.</small>
+      </div>
+      <label class="squash-switch">
+        <input id="autoSyncToggle" type="checkbox" checked />
+        <span class="squash-track"></span>
+        <span class="squash-thumb"></span>
+      </label>
+    </div>
+
     <div class="field">
       <label for="syncDelaySlider" style="display:flex;justify-content:space-between;">
-        <span>Sync buffer (latency vs Wi-Fi jitter)</span>
+        <span>Sync buffer floor / manual target</span>
         <span id="syncDelayLabel" class="mono-val" style="color:var(--ink);">80 ms</span>
       </label>
       <div class="fader-shell" id="syncFaderShell">
@@ -1197,6 +1209,8 @@
       const syncFill = document.getElementById("syncFill");
       const syncThumb = document.getElementById("syncThumb");
       const syncDelayLabel = document.getElementById("syncDelayLabel");
+      const autoSyncToggle = document.getElementById("autoSyncToggle");
+      const autoSyncDesc = document.getElementById("autoSyncDesc");
 
       const qrBox = document.getElementById("qrBox");
       const listenerUrlEl = document.getElementById("listenerUrl");
@@ -1370,7 +1384,8 @@
         current_delay_ms: 0,
         tape_rate: 1.0,
         glide_speed: "classic",
-        sync_delay_ms: 280,
+        sync_delay_ms: 80,
+        auto_sync_delay: true,
         close_to_tray: true,
       };
       let currentClients = [];
@@ -1509,10 +1524,18 @@
           updateRateBadge(liveTapeRate, animCurrentDelayMs, targetDelayMs);
         }
 
+        if (typeof status.auto_sync_delay === "boolean") {
+          autoSyncToggle.checked = status.auto_sync_delay;
+          autoSyncDesc.textContent = status.auto_sync_delay
+            ? `Auto fleet active (${status.sync_delay_ms || 80} ms target across connected phones).`
+            : "Manual fixed target — slow/Bluetooth phones may clamp independently.";
+        }
         if (typeof status.sync_delay_ms === "number") {
           syncDelaySlider.value = String(status.sync_delay_ms);
           syncBufferVisual();
-          syncDelayLabel.textContent = `${status.sync_delay_ms} ms`;
+          syncDelayLabel.textContent = status.auto_sync_delay
+            ? `Auto · ${status.sync_delay_ms} ms`
+            : `${status.sync_delay_ms} ms`;
         }
 
         if (status.live && status.active_device_name) {
@@ -1705,19 +1728,20 @@
       gainResetBtn.addEventListener("click", () => sendGain(1.0, false));
       masterMuteBtn.addEventListener("click", () => sendGain(null, !currentStatus.muted));
 
-      // Advanced Sync Delay
+      // Advanced Sync Delay & Auto Fleet Sync Coordinator
       let syncDebounce = null;
       function pushSyncDelay(ms, immediate = false) {
         const clamped = Math.max(25, Math.min(800, Math.round(ms)));
         syncDelaySlider.value = String(clamped);
         syncBufferVisual();
+        autoSyncToggle.checked = false;
         syncDelayLabel.textContent = `${clamped} ms`;
         clearTimeout(syncDebounce);
         const send = () => {
           apiFetch("/api/admin/sync-delay", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sync_delay_ms: clamped }),
+            body: JSON.stringify({ sync_delay_ms: clamped, auto_sync_delay: false }),
           })
             .then((r) => r.json())
             .then(applyStatus)
@@ -1726,6 +1750,17 @@
         if (immediate) send();
         else syncDebounce = setTimeout(send, 50);
       }
+      autoSyncToggle.addEventListener("change", () => {
+        const auto = autoSyncToggle.checked;
+        apiFetch("/api/admin/sync-delay", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_sync_delay: auto }),
+        })
+          .then((r) => r.json())
+          .then(applyStatus)
+          .catch(() => {});
+      });
       syncDelaySlider.addEventListener("input", () => pushSyncDelay(parseInt(syncDelaySlider.value, 10)));
       document.querySelectorAll("[data-sync-preset]").forEach((btn) => {
         btn.addEventListener("click", () => pushSyncDelay(parseInt(btn.getAttribute("data-sync-preset"), 10), true));

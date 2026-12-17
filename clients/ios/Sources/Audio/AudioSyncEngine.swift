@@ -17,20 +17,23 @@ final class AudioSyncEngine {
     private var writeFrameTotal: Int64 = 0
     private var readPosFrames: Double = 0
     private var lastSeq: UInt32?
+    private var lastSourceWasUdp: Bool?
     private var hasAudio: Bool = false
     private var syncedStarted: Bool = false
     private var writeEndCaptureMs: Double = 0
     private var fadeInRemaining: Int = 0
     private let fadeInTotal: Int = 144 // 3ms at 48kHz
 
+    private var cachedHwLatencyMs: Double = 32.0
     private var smoothedErrorMs: Double = 0
+    private var integralErrTerm: Double = 0
     private var currentPllRate: Double = 1.0
     private var lastErrorMs: Float?
     private var underrunCount: Int = 0
     private var latestRms: Float = 0
 
     // Controls
-    var syncDelayMs: Int = 280
+    var syncDelayMs: Int = 80
     var manualOffsetMs: Int = 0
     var autoHwComp: Bool = true
     var gain: Float = 1.0
@@ -92,11 +95,13 @@ final class AudioSyncEngine {
         writeFrameTotal = 0
         readPosFrames = 0
         lastSeq = nil
+        lastSourceWasUdp = nil
         hasAudio = false
         syncedStarted = false
         writeEndCaptureMs = 0
         fadeInRemaining = 0
         smoothedErrorMs = 0
+        integralErrTerm = 0
         currentPllRate = 1.0
         lastErrorMs = nil
         underrunCount = 0
@@ -107,18 +112,33 @@ final class AudioSyncEngine {
         bufferLock.lock()
         syncedStarted = false
         smoothedErrorMs = 0
+        integralErrTerm = 0
         currentPllRate = 1.0
         bufferLock.unlock()
     }
 
-    func pushFrame(_ frame: DecodedAudioFrame) {
+    func refreshCachedHwLatency() {
+        let session = AVAudioSession.sharedInstance()
+        let lat = (session.outputLatency + session.ioBufferDuration) * 1000.0
+        bufferLock.lock()
+        cachedHwLatencyMs = lat
+        bufferLock.unlock()
+    }
+
+    func pushFrame(_ frame: DecodedAudioFrame, fromUdp: Bool = false) {
         bufferLock.lock()
         defer { bufferLock.unlock() }
 
         let captureTsMs = Double(frame.captureTsUs) / 1000.0
+        if let wasUdp = lastSourceWasUdp, wasUdp != fromUdp {
+            lastSeq = nil
+        }
+        lastSourceWasUdp = fromUdp
+
         if let prev = lastSeq {
             let delta = frame.seq &- prev
             if delta == 0 { return }
+            if delta > 0x8000_0000 { return }
             if delta > 1 && delta <= 25 {
                 let missing = Int(delta - 1) * frame.stereoFrames
                 for _ in 0..<missing {
@@ -132,6 +152,7 @@ final class AudioSyncEngine {
                 readPosFrames = 0
                 syncedStarted = false
                 smoothedErrorMs = 0
+                integralErrTerm = 0
                 currentPllRate = 1.0
             }
         }
@@ -157,6 +178,7 @@ final class AudioSyncEngine {
         try session.setPreferredSampleRate(Self.sampleRate)
         try session.setPreferredIOBufferDuration(0.005) // 5ms low-latency CoreAudio buffer
         try session.setActive(true)
+        refreshCachedHwLatency()
 
         let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 2)!
         let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
@@ -200,13 +222,13 @@ final class AudioSyncEngine {
 
     private func renderBlock(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
         let nowMs = CACurrentMediaTime() * 1000.0
-        let session = AVAudioSession.sharedInstance()
-        let hwLatencyMs = (session.outputLatency + session.ioBufferDuration) * 1000.0
-        let speakerOutputTimeMs = nowMs + (autoHwComp ? hwLatencyMs : 0.0)
         let clk = clockSync.snapshot()
 
         bufferLock.lock()
         defer { bufferLock.unlock() }
+
+        let hwLatencyMs = cachedHwLatencyMs
+        let speakerOutputTimeMs = nowMs + (autoHwComp ? hwLatencyMs : 0.0)
 
         guard hasAudio, clk.locked, writeFrameTotal > 0 else {
             for i in 0..<frames {
@@ -241,17 +263,16 @@ final class AudioSyncEngine {
             readPosFrames = min(max(idealReadPos, oldest), minLatencyPos)
             syncedStarted = true
             smoothedErrorMs = 0
+            integralErrTerm = 0
             currentPllRate = 1.0
             fadeInRemaining = fadeInTotal
             lastErrorMs = 0
         } else {
-            smoothedErrorMs = smoothedErrorMs * 0.80 + rawErrorMs * 0.20
+            let dtSec = Double(frames) / Self.sampleRate
+            smoothedErrorMs = smoothedErrorMs * 0.78 + rawErrorMs * 0.22
             lastErrorMs = Float(smoothedErrorMs)
-            if abs(smoothedErrorMs) > 1.0 {
-                currentPllRate = min(1.020, max(0.980, 1.0 + smoothedErrorMs * 0.0010))
-            } else {
-                currentPllRate = 1.0
-            }
+            integralErrTerm = min(0.004, max(-0.004, integralErrTerm + smoothedErrorMs * 0.00055 * dtSec))
+            currentPllRate = min(1.015, max(0.985, 1.0 + smoothedErrorMs * 0.0012 + integralErrTerm))
         }
 
         var pos = readPosFrames
@@ -259,20 +280,23 @@ final class AudioSyncEngine {
         let g = min(max(gain, 0), 1.5)
 
         for i in 0..<frames {
-            let idx0 = Int64(floor(pos))
-            if idx0 + 1 >= writeFrameTotal {
+            let idx1 = Int64(floor(pos))
+            if idx1 + 2 >= writeFrameTotal {
                 left[i] = 0
                 right[i] = 0
                 underrunCount += 1
                 syncedStarted = false
                 continue
             }
-            let frac = Float(pos - Double(idx0))
+            let t = Float(pos - Double(idx1))
+            let idx0 = max(Int64(0), idx1 - 1)
             let r0 = Int(idx0 & Int64(Self.ringMask)) * 2
-            let r1 = Int((idx0 + 1) & Int64(Self.ringMask)) * 2
+            let r1 = Int(idx1 & Int64(Self.ringMask)) * 2
+            let r2 = Int((idx1 + 1) & Int64(Self.ringMask)) * 2
+            let r3 = Int((idx1 + 2) & Int64(Self.ringMask)) * 2
 
-            var l = ring[r0] + (ring[r1] - ring[r0]) * frac
-            var r = ring[r0 + 1] + (ring[r1 + 1] - ring[r0 + 1]) * frac
+            var l = hermite4(ring[r0], ring[r1], ring[r2], ring[r3], t)
+            var r = hermite4(ring[r0 + 1], ring[r1 + 1], ring[r2 + 1], ring[r3 + 1], t)
 
             if fadeInRemaining > 0 {
                 let env = Float(fadeInTotal - fadeInRemaining + 1) / Float(fadeInTotal)
@@ -293,10 +317,19 @@ final class AudioSyncEngine {
         latestRms = Float(sqrt(sumSq / Double(max(1, frames))))
     }
 
+    @inline(__always)
+    private func hermite4(_ y0: Float, _ y1: Float, _ y2: Float, _ y3: Float, _ t: Float) -> Float {
+        let c1 = 0.5 * (y2 - y0)
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+        return ((c3 * t + c2) * t + c1) * t + y1
+    }
+
     private func emitStats() {
         let session = AVAudioSession.sharedInstance()
         let hwLat = Float((session.outputLatency + session.ioBufferDuration) * 1000.0)
         bufferLock.lock()
+        cachedHwLatencyMs = Double(hwLat)
         let err = lastErrorMs
         let rate = Float(currentPllRate)
         let under = underrunCount
@@ -313,6 +346,7 @@ final class AudioSyncEngine {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.refreshCachedHwLatency()
             self.requestResync()
             self.onRouteChanged?(self.currentRouteInfo())
         }

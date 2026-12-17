@@ -64,6 +64,7 @@ import com.lanaudiocast.ui.components.QrScannerSheetContent
 import com.lanaudiocast.ui.components.SearchExpandBar
 import com.lanaudiocast.ui.theme.ObsidianColors
 import com.lanaudiocast.ui.theme.TelemetryMonoStyle
+import com.lanaudiocast.update.UpdateUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -73,9 +74,12 @@ fun DiscoverScreen(
     discoveredHosts: List<HostEndpoint>,
     recentHosts: List<HostEndpoint>,
     isScanning: Boolean,
+    currentVersion: String,
+    updateState: UpdateUiState,
     onRefreshScan: () -> Unit,
     onSelectHost: (HostEndpoint) -> Unit,
     onForgetHost: (String) -> Unit,
+    onOpenUpdates: () -> Unit,
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
     var manualQuery by remember { mutableStateOf("") }
@@ -135,6 +139,24 @@ fun DiscoverScreen(
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.3).sp,
+                    )
+                }
+            }
+
+            if (updateState is UpdateUiState.Available && !searchExpanded) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ObsidianColors.SignalGlow)
+                        .border(1.dp, ObsidianColors.Signal, CircleShape)
+                        .clickable(onClick = onOpenUpdates)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = "Update ${updateState.release.tagName}",
+                        color = ObsidianColors.Signal,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
@@ -271,6 +293,47 @@ fun DiscoverScreen(
                         host = host,
                         onClick = { onSelectHost(host) },
                         onForget = { onForgetHost(host.addressKey) },
+                    )
+                }
+            }
+
+            item(key = "app_update_footer") {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ObsidianColors.Plate)
+                        .border(1.dp, ObsidianColors.Hairline, RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenUpdates)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        Text(
+                            text = "LAN Audio Cast v$currentVersion",
+                            color = ObsidianColors.Ink,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val sub = when (updateState) {
+                            is UpdateUiState.Available -> "New release ${updateState.release.tagName} ready"
+                            is UpdateUiState.Checking -> "Checking GitHub Releases…"
+                            is UpdateUiState.UpToDate -> "Up to date · Tap to recheck"
+                            else -> "Tap to check for app updates"
+                        }
+                        Text(
+                            text = sub,
+                            color = if (updateState is UpdateUiState.Available) ObsidianColors.Signal else ObsidianColors.InkMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Text(
+                        text = if (updateState is UpdateUiState.Available) "Update" else "Check",
+                        color = ObsidianColors.Signal,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }

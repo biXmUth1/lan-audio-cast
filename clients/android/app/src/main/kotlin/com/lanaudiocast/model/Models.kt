@@ -39,10 +39,12 @@ data class PublicStatusDto(
     val live: Boolean = false,
     @SerialName("sample_rate") val sampleRate: Int = 48_000,
     val channels: Int = 2,
-    @SerialName("sync_delay_ms") val syncDelayMs: Int = 280,
+    @SerialName("sync_delay_ms") val syncDelayMs: Int = 80,
+    @SerialName("auto_sync_delay") val autoSyncDelay: Boolean = true,
     @SerialName("master_delay_ms") val masterDelayMs: Int = 0,
     @SerialName("mp3_available") val mp3Available: Boolean = false,
     @SerialName("client_count") val clientCount: Int = 0,
+    val kicked: Boolean = false,
 )
 
 enum class OutputRouteType(val protocolKey: String, val label: String, val baselineLatencyMs: Float) {
@@ -88,6 +90,10 @@ data class SyncTelemetry(
     val audioRms: Float = 0f,
     val syncDelayMs: Int = 80,
     val mp3Available: Boolean = true,
+    val udpActive: Boolean = false,
+    val autoSyncDelay: Boolean = true,
+    val calibrating: Boolean = false,
+    val calibrationStatus: String? = null,
 )
 
 data class DecodedAudioFrame(

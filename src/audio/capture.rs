@@ -18,6 +18,7 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows_core::{HSTRING, PCWSTR};
 
+use super::chirp::ChirpScheduleEvent;
 use super::delay::TapeDelayLine;
 use super::devices::{
     create_enumerator, get_default_render_device_id, get_device_name, ComGuard,
@@ -77,7 +78,8 @@ enum NativeFormat {
     Float32 { sample_rate: u32, channels: u16 },
 }
 
-pub fn start_capture<F, V, D, E>(
+#[allow(clippy::too_many_arguments)]
+pub fn start_capture<F, V, D, E, C>(
     mode: CaptureMode,
     controls: SharedAudioControls,
     seq_counter: Arc<AtomicU32>,
@@ -85,12 +87,14 @@ pub fn start_capture<F, V, D, E>(
     mut on_viz: V,
     mut on_device_changed: D,
     mut on_ended: E,
+    mut on_chirp: C,
 ) -> Result<CaptureHandle>
 where
     F: FnMut(PcmChunk) + Send + 'static,
     V: FnMut(AudioVizFrame) + Send + 'static,
     D: FnMut(String, String) + Send + 'static,
     E: FnMut() + Send + 'static,
+    C: FnMut(ChirpScheduleEvent) + Send + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
@@ -122,6 +126,7 @@ where
                         &mut on_chunk,
                         &mut on_viz,
                         &mut on_device_changed,
+                        &mut on_chirp,
                     );
                     if !stop_flag_was_requested(&thread_stop) {
                         on_ended();
@@ -330,7 +335,8 @@ unsafe fn parse_wave_format(ptr: *const WAVEFORMATEX) -> Result<NativeFormat> {
     }
 }
 
-fn capture_loop<F, V, D>(
+#[allow(clippy::too_many_arguments)]
+fn capture_loop<F, V, D, C>(
     mode: CaptureMode,
     initial: ActiveWasapi,
     controls: SharedAudioControls,
@@ -339,10 +345,12 @@ fn capture_loop<F, V, D>(
     on_chunk: &mut F,
     on_viz: &mut V,
     on_device_changed: &mut D,
+    on_chirp: &mut C,
 ) where
     F: FnMut(PcmChunk),
     V: FnMut(AudioVizFrame),
     D: FnMut(String, String),
+    C: FnMut(ChirpScheduleEvent),
 {
     let mut active: Option<ActiveWasapi> = Some(initial);
     let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 6);
@@ -468,15 +476,23 @@ fn capture_loop<F, V, D>(
             let muted = controls.is_muted();
             let levels = apply_gain_and_measure(&mut frame_samples, gain, muted);
 
+            let now_us = now
+                .saturating_duration_since(server_epoch())
+                .as_micros() as i64;
+            let capture_ts_us = (now_us - queued_age_us as i64).max(0);
+
+            if let Some(chirp_ev) = controls
+                .chirp
+                .mix_into_chunk(&mut frame_samples, capture_ts_us)
+            {
+                on_chirp(chirp_ev);
+            }
+
             let mut buf = BytesMut::with_capacity(SAMPLES_PER_CHUNK * 2);
             for &sample in &frame_samples {
                 buf.put_i16_le(sample);
             }
 
-            let now_us = now
-                .saturating_duration_since(server_epoch())
-                .as_micros() as i64;
-            let capture_ts_us = (now_us - queued_age_us as i64).max(0);
             let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
 
             on_chunk(PcmChunk {
@@ -714,7 +730,7 @@ pub fn apply_gain_and_measure(samples: &mut [i16], gain: f32, muted: bool) -> Au
     let mut peak_r = 0.0f32;
 
     let frames = samples.len() / 2;
-    for chunk in samples.chunks_exact_mut(2) {
+    for chunk in samples.as_chunks_mut::<2>().0 {
         let l = (chunk[0] as f32 / 32768.0) * gain;
         let r = (chunk[1] as f32 / 32768.0) * gain;
 

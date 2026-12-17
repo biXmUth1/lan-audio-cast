@@ -28,7 +28,9 @@ import com.lanaudiocast.model.HostEndpoint
 import com.lanaudiocast.model.PlaybackPhase
 import com.lanaudiocast.model.StreamMode
 import com.lanaudiocast.model.SyncTelemetry
+import com.lanaudiocast.net.AudioUdpClient
 import com.lanaudiocast.net.AudioWebSocketClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +43,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.pow
@@ -146,6 +150,21 @@ object AudioCastController {
         _state.update { it.copy(autoReconnect = enabled) }
     }
 
+    fun startAcousticCalibration(onCalibrated: (Int) -> Unit) {
+        val svc = activeService
+        if (svc == null) {
+            _state.update {
+                it.copy(telemetry = it.telemetry.copy(calibrationStatus = "Connect to a live host first"))
+            }
+            return
+        }
+        svc.startAcousticCalibration(onCalibrated)
+    }
+
+    fun clearCalibrationMessage() {
+        _state.update { it.copy(telemetry = it.telemetry.copy(calibrationStatus = null)) }
+    }
+
     fun setStreamMode(context: Context, mode: StreamMode) {
         val prev = _state.value
         if (prev.mode == mode) return
@@ -181,6 +200,7 @@ class AudioCastService : Service() {
 
     private var audioPlayer: LowLatencyAudioPlayer? = null
     private var wsClient: AudioWebSocketClient? = null
+    private var udpClient: AudioUdpClient? = null
     private var mp3Player: MediaPlayer? = null
     private var routeMonitor: HardwareRouteMonitor? = null
     private var mediaSession: MediaSessionCompat? = null
@@ -191,10 +211,13 @@ class AudioCastService : Service() {
     private var reconnectJob: Job? = null
     private var connectJob: Job? = null
     private var watchdogJob: Job? = null
+    private var calibrationJob: Job? = null
+    private var pendingChirpDeferred: CompletableDeferred<ChirpScheduleDto>? = null
     private val lastPcmFrameMs = AtomicLong(0L)
     private var reconnectAttempt = 0
     private var wantsPlayback = false
     private var activeHost: HostEndpoint? = null
+    private val calibrator = AcousticCalibrator()
 
     override fun onCreate() {
         super.onCreate()
@@ -254,21 +277,29 @@ class AudioCastService : Service() {
         super.onDestroy()
     }
 
-    private fun startPlaybackInternal(host: HostEndpoint) {
+    private fun startPlaybackInternal(host: HostEndpoint, isRetry: Boolean = false) {
         stopTransportsOnly()
         activeHost = host
         wantsPlayback = true
-        reconnectAttempt = 0
+        if (!isRetry) {
+            reconnectAttempt = 0
+        }
         acquireLocks()
         requestAudioFocus()
 
-        connectJob = scope.launch(Dispatchers.IO) {
+        connectJob = scope.launch {
             val probeClient = ensureWsClient()
-            val status = probeClient.fetchHostStatus(host)
+            val status = withContext(Dispatchers.IO) {
+                probeClient.fetchHostStatus(host, checkKick = isRetry)
+            }
             if (!wantsPlayback) return@launch
 
             if (status == null) {
                 scheduleReconnect("Cannot reach ${host.hostName}")
+                return@launch
+            }
+            if (status.kicked) {
+                handleKickedByHost("Disconnected by host")
                 return@launch
             }
 
@@ -276,6 +307,7 @@ class AudioCastService : Service() {
                 it.copy(
                     telemetry = it.telemetry.copy(
                         syncDelayMs = status.syncDelayMs,
+                        autoSyncDelay = status.autoSyncDelay,
                         mp3Available = status.mp3Available,
                     )
                 )
@@ -288,7 +320,7 @@ class AudioCastService : Service() {
 
             val currentMode = AudioCastController.state.value.mode
             if (currentMode == StreamMode.MP3_FALLBACK && status.mp3Available) {
-                startMp3Transport(host)
+                startMp3Transport(host, isManual = !isRetry)
             } else {
                 startSyncedNativeTransport(host, status.syncDelayMs)
             }
@@ -378,53 +410,76 @@ class AudioCastService : Service() {
         }
     }
 
-    private fun startMp3Transport(host: HostEndpoint) {
-        scope.launch(Dispatchers.Main) {
-            AudioCastController.updateState {
-                it.copy(
-                    phase = PlaybackPhase.CONNECTING,
-                    statusMessage = "Opening MP3 radio stream…",
-                )
-            }
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setOnPreparedListener { player ->
-                    if (!wantsPlayback) return@setOnPreparedListener
-                    reconnectAttempt = 0
-                    val st = AudioCastController.state.value
-                    val vol = if (st.muted) 0f else st.volume
-                    player.setVolume(vol, vol)
-                    player.start()
-                    AudioCastController.updateState {
-                        it.copy(
-                            phase = PlaybackPhase.LIVE,
-                            statusMessage = "Live MP3 radio (unsynced fallback)",
-                        )
-                    }
-                    updateNotification("MP3 Radio · ${host.hostName}")
-                    updateMediaSessionState(isPlaying = true, hostName = host.hostName)
-                }
-                setOnErrorListener { _, _, _ ->
-                    scheduleReconnect("MP3 stream interrupted")
-                    true
-                }
-                setOnCompletionListener {
-                    scheduleReconnect("MP3 stream ended")
-                }
-                runCatching {
-                    setDataSource("${host.mp3StreamUrl}?t=${System.currentTimeMillis()}")
-                    prepareAsync()
-                }.onFailure {
-                    scheduleReconnect("Could not open MP3 stream")
-                }
-            }
-            mp3Player = mp
+    private fun startMp3Transport(host: HostEndpoint, isManual: Boolean = false) {
+        AudioCastController.updateState {
+            it.copy(
+                phase = PlaybackPhase.CONNECTING,
+                statusMessage = "Opening MP3 radio stream…",
+            )
         }
+        val mp = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            setOnPreparedListener { player ->
+                if (!wantsPlayback) return@setOnPreparedListener
+                reconnectAttempt = 0
+                val st = AudioCastController.state.value
+                val vol = if (st.muted) 0f else st.volume
+                player.setVolume(vol, vol)
+                player.start()
+                AudioCastController.updateState {
+                    it.copy(
+                        phase = PlaybackPhase.LIVE,
+                        statusMessage = "Live MP3 radio (unsynced fallback)",
+                    )
+                }
+                updateNotification("MP3 Radio · ${host.hostName}")
+                updateMediaSessionState(isPlaying = true, hostName = host.hostName)
+            }
+            setOnErrorListener { _, _, _ ->
+                scheduleReconnect("MP3 stream interrupted")
+                true
+            }
+            setOnCompletionListener {
+                scheduleReconnect("MP3 stream ended")
+            }
+            runCatching {
+                val manualSuffix = if (isManual) "&manual=1" else ""
+                setDataSource("${host.mp3StreamUrl}?t=${System.currentTimeMillis()}$manualSuffix")
+                prepareAsync()
+            }.onFailure {
+                scheduleReconnect("Could not open MP3 stream")
+            }
+        }
+        mp3Player = mp
+    }
+
+    private fun ensureUdpClient(): AudioUdpClient {
+        udpClient?.let { return it }
+        return AudioUdpClient(
+            onAudioFrame = { frame ->
+                lastPcmFrameMs.set(System.currentTimeMillis())
+                ringBuffer.pushChunk(
+                    seq = frame.seq,
+                    captureTsUs = frame.captureTsUs,
+                    pcmStereo = frame.pcmSamples,
+                    stereoFrames = frame.stereoFrames,
+                    fromUdp = true,
+                )
+            },
+            onUdpActive = { active ->
+                AudioCastController.updateState {
+                    it.copy(telemetry = it.telemetry.copy(udpActive = active))
+                }
+            },
+            onFallbackToWs = {
+                wsClient?.sendUdpFallback()
+            },
+        ).also { udpClient = it }
     }
 
     private fun ensureWsClient(): AudioWebSocketClient {
@@ -438,12 +493,24 @@ class AudioCastService : Service() {
                     captureTsUs = frame.captureTsUs,
                     pcmStereo = frame.pcmSamples,
                     stereoFrames = frame.stereoFrames,
+                    fromUdp = false,
                 )
             },
-            onSyncConfig = { delayMs ->
-                audioPlayer?.setSyncDelayMs(delayMs)
+            onSyncConfig = { cfg ->
+                audioPlayer?.setSyncDelayMs(cfg.syncDelayMs)
                 AudioCastController.updateState {
-                    it.copy(telemetry = it.telemetry.copy(syncDelayMs = delayMs))
+                    it.copy(
+                        telemetry = it.telemetry.copy(
+                            syncDelayMs = cfg.syncDelayMs,
+                            autoSyncDelay = cfg.autoSyncDelay,
+                        )
+                    )
+                }
+                val udpPort = cfg.udpAudioPort
+                val udpToken = cfg.udpToken
+                val hostIp = activeHost?.ip
+                if (udpPort != null && !udpToken.isNullOrBlank() && !hostIp.isNullOrBlank() && wantsPlayback) {
+                    ensureUdpClient().start(hostIp, udpPort, udpToken, scope)
                 }
             },
             onClockUpdated = { clk ->
@@ -462,33 +529,106 @@ class AudioCastService : Service() {
                     )
                 }
             },
+            onChirpSchedule = { sched ->
+                pendingChirpDeferred?.complete(sched)
+            },
+            onChirpBusy = {
+                pendingChirpDeferred?.cancel()
+            },
             onConnected = {
-                reconnectAttempt = 0
+                scope.launch { reconnectAttempt = 0 }
             },
             onKicked = { reason ->
-                scope.launch(Dispatchers.Main.immediate) {
-                    stopPlaybackInternal()
-                    AudioCastController.updateState {
-                        it.copy(
-                            phase = PlaybackPhase.IDLE,
-                            statusMessage = "$reason — tap Listen to reconnect",
-                            telemetry = it.telemetry.copy(
-                                clockLocked = false,
-                                lockSamples = 0,
-                                syncErrorMs = null,
-                                audioRms = 0f,
-                            ),
-                        )
-                    }
-                    stopSelf()
-                }
+                scope.launch { handleKickedByHost(reason) }
             },
             onDisconnected = { reason ->
-                if (wantsPlayback) {
-                    scheduleReconnect(reason)
+                scope.launch {
+                    if (wantsPlayback) {
+                        scheduleReconnect(reason)
+                    }
                 }
             },
         ).also { wsClient = it }
+    }
+
+    private fun handleKickedByHost(reason: String) {
+        stopPlaybackInternal()
+        AudioCastController.updateState {
+            it.copy(
+                phase = PlaybackPhase.IDLE,
+                statusMessage = "$reason — tap Listen to reconnect",
+                telemetry = it.telemetry.copy(
+                    clockLocked = false,
+                    lockSamples = 0,
+                    syncErrorMs = null,
+                    audioRms = 0f,
+                    udpActive = false,
+                ),
+            )
+        }
+        stopSelf()
+    }
+
+    internal fun startAcousticCalibration(onCalibrated: (Int) -> Unit) {
+        val st = AudioCastController.state.value
+        if (st.phase != PlaybackPhase.LIVE || st.mode != StreamMode.SYNCED_NATIVE || !st.telemetry.clockLocked) {
+            AudioCastController.updateState {
+                it.copy(telemetry = it.telemetry.copy(calibrationStatus = "Wait for Live lock before calibrating"))
+            }
+            return
+        }
+        if (calibrationJob?.isActive == true) return
+        calibrationJob = scope.launch {
+            AudioCastController.updateState {
+                it.copy(
+                    telemetry = it.telemetry.copy(
+                        calibrating = true,
+                        calibrationStatus = "Playing 3 crisp chirps near phone mic…",
+                    )
+                )
+            }
+            val result = calibrator.captureAndCalibrate(
+                scheduleProvider = {
+                    val def = CompletableDeferred<ChirpScheduleDto>()
+                    pendingChirpDeferred = def
+                    if (wsClient?.sendRequestAcousticChirp() != true) {
+                        pendingChirpDeferred = null
+                        return@captureAndCalibrate null
+                    }
+                    withTimeoutOrNull(2_000L) { def.await() }.also {
+                        pendingChirpDeferred = null
+                    }
+                },
+                clockSync = clockSync,
+                syncDelayMs = AudioCastController.state.value.telemetry.syncDelayMs,
+                currentManualOffsetMs = AudioCastController.state.value.manualOffsetMs,
+            )
+            result.fold(
+                onSuccess = { newOffsetMs ->
+                    AudioCastController.setManualOffsetMs(newOffsetMs)
+                    onCalibrated(newOffsetMs)
+                    val sign = if (newOffsetMs > 0) "+" else ""
+                    AudioCastController.updateState {
+                        it.copy(
+                            telemetry = it.telemetry.copy(
+                                calibrating = false,
+                                calibrationStatus = "Calibrated to $sign$newOffsetMs ms for ${it.route.name}",
+                            )
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    AudioCastController.updateState {
+                        it.copy(
+                            telemetry = it.telemetry.copy(
+                                calibrating = false,
+                                calibrationStatus = err.message ?: "Calibration failed",
+                            )
+                        )
+                    }
+                },
+            )
+        }
     }
 
     private fun scheduleReconnect(reason: String) {
@@ -525,7 +665,7 @@ class AudioCastService : Service() {
             delay(delayMs)
             val host = activeHost
             if (wantsPlayback && host != null) {
-                startPlaybackInternal(host)
+                startPlaybackInternal(host, isRetry = true)
             }
         }
     }
@@ -535,6 +675,8 @@ class AudioCastService : Service() {
         connectJob?.cancel()
         reconnectJob?.cancel()
         watchdogJob?.cancel()
+        calibrationJob?.cancel()
+        pendingChirpDeferred?.cancel()
         stopTransportsOnly()
         abandonAudioFocus()
         releaseLocks()
@@ -546,6 +688,7 @@ class AudioCastService : Service() {
         connectJob?.cancel()
         reconnectJob?.cancel()
         watchdogJob?.cancel()
+        udpClient?.stop()
         wsClient?.disconnect()
         audioPlayer?.stop()
         audioPlayer = null

@@ -419,7 +419,7 @@
         </div>
         <div>
           <div class="metric-label">Sync buffer</div>
-          <div id="delayVal" class="metric-value">280 ms</div>
+          <div id="delayVal" class="metric-value">80 ms</div>
         </div>
       </div>
     </section>
@@ -515,8 +515,9 @@
       let volume = 1.0;
       let manualOffsetMs = parseInt(localStorage.getItem("lac_manual_offset") || "0", 10);
       if (!Number.isFinite(manualOffsetMs)) manualOffsetMs = 0;
-      let syncDelayMs = 280;
+      let syncDelayMs = 80;
       let mp3Available = true;
+      let mp3ManualPlay = false;
 
       // Synced WebSocket + Web Audio PLL state (intact core engine)
       let ws = null;
@@ -542,6 +543,7 @@
       let nextPlayTime = 0;
       let lastSeq = null;
       let smoothedErrorMs = 0;
+      let integralErr = 0;
       let lastReportedErrorMs = null;
 
       // Visual state for Liquid Sync Orb
@@ -661,6 +663,7 @@
         syncedStarted = false;
         nextPlayTime = 0;
         smoothedErrorMs = 0;
+        integralErr = 0;
         liveAudioRms = 0;
       }
 
@@ -702,7 +705,7 @@
         reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
         setBadge("wait", "Reconnecting", `${reason} — retrying in ${(delayMs / 1000).toFixed(1)}s…`);
         reconnectTimer = setTimeout(() => {
-          if (wantsPlay) startActiveTransport();
+          if (wantsPlay) startActiveTransport(true);
         }, delayMs);
       }
 
@@ -721,9 +724,10 @@
         }
       }
 
-      async function checkHostStatus() {
+      async function checkHostStatus(checkKick = false) {
         try {
-          const res = await fetch("/api/status", { cache: "no-store" });
+          const url = checkKick ? "/api/status?check_kick=1" : "/api/status";
+          const res = await fetch(url, { cache: "no-store" });
           if (!res.ok) return null;
           const data = await res.json();
           mp3Available = !!data.mp3_available;
@@ -739,21 +743,28 @@
         }
       }
 
-      async function startActiveTransport() {
+      async function startActiveTransport(isRetry = false) {
         clearTimers();
-        const status = await checkHostStatus();
+        const status = await checkHostStatus(isRetry && mode === "pocket");
         if (!wantsPlay) return;
 
         if (!status) { scheduleReconnect("Cannot reach laptop"); return; }
+        if (status.kicked) {
+          wantsPlay = false;
+          stopTransports();
+          setBadge("", "Disconnected", "Disconnected by host — tap Listen to reconnect");
+          return;
+        }
         if (!status.live) { scheduleReconnect("Host is paused"); return; }
 
-        if (mode === "pocket") startPocketMode();
+        if (mode === "pocket") startPocketMode(!isRetry);
         else startSyncedMode();
       }
 
-      function startPocketMode() {
+      function startPocketMode(isManual) {
         setBadge("wait", "Connecting", "Opening MP3 radio stream…");
-        pocketAudio.src = `/stream.mp3?t=${Date.now()}`;
+        const manualQ = isManual ? "&manual=1" : "";
+        pocketAudio.src = `/stream.mp3?t=${Date.now()}${manualQ}`;
         applyVolume();
         setupMediaSession();
 
@@ -894,11 +905,12 @@
         ws = socket;
 
         let burstCount = 0;
+        let telemetryTicks = 0;
         const sendPing = () => {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
           try { socket.send(JSON.stringify({ type: "sync_ping", t1: performance.now() })); } catch (_) {}
           burstCount++;
-          const nextMs = burstCount < 8 ? 100 : 1500;
+          const nextMs = burstCount < 12 ? 60 : 1000;
           pingTimer = setTimeout(sendPing, nextMs);
         };
 
@@ -917,6 +929,22 @@
             } else {
               syncErrVal.textContent = clockLocked ? "Buffering" : "Locking…";
               syncErrVal.className = "metric-value";
+            }
+            telemetryTicks++;
+            if (telemetryTicks % 4 === 0 && ws === socket && socket.readyState === WebSocket.OPEN && audioCtx) {
+              const outLatMs = (Number.isFinite(audioCtx.outputLatency) && audioCtx.outputLatency > 0)
+                ? audioCtx.outputLatency * 1000
+                : ((Number.isFinite(audioCtx.baseLatency) ? audioCtx.baseLatency : 0.025) * 1000);
+              try {
+                socket.send(JSON.stringify({
+                  type: "client_telemetry",
+                  client_kind: "web_sync",
+                  output_route: "speaker",
+                  hw_latency_ms: Math.max(0, outLatMs),
+                  sync_error_ms: lastReportedErrorMs || 0,
+                  rtt_ms: minRttMs || 0,
+                }));
+              } catch (_) {}
             }
           }, 250);
         };
@@ -974,21 +1002,24 @@
           lastSeq = seq;
 
           const targetPerfMs = (captureTsMs + syncDelayMs) - clockOffsetMs + manualOffsetMs;
-          const idealAudioTime = getSpeakerAnchorSec() + (targetPerfMs / 1000);
+          const rawIdealTime = getSpeakerAnchorSec() + (targetPerfMs / 1000);
           const nowAudio = audioCtx.currentTime;
+          // Clamp to min-latency floor when browser hardware latency exceeds syncDelayMs (prevents silence)
+          const idealAudioTime = Math.max(rawIdealTime, nowAudio + 0.018);
 
           let rawErrorMs = syncedStarted ? (idealAudioTime - nextPlayTime) * 1000 : 0;
-          let hardSnap = !syncedStarted || nextPlayTime < nowAudio + 0.012 || Math.abs(rawErrorMs) > 35;
+          let hardSnap = !syncedStarted || nextPlayTime < nowAudio + 0.010 || Math.abs(rawErrorMs) > 28;
 
           if (hardSnap) {
-            if (idealAudioTime < nowAudio + 0.015) return;
             stopScheduledAudio();
             nextPlayTime = idealAudioTime;
             syncedStarted = true;
             smoothedErrorMs = 0;
+            integralErr = 0;
             rawErrorMs = 0;
           } else {
-            smoothedErrorMs = smoothedErrorMs * 0.82 + rawErrorMs * 0.18;
+            smoothedErrorMs = smoothedErrorMs * 0.78 + rawErrorMs * 0.22;
+            integralErr = Math.max(-0.004, Math.min(0.004, integralErr + smoothedErrorMs * 0.00055 * chunkDurSec));
           }
           lastReportedErrorMs = smoothedErrorMs;
 
@@ -1016,8 +1047,8 @@
           }
 
           let rate = 1.0;
-          if (!hardSnap && Math.abs(smoothedErrorMs) > 1.5) {
-            rate = Math.max(0.985, Math.min(1.015, 1.0 - smoothedErrorMs * 0.0008));
+          if (!hardSnap) {
+            rate = Math.max(0.985, Math.min(1.015, 1.0 - (smoothedErrorMs * 0.0012 + integralErr)));
           }
 
           const src = audioCtx.createBufferSource();

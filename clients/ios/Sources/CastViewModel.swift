@@ -22,9 +22,12 @@ final class CastViewModel: ObservableObject {
     private let clockSync = NtpClockSync()
     private let audioEngine: AudioSyncEngine
     private let wsClient: AudioWebSocketClient
+    private let udpClient = AudioUdpClient()
     private var mp3Player: AVPlayer?
     private var wantsPlayback = false
     private var reconnectTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var lastPcmEpoch: TimeInterval = 0
     private var reconnectAttempt = 0
 
     private let defaults = UserDefaults.standard
@@ -62,7 +65,7 @@ final class CastViewModel: ObservableObject {
                 if self.wantsPlayback && self.mode == .syncedNative {
                     if !self.telemetry.clockLocked {
                         self.phase = .lockingClock
-                        self.statusMessage = "Locking clock (\(min(self.telemetry.lockSamples, 8))/8)…"
+                        self.statusMessage = "Locking clock (\(min(self.telemetry.lockSamples, 12))/12)…"
                     } else if !synced {
                         self.phase = .buffering
                         self.statusMessage = "Filling sync buffer…"
@@ -75,20 +78,42 @@ final class CastViewModel: ObservableObject {
         }
 
         wsClient.onAudioFrame = { [weak self] frame in
-            self?.audioEngine.pushFrame(frame)
+            self?.lastPcmEpoch = Date().timeIntervalSince1970
+            self?.audioEngine.pushFrame(frame, fromUdp: false)
         }
-        wsClient.onSyncConfig = { [weak self] delayMs in
+        udpClient.onAudioFrame = { [weak self] frame in
+            self?.lastPcmEpoch = Date().timeIntervalSince1970
+            self?.audioEngine.pushFrame(frame, fromUdp: true)
+        }
+        udpClient.onUdpActive = { [weak self] active in
             Task { @MainActor in
-                self?.audioEngine.syncDelayMs = delayMs
-                self?.telemetry.syncDelayMs = delayMs
+                self?.telemetry.udpActive = active
+            }
+        }
+        udpClient.onFallbackToWs = { [weak self] in
+            self?.wsClient.sendUdpFallback()
+        }
+        wsClient.onSyncConfig = { [weak self] delayMs, autoSync, udpPort, udpToken in
+            Task { @MainActor in
+                guard let self else { return }
+                self.audioEngine.syncDelayMs = delayMs
+                self.telemetry.syncDelayMs = delayMs
+                self.telemetry.autoSyncDelay = autoSync
+                if let port = udpPort, let tok = udpToken, let hostIp = self.selectedHost?.ip, self.wantsPlayback {
+                    self.udpClient.start(hostIp: hostIp, udpPort: port, tokenHex: tok)
+                }
             }
         }
         wsClient.onClockUpdated = { [weak self] snap in
             Task { @MainActor in
-                self?.telemetry.clockOffsetMs = snap.clockOffsetMs
-                self?.telemetry.minRttMs = snap.minRttMs
-                self?.telemetry.lockSamples = snap.sampleCount
-                self?.telemetry.clockLocked = snap.locked
+                guard let self else { return }
+                if snap.locked {
+                    self.reconnectAttempt = 0
+                }
+                self.telemetry.clockOffsetMs = snap.clockOffsetMs
+                self.telemetry.minRttMs = snap.minRttMs
+                self.telemetry.lockSamples = snap.sampleCount
+                self.telemetry.clockLocked = snap.locked
             }
         }
         wsClient.onKicked = { [weak self] reason in
@@ -123,20 +148,28 @@ final class CastViewModel: ObservableObject {
         }
     }
 
-    func startPlayback(host: HostEndpoint) {
+    func startPlayback(host: HostEndpoint, isRetry: Bool = false) {
         stopTransportsOnly()
         wantsPlayback = true
-        reconnectAttempt = 0
+        if !isRetry {
+            reconnectAttempt = 0
+        }
         phase = .connecting
         statusMessage = "Connecting to \(host.hostName)…"
 
         Task {
-            guard let status = await wsClient.fetchStatus(host: host) else {
+            guard let status = await wsClient.fetchStatus(host: host, checkKick: isRetry) else {
                 handleDisconnect(reason: "Cannot reach \(host.hostName)")
                 return
             }
             guard wantsPlayback else { return }
+            if status.kicked == true {
+                stopPlayback()
+                statusMessage = "Disconnected by host — tap Listen to reconnect"
+                return
+            }
             telemetry.syncDelayMs = status.sync_delay_ms
+            telemetry.autoSyncDelay = status.auto_sync_delay ?? true
             telemetry.mp3Available = status.mp3_available
             audioEngine.syncDelayMs = status.sync_delay_ms
 
@@ -146,11 +179,13 @@ final class CastViewModel: ObservableObject {
             }
 
             if mode == .mp3Fallback && status.mp3_available, let mp3Url = host.mp3StreamURL {
-                let item = AVPlayerItem(url: mp3Url)
+                let finalUrl = isRetry ? mp3Url : (URL(string: "\(mp3Url.absoluteString)?manual=1") ?? mp3Url)
+                let item = AVPlayerItem(url: finalUrl)
                 let player = AVPlayer(playerItem: item)
                 player.volume = muted ? 0 : volume
                 player.play()
                 mp3Player = player
+                reconnectAttempt = 0
                 phase = .live
                 statusMessage = "Live MP3 radio (unsynced fallback)"
             } else {
@@ -161,6 +196,7 @@ final class CastViewModel: ObservableObject {
                     try audioEngine.start(hostName: host.hostName)
                     phase = .lockingClock
                     statusMessage = "Locking clock to \(host.hostName)…"
+                    lastPcmEpoch = Date().timeIntervalSince1970
                     wsClient.connect(host: host) { [weak self] in
                         guard let self else { return (AudioRouteInfo(), 0, 0, 0) }
                         return (
@@ -169,6 +205,17 @@ final class CastViewModel: ObservableObject {
                             self.telemetry.syncErrorMs ?? 0,
                             Float(self.telemetry.minRttMs ?? 0)
                         )
+                    }
+                    watchdogTask?.cancel()
+                    watchdogTask = Task { [weak self] in
+                        while let self, !Task.isCancelled, self.wantsPlayback {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            let stalledFor = Date().timeIntervalSince1970 - self.lastPcmEpoch
+                            if self.wantsPlayback && stalledFor > 4.0 {
+                                self.handleDisconnect(reason: "Audio stream stalled")
+                                break
+                            }
+                        }
                     }
                 } catch {
                     phase = .error
@@ -240,10 +287,14 @@ final class CastViewModel: ObservableObject {
     }
 
     private func stopTransportsOnly() {
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        udpClient.stop()
         wsClient.disconnect()
         audioEngine.stop()
         mp3Player?.pause()
         mp3Player = nil
+        telemetry.udpActive = false
     }
 
     private func handleDisconnect(reason: String) {
@@ -263,7 +314,7 @@ final class CastViewModel: ObservableObject {
         reconnectTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
             guard !Task.isCancelled, wantsPlayback, let host = selectedHost else { return }
-            startPlayback(host: host)
+            startPlayback(host: host, isRetry: true)
         }
     }
 

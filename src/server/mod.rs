@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod network;
+pub mod udp_audio;
 
 use axum::{
     body::Body,
@@ -26,7 +27,9 @@ use uuid::Uuid;
 use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
 use crate::audio::{preferred_virtual_sink, server_now_us, AudioDeviceInfo};
+use crate::server::discovery::DISCOVERY_PORT;
 use crate::server::network::{generate_qr_svg, list_lan_interfaces, NetworkInterfaceInfo};
+use crate::server::udp_audio::UDP_AUDIO_PORT;
 use crate::stream::hub::{
     AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, ClientTelemetry,
     StartBroadcastRequest,
@@ -143,35 +146,64 @@ async fn serve_admin_html() -> Response {
         .into_response()
 }
 
+#[derive(Deserialize, Default)]
+struct StatusQuery {
+    check_kick: Option<u8>,
+}
+
 #[derive(Serialize)]
 struct PublicStatusResponse {
     live: bool,
     sample_rate: u32,
     channels: u16,
     sync_delay_ms: u32,
+    auto_sync_delay: bool,
     master_delay_ms: u32,
     mp3_available: bool,
     client_count: usize,
+    kicked: bool,
 }
 
-async fn public_status(State(state): State<Arc<AppState>>) -> Json<PublicStatusResponse> {
+async fn public_status(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<StatusQuery>,
+) -> Json<PublicStatusResponse> {
     let snap = state.status_snapshot();
+    let kicked = query.check_kick == Some(1) && state.is_mp3_kicked(addr.ip());
     Json(PublicStatusResponse {
         live: snap.live,
         sample_rate: snap.sample_rate,
         channels: snap.channels,
         sync_delay_ms: snap.sync_delay_ms,
+        auto_sync_delay: snap.auto_sync_delay,
         master_delay_ms: snap.master_delay_ms,
         mp3_available: snap.mp3_available,
         client_count: snap.client_count,
+        kicked,
     })
+}
+
+#[derive(Deserialize, Default)]
+struct StreamMp3Query {
+    manual: Option<u8>,
 }
 
 async fn stream_mp3_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<StreamMp3Query>,
     headers: HeaderMap,
 ) -> Response {
+    if query.manual == Some(1) {
+        state.clear_mp3_kick(addr.ip());
+    } else if state.is_mp3_kicked(addr.ip()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "kicked": true, "error": "Disconnected by host" })),
+        )
+            .into_response();
+    }
     if !state.ffmpeg_available {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -345,10 +377,17 @@ async fn handle_ws_audio(
     let mut pcm_rx = state.pcm_tx.subscribe();
     let mut shutdown_rx = state.subscribe_shutdown();
     let mut sync_delay_rx = state.subscribe_sync_delay();
+    let mut chirp_rx = state.subscribe_chirps();
+    let udp_token_hex = state
+        .client_udp_token(client_id)
+        .map(|t| format!("{t:016x}"));
 
     let initial_cfg = serde_json::json!({
         "type": "sync_config",
         "sync_delay_ms": *sync_delay_rx.borrow_and_update(),
+        "auto_sync_delay": state.is_auto_sync_delay(),
+        "udp_audio_port": UDP_AUDIO_PORT,
+        "udp_token": udp_token_hex,
     })
     .to_string();
     if socket.send(Message::Text(initial_cfg.into())).await.is_err() {
@@ -391,6 +430,18 @@ async fn handle_ws_audio(
                             }
                         } else if let Some(telemetry) = handle_client_telemetry_text(&txt) {
                             state.update_client_telemetry(client_id, telemetry);
+                        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            match v["type"].as_str() {
+                                Some("udp_fallback") => state.mark_udp_fallback(client_id),
+                                Some("request_acoustic_chirp") if !state.request_acoustic_chirp() => {
+                                    let busy = serde_json::json!({
+                                        "type": "acoustic_chirp_busy",
+                                    })
+                                    .to_string();
+                                    let _ = socket.send(Message::Text(busy.into())).await;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -401,11 +452,27 @@ async fn handle_ws_audio(
                     _ => {}
                 }
             }
+            Ok(ev) = chirp_rx.recv() => {
+                let msg = serde_json::json!({
+                    "type": "acoustic_chirp_schedule",
+                    "request_id": ev.request_id,
+                    "chirp_ts_us": ev.chirp_ts_us,
+                    "sample_rate": ev.sample_rate,
+                    "duration_ms": ev.duration_ms,
+                    "f0_hz": ev.f0_hz,
+                    "f1_hz": ev.f1_hz,
+                })
+                .to_string();
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
             Ok(()) = sync_delay_rx.changed() => {
                 let delay_ms = *sync_delay_rx.borrow_and_update();
                 let msg = serde_json::json!({
                     "type": "sync_config",
                     "sync_delay_ms": delay_ms,
+                    "auto_sync_delay": state.is_auto_sync_delay(),
                 })
                 .to_string();
                 if socket.send(Message::Text(msg.into())).await.is_err() {
@@ -415,6 +482,9 @@ async fn handle_ws_audio(
             chunk = pcm_rx.recv() => {
                 match chunk {
                     Ok(pcm) => {
+                        if state.is_client_using_udp(client_id) {
+                            continue;
+                        }
                         let frame = encode_audio_ws_frame(
                             pcm.seq,
                             pcm.sample_rate,
@@ -470,8 +540,8 @@ async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
     let qr_svg = generate_qr_svg(&listener_url);
 
     let firewall_command = format!(
-        "New-NetFirewallRule -DisplayName \"LAN Audio Cast (TCP {})\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -Profile Private",
-        state.port, state.port
+        "New-NetFirewallRule -DisplayName \"LAN Audio Cast TCP {}\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -Profile Private; New-NetFirewallRule -DisplayName \"LAN Audio Cast UDP\" -Direction Inbound -Action Allow -Protocol UDP -LocalPort {},{} -Profile Private",
+        state.port, state.port, DISCOVERY_PORT, UDP_AUDIO_PORT
     );
 
     Json(AdminStateResponse {
@@ -548,14 +618,15 @@ async fn admin_set_delay(
 
 #[derive(Deserialize)]
 struct SyncDelayRequest {
-    sync_delay_ms: u32,
+    sync_delay_ms: Option<u32>,
+    auto_sync_delay: Option<bool>,
 }
 
 async fn admin_set_sync_delay(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SyncDelayRequest>,
 ) -> Json<BroadcastStatusSnapshot> {
-    Json(state.set_sync_delay_ms(req.sync_delay_ms))
+    Json(state.set_sync_delay_config(req.sync_delay_ms, req.auto_sync_delay))
 }
 
 #[derive(Deserialize)]

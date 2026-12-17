@@ -1,6 +1,8 @@
 package com.lanaudiocast.net
 
 import android.os.Build
+import com.lanaudiocast.BuildConfig
+import com.lanaudiocast.audio.ChirpScheduleDto
 import com.lanaudiocast.audio.NtpClockSync
 import com.lanaudiocast.model.AudioRouteInfo
 import com.lanaudiocast.model.DecodedAudioFrame
@@ -14,10 +16,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -28,17 +33,26 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+data class SyncConfigPayload(
+    val syncDelayMs: Int,
+    val autoSyncDelay: Boolean = true,
+    val udpAudioPort: Int? = null,
+    val udpToken: String? = null,
+)
+
 /**
  * High-precision WebSocket client for /ws/audio:
- * - Handles 16-byte LE binary PCM frames
- * - Runs rapid 8-ping NTP burst on connect, then 1.5s steady-state sync probes
- * - Pushes optional client_telemetry frames so the Windows desktop UI shows real hardware metrics
+ * - Handles 16-byte LE binary PCM frames (fallback when UDP fast-path unavailable)
+ * - Runs rapid 12-ping NTP burst on connect, then 1.0s steady-state sync probes
+ * - Coordinates UDP :48292 fast-path handoff, Auto Fleet Sync updates, and acoustic chirps
  */
 class AudioWebSocketClient(
     private val clockSync: NtpClockSync,
     private val onAudioFrame: (DecodedAudioFrame) -> Unit,
-    private val onSyncConfig: (Int) -> Unit,
+    private val onSyncConfig: (SyncConfigPayload) -> Unit,
     private val onClockUpdated: (NtpClockSync.State) -> Unit,
+    private val onChirpSchedule: (ChirpScheduleDto) -> Unit = {},
+    private val onChirpBusy: () -> Unit = {},
     private val onConnected: () -> Unit,
     private val onKicked: (String) -> Unit,
     private val onDisconnected: (String) -> Unit,
@@ -59,9 +73,14 @@ class AudioWebSocketClient(
     private var pingJob: Job? = null
     private var telemetryJob: Job? = null
 
-    fun fetchHostStatus(host: HostEndpoint): PublicStatusDto? {
+    fun fetchHostStatus(host: HostEndpoint, checkKick: Boolean = false): PublicStatusDto? {
+        val url = if (checkKick) {
+            "${host.httpBaseUrl}/api/status?check_kick=1"
+        } else {
+            "${host.httpBaseUrl}/api/status"
+        }
         val req = Request.Builder()
-            .url("${host.httpBaseUrl}/api/status")
+            .url(url)
             .header("Cache-Control", "no-store")
             .header("User-Agent", userAgent())
             .build()
@@ -155,6 +174,14 @@ class AudioWebSocketClient(
         ws.send("""{"type":"sync_ping","t1":$t1}""")
     }
 
+    fun sendUdpFallback() {
+        activeSocket.get()?.send("""{"type":"udp_fallback"}""")
+    }
+
+    fun sendRequestAcousticChirp(): Boolean {
+        return activeSocket.get()?.send("""{"type":"request_acoustic_chirp"}""") == true
+    }
+
     fun disconnect() {
         stopLoops()
         val old = activeSocket.getAndSet(null)
@@ -176,7 +203,7 @@ class AudioWebSocketClient(
                 val t1 = monotonicNowMs()
                 ws.send("""{"type":"sync_ping","t1":$t1}""")
                 burst++
-                delay(if (burst < 8) 100L else 1_500L)
+                delay(if (burst < 12) 60L else 1_000L)
             }
         }
     }
@@ -217,13 +244,43 @@ class AudioWebSocketClient(
                 val t1 = obj["t1"]?.jsonPrimitive?.doubleOrNull ?: return
                 val t2 = obj["t2"]?.jsonPrimitive?.doubleOrNull ?: return
                 val t3 = obj["t3"]?.jsonPrimitive?.doubleOrNull ?: return
-                obj["sync_delay_ms"]?.jsonPrimitive?.intOrNull?.let(onSyncConfig)
+                obj["sync_delay_ms"]?.jsonPrimitive?.intOrNull?.let { delayMs ->
+                    onSyncConfig(SyncConfigPayload(syncDelayMs = delayMs))
+                }
                 val clkState = clockSync.onPong(t1, t2, t3, t4)
                 onClockUpdated(clkState)
             }
             "sync_config" -> {
-                obj["sync_delay_ms"]?.jsonPrimitive?.intOrNull?.let(onSyncConfig)
+                val delayMs = obj["sync_delay_ms"]?.jsonPrimitive?.intOrNull ?: return
+                val autoSync = obj["auto_sync_delay"]?.jsonPrimitive?.booleanOrNull ?: true
+                val udpPort = obj["udp_audio_port"]?.jsonPrimitive?.intOrNull
+                val udpToken = obj["udp_token"]?.jsonPrimitive?.content
+                onSyncConfig(
+                    SyncConfigPayload(
+                        syncDelayMs = delayMs,
+                        autoSyncDelay = autoSync,
+                        udpAudioPort = udpPort,
+                        udpToken = udpToken,
+                    )
+                )
             }
+            "acoustic_chirp_schedule" -> {
+                val reqId = obj["request_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                val tsList = obj["chirp_ts_us"]?.jsonArray?.mapNotNull { it.jsonPrimitive.longOrNull }.orEmpty()
+                if (tsList.isNotEmpty()) {
+                    onChirpSchedule(
+                        ChirpScheduleDto(
+                            requestId = reqId,
+                            chirpTsUs = tsList,
+                            sampleRate = obj["sample_rate"]?.jsonPrimitive?.intOrNull ?: 48_000,
+                            durationMs = obj["duration_ms"]?.jsonPrimitive?.intOrNull ?: 18,
+                            f0Hz = obj["f0_hz"]?.jsonPrimitive?.intOrNull ?: 1800,
+                            f1Hz = obj["f1_hz"]?.jsonPrimitive?.intOrNull ?: 6200,
+                        )
+                    )
+                }
+            }
+            "acoustic_chirp_busy" -> onChirpBusy()
             "kicked" -> {
                 val reason = obj["reason"]?.jsonPrimitive?.content ?: "Disconnected by host"
                 if (kickedByHost.compareAndSet(false, true)) {
@@ -246,7 +303,7 @@ class AudioWebSocketClient(
     private fun monotonicNowMs(): Double = System.nanoTime() / 1_000_000.0
 
     private fun userAgent(): String =
-        "LanAudioCast-Android/0.2.0 (${Build.MODEL}; Android ${Build.VERSION.RELEASE})"
+        "LanAudioCast-Android/${BuildConfig.VERSION_NAME} (${Build.MODEL}; Android ${Build.VERSION.RELEASE})"
 
     private fun escapeJson(raw: String): String =
         raw.replace("\\", "\\\\").replace("\"", "\\\"")

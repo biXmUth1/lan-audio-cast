@@ -26,9 +26,12 @@ final class LanDiscoveryClient: ObservableObject {
 
     func stop() {
         running = false
-        if fd >= 0 {
-            close(fd)
-            fd = -1
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.fd >= 0 {
+                close(self.fd)
+                self.fd = -1
+            }
         }
         DispatchQueue.main.async { self.isScanning = false }
     }
@@ -97,7 +100,14 @@ final class LanDiscoveryClient: ObservableObject {
                 let senderIp = String(cString: inet_ntoa(peer.sin_addr))
                 if let dto = try? JSONDecoder().decode(DiscoveryBeaconDTO.self, from: data),
                    dto.app == "lan-audio-cast" {
-                    let resolvedIp = (dto.ip?.isEmpty == false && dto.ip != "127.0.0.1") ? dto.ip! : senderIp
+                    let resolvedIp: String
+                    if let dIp = dto.ip, !dIp.isEmpty, dIp != "127.0.0.1" {
+                        let dPrefix = dIp.split(separator: ".").prefix(3).joined(separator: ".")
+                        let sPrefix = senderIp.split(separator: ".").prefix(3).joined(separator: ".")
+                        resolvedIp = (!senderIp.isEmpty && dPrefix != sPrefix) ? senderIp : dIp
+                    } else {
+                        resolvedIp = senderIp
+                    }
                     let host = HostEndpoint(
                         ip: resolvedIp,
                         port: dto.port ?? 8080,
@@ -116,8 +126,11 @@ final class LanDiscoveryClient: ObservableObject {
             }
         }
 
-        close(sock)
-        if fd == sock { fd = -1 }
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+        running = false
     }
 
     private func publishHosts(now: TimeInterval) {

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -22,6 +21,10 @@ use super::{
     server_now_us, DeviceKind, SharedAudioControls, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 
+const RING_FRAMES: usize = 1 << 17; // 131,072 stereo frames (~2.73s at 48 kHz)
+const RING_MASK: usize = RING_FRAMES - 1;
+const FADE_IN_FRAMES: usize = 144; // 3ms linear anti-click ramp on snap
+
 pub struct LocalMonitorHandle {
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
@@ -42,10 +45,173 @@ impl Drop for LocalMonitorHandle {
     }
 }
 
-struct TimestampedBlock {
-    capture_ts_us: i64,
-    samples: Vec<i16>, // interleaved stereo 48kHz
-    cursor_frames: usize,
+/// Zero-allocation pre-allocated stereo ring buffer with zero-deadband PI-PLL
+/// and 4-point Hermite cubic interpolation for click-free 0.0 ms laptop monitoring.
+struct MonitorSyncRing {
+    ring: Vec<[f32; 2]>,
+    write_frame_total: i64,
+    read_pos_frames: f64,
+    last_seq: Option<u32>,
+    has_audio: bool,
+    synced_started: bool,
+    write_end_capture_us: i64,
+    fade_in_remaining: usize,
+    smoothed_error_ms: f64,
+    integral_term: f64,
+    pll_rate: f64,
+}
+
+impl MonitorSyncRing {
+    fn new() -> Self {
+        Self {
+            ring: vec![[0.0, 0.0]; RING_FRAMES],
+            write_frame_total: 0,
+            read_pos_frames: 0.0,
+            last_seq: None,
+            has_audio: false,
+            synced_started: false,
+            write_end_capture_us: 0,
+            fade_in_remaining: 0,
+            smoothed_error_ms: 0.0,
+            integral_term: 0.0,
+            pll_rate: 1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ring.fill([0.0, 0.0]);
+        self.write_frame_total = 0;
+        self.read_pos_frames = 0.0;
+        self.last_seq = None;
+        self.has_audio = false;
+        self.synced_started = false;
+        self.write_end_capture_us = 0;
+        self.fade_in_remaining = 0;
+        self.smoothed_error_ms = 0.0;
+        self.integral_term = 0.0;
+        self.pll_rate = 1.0;
+    }
+
+    fn push_chunk(&mut self, chunk: &PcmChunk) {
+        let frames = chunk.pcm_bytes.len() / 4;
+        if frames == 0 {
+            return;
+        }
+        if let Some(prev) = self.last_seq {
+            let delta = chunk.seq.wrapping_sub(prev);
+            if delta == 0 {
+                return;
+            }
+            if delta > 1 && delta <= 25 {
+                let missing = (delta - 1) as usize * frames;
+                for _ in 0..missing {
+                    let idx = (self.write_frame_total as usize) & RING_MASK;
+                    self.ring[idx] = [0.0, 0.0];
+                    self.write_frame_total += 1;
+                }
+            } else if delta > 25 {
+                self.reset();
+            }
+        }
+        self.last_seq = Some(chunk.seq);
+
+        const INV: f32 = 1.0 / 32768.0;
+        for frame_bytes in chunk.pcm_bytes.as_chunks::<4>().0 {
+            let l = i16::from_le_bytes([frame_bytes[0], frame_bytes[1]]) as f32 * INV;
+            let r = i16::from_le_bytes([frame_bytes[2], frame_bytes[3]]) as f32 * INV;
+            let idx = (self.write_frame_total as usize) & RING_MASK;
+            self.ring[idx] = [l, r];
+            self.write_frame_total += 1;
+        }
+
+        let dur_us = (frames as i64 * 1_000_000) / TARGET_SAMPLE_RATE as i64;
+        self.write_end_capture_us = chunk.capture_ts_us + dur_us;
+        self.has_audio = true;
+    }
+
+    fn render_into(&mut self, out_slice: &mut [i16], target_capture_us: i64) {
+        let frames_needed = out_slice.len() / 2;
+        if !self.has_audio || self.write_frame_total < (frames_needed as i64 + 128) {
+            out_slice.fill(0);
+            return;
+        }
+
+        let delta_us_from_end = self.write_end_capture_us - target_capture_us;
+        let ideal_read_pos = self.write_frame_total as f64
+            - (delta_us_from_end as f64 * TARGET_SAMPLE_RATE as f64 / 1_000_000.0);
+
+        let oldest = (self.write_frame_total - RING_FRAMES as i64 + 64).max(4) as f64;
+        let newest = (self.write_frame_total - frames_needed as i64 - 4).max(oldest as i64) as f64;
+        let clamped_ideal = ideal_read_pos.clamp(oldest, newest);
+
+        let raw_err_ms = if self.synced_started {
+            (clamped_ideal - self.read_pos_frames) * 1000.0 / TARGET_SAMPLE_RATE as f64
+        } else {
+            0.0
+        };
+
+        let hard_snap = !self.synced_started
+            || raw_err_ms.abs() > 22.0
+            || self.read_pos_frames < oldest
+            || self.read_pos_frames + (frames_needed as f64 * 1.02) >= self.write_frame_total as f64 - 2.0;
+
+        if hard_snap {
+            self.read_pos_frames = clamped_ideal;
+            self.synced_started = true;
+            self.smoothed_error_ms = 0.0;
+            self.integral_term = 0.0;
+            self.pll_rate = 1.0;
+            self.fade_in_remaining = FADE_IN_FRAMES;
+        } else {
+            let dt_sec = frames_needed as f64 / TARGET_SAMPLE_RATE as f64;
+            self.smoothed_error_ms = self.smoothed_error_ms * 0.78 + raw_err_ms * 0.22;
+            // Zero-deadband PI loop locks out any DAC crystal mismatch (<0.1ms)
+            self.integral_term =
+                (self.integral_term + self.smoothed_error_ms * 0.00055 * dt_sec).clamp(-0.004, 0.004);
+            self.pll_rate =
+                (1.0 + self.smoothed_error_ms * 0.0012 + self.integral_term).clamp(0.985, 1.015);
+        }
+
+        let mut pos = self.read_pos_frames;
+        for out_pair in out_slice.as_chunks_mut::<2>().0.iter_mut() {
+            let idx1 = pos.floor() as i64;
+            if idx1 + 2 >= self.write_frame_total || idx1 < 1 {
+                out_pair[0] = 0;
+                out_pair[1] = 0;
+                self.synced_started = false;
+                continue;
+            }
+            let t = (pos - idx1 as f64) as f32;
+            let p0 = self.ring[((idx1 - 1) as usize) & RING_MASK];
+            let p1 = self.ring[(idx1 as usize) & RING_MASK];
+            let p2 = self.ring[((idx1 + 1) as usize) & RING_MASK];
+            let p3 = self.ring[((idx1 + 2) as usize) & RING_MASK];
+
+            let mut l = hermite4(p0[0], p1[0], p2[0], p3[0], t);
+            let mut r = hermite4(p0[1], p1[1], p2[1], p3[1], t);
+
+            if self.fade_in_remaining > 0 {
+                let env = (FADE_IN_FRAMES - self.fade_in_remaining + 1) as f32 / FADE_IN_FRAMES as f32;
+                l *= env;
+                r *= env;
+                self.fade_in_remaining -= 1;
+            }
+
+            out_pair[0] = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out_pair[1] = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pos += self.pll_rate;
+        }
+        self.read_pos_frames = pos;
+    }
+}
+
+#[inline]
+fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
 }
 
 /// Plays the captured broadcast stream back to the laptop's physical speakers/headphones
@@ -86,39 +252,26 @@ pub fn start_local_monitor(
                 }
             };
 
-            let mut queue: VecDeque<TimestampedBlock> = VecDeque::with_capacity(64);
+            let mut sync_ring = MonitorSyncRing::new();
 
             while !thread_stop.load(Ordering::Relaxed) {
-                // Drain incoming PCM chunks from broadcast channel (non-blocking)
                 loop {
                     match pcm_rx.try_recv() {
-                        Ok(chunk) => {
-                            let sample_count = chunk.pcm_bytes.len() / 2;
-                            let mut samples = Vec::with_capacity(sample_count);
-                            for pair in chunk.pcm_bytes.chunks_exact(2) {
-                                samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-                            }
-                            queue.push_back(TimestampedBlock {
-                                capture_ts_us: chunk.capture_ts_us,
-                                samples,
-                                cursor_frames: 0,
-                            });
-                            while queue.len() > 160 {
-                                queue.pop_front();
-                            }
-                        }
+                        Ok(chunk) => sync_ring.push_chunk(&chunk),
                         Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                         Err(broadcast::error::TryRecvError::Empty) => break,
                         Err(broadcast::error::TryRecvError::Closed) => return,
                     }
                 }
 
-                // Re-acquire render endpoint if previously invalidated (e.g. headphones unplugged)
                 if render.is_none() {
-                    if let Some(alt_id) = pick_physical_render_device(&current_dev_id, &virtual_sink_id) {
+                    if let Some(alt_id) =
+                        pick_physical_render_device(&current_dev_id, &virtual_sink_id)
+                    {
                         if let Ok(r) = init_wasapi_render(&alt_id) {
                             info!("Local synced monitor recovered on device {alt_id}");
                             current_dev_id = alt_id;
+                            sync_ring.synced_started = false;
                             render = Some(r);
                         }
                     }
@@ -129,8 +282,7 @@ pub fn start_local_monitor(
                 }
 
                 let r = render.as_ref().unwrap();
-                let res = pump_render_once(r, &mut queue, &sync_delay_ms, &controls);
-                if let Err(err) = res {
+                if let Err(err) = pump_render_once(r, &mut sync_ring, &sync_delay_ms, &controls) {
                     warn!("Local synced monitor device invalidated ({err:#}); searching for active physical output...");
                     if let Some(old) = render.take() {
                         unsafe {
@@ -201,7 +353,6 @@ fn init_wasapi_render(device_id: &str) -> Result<WasapiRenderState> {
         cbSize: 0,
     };
 
-    // 40ms shared-mode render buffer (400,000 in 100ns units)
     let buf_hns: i64 = 400_000;
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
@@ -254,7 +405,7 @@ fn init_wasapi_render(device_id: &str) -> Result<WasapiRenderState> {
 
 fn pump_render_once(
     r: &WasapiRenderState,
-    queue: &mut VecDeque<TimestampedBlock>,
+    sync_ring: &mut MonitorSyncRing,
     sync_delay_ms: &AtomicU32,
     controls: &SharedAudioControls,
 ) -> Result<()> {
@@ -264,7 +415,6 @@ fn pump_render_once(
             .context("GetCurrentPadding failed")?
     };
 
-    // Keep WASAPI render padding compact (~15ms target = 720 frames) for ultra-tight timing
     let target_padding = (TARGET_SAMPLE_RATE / 65).min(r.buffer_frames.saturating_sub(64));
     if padding >= target_padding {
         return Ok(());
@@ -275,88 +425,22 @@ fn pump_render_once(
         return Ok(());
     }
 
-    // Physical time when the first frame we write now will exit the laptop's DAC/speakers
     let padding_us = (padding as i64 * 1_000_000) / TARGET_SAMPLE_RATE as i64;
     let speaker_play_us = server_now_us() + padding_us + r.stream_latency_us;
-
     let sync_us = sync_delay_ms.load(Ordering::Relaxed) as i64 * 1000;
     let trim_us = controls.local_monitor_offset_ms() as i64 * 1000;
     let target_capture_us = speaker_play_us - sync_us - trim_us;
-
-    // Discard frames that are already too old (> 18ms behind target) so laptop never lags
-    while let Some(front) = queue.front() {
-        let total_frames = front.samples.len() / 2;
-        let rem_frames = total_frames.saturating_sub(front.cursor_frames);
-        let front_end_us = front.capture_ts_us
-            + ((front.cursor_frames + rem_frames) as i64 * 1_000_000) / TARGET_SAMPLE_RATE as i64;
-        if front_end_us < target_capture_us - 18_000 {
-            queue.pop_front();
-        } else {
-            break;
-        }
-    }
 
     let data_ptr = unsafe {
         r.render_client
             .GetBuffer(frames_to_write)
             .context("Render GetBuffer failed")?
     };
-    let out_slice =
-        unsafe { std::slice::from_raw_parts_mut(data_ptr as *mut i16, frames_to_write as usize * 2) };
-    out_slice.fill(0);
+    let out_slice = unsafe {
+        std::slice::from_raw_parts_mut(data_ptr as *mut i16, frames_to_write as usize * 2)
+    };
 
-    // Check if the earliest queued frame is still in the future (waiting for sync_delay_ms)
-    let mut written_frames = 0usize;
-    let total_need = frames_to_write as usize;
-
-    while written_frames < total_need {
-        let Some(front) = queue.front_mut() else {
-            break;
-        };
-        let front_cur_us = front.capture_ts_us
-            + (front.cursor_frames as i64 * 1_000_000) / TARGET_SAMPLE_RATE as i64;
-        let slot_target_us =
-            target_capture_us + (written_frames as i64 * 1_000_000) / TARGET_SAMPLE_RATE as i64;
-
-        // If audio is still ahead of target time by > 12ms, leave silence until delay elapses
-        if front_cur_us > slot_target_us + 12_000 {
-            let wait_frames = (((front_cur_us - slot_target_us) * TARGET_SAMPLE_RATE as i64)
-                / 1_000_000) as usize;
-            written_frames = (written_frames + wait_frames).min(total_need);
-            continue;
-        }
-
-        // If slightly behind, fast-skip inside current block to lock closely
-        if front_cur_us < slot_target_us - 12_000 {
-            let skip_frames = (((slot_target_us - front_cur_us) * TARGET_SAMPLE_RATE as i64)
-                / 1_000_000) as usize;
-            let total_block_frames = front.samples.len() / 2;
-            front.cursor_frames = (front.cursor_frames + skip_frames).min(total_block_frames);
-            if front.cursor_frames >= total_block_frames {
-                queue.pop_front();
-                continue;
-            }
-        }
-
-        let block_frames = front.samples.len() / 2;
-        let avail = block_frames.saturating_sub(front.cursor_frames);
-        if avail == 0 {
-            queue.pop_front();
-            continue;
-        }
-
-        let copy_frames = avail.min(total_need - written_frames);
-        let src_start = front.cursor_frames * 2;
-        let dst_start = written_frames * 2;
-        out_slice[dst_start..dst_start + copy_frames * 2]
-            .copy_from_slice(&front.samples[src_start..src_start + copy_frames * 2]);
-        front.cursor_frames += copy_frames;
-        written_frames += copy_frames;
-
-        if front.cursor_frames >= block_frames {
-            queue.pop_front();
-        }
-    }
+    sync_ring.render_into(out_slice, target_capture_us);
 
     unsafe {
         r.render_client
@@ -376,4 +460,40 @@ fn pick_physical_render_device(preferred_id: &str, virtual_sink_id: &str) -> Opt
         return Some(exact.id.clone());
     }
     physical.into_iter().next().map(|d| d.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn pi_pll_locks_and_interpolates_without_clicks() {
+        let mut ring = MonitorSyncRing::new();
+        for seq in 1..=20u32 {
+            let mut pcm = Vec::with_capacity(480 * 4);
+            for f in 0..480 {
+                let phase = ((seq as usize * 480 + f) as f32) * 0.04;
+                let s = (phase.sin() * 12000.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            ring.push_chunk(&PcmChunk {
+                seq,
+                sample_rate: TARGET_SAMPLE_RATE,
+                capture_ts_us: (seq as i64 - 1) * 10_000,
+                pcm_bytes: Bytes::from(pcm),
+            });
+        }
+
+        let mut out = vec![0i16; 240 * 2];
+        ring.render_into(&mut out, 100_000);
+        assert!(ring.synced_started);
+        let energy: f64 = out.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+        assert!(energy > 1.0, "monitor should render interpolated signal");
+
+        // Small offset should adjust PI-PLL smoothly rather than hard-snapping
+        ring.render_into(&mut out, 108_000);
+        assert!((ring.pll_rate - 1.0).abs() > 1e-6);
+    }
 }

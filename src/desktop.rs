@@ -114,7 +114,7 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
                     }
 
                     tick_count = tick_count.wrapping_add(1);
-                    if tick_count % 8 == 0 {
+                    if tick_count.is_multiple_of(8) {
                         let _ = bg_proxy.send_event(DesktopEvent::StatusTick);
                     }
 
@@ -194,13 +194,13 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
             }
             Event::UserEvent(DesktopEvent::TrayMenu(menu_id)) => {
                 if let Some(ref tb) = tray_bundle {
-                    if &menu_id == tb.show_id() {
+                    if menu_id == *tb.show_id() {
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
                         is_visible = true;
                         state.set_window_visible(true);
-                    } else if &menu_id == tb.toggle_id() {
+                    } else if menu_id == *tb.toggle_id() {
                         let st = Arc::clone(&state);
                         rt_handle.spawn_blocking(move || {
                             if st.is_live() {
@@ -220,10 +220,10 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
                                 }
                             }
                         });
-                    } else if &menu_id == tb.copy_id() {
+                    } else if menu_id == *tb.copy_id() {
                         let url = format!("http://{}:{}", primary_lan_ip(), state.port);
                         let _ = copy_text_to_clipboard(&url);
-                    } else if &menu_id == tb.quit_id() {
+                    } else if menu_id == *tb.quit_id() {
                         info!("Quit selected from System Tray");
                         state.trigger_shutdown();
                         *control_flow = ControlFlow::Exit;
