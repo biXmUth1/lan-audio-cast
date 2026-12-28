@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.PortUnreachableException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -66,6 +67,7 @@ class AudioUdpClient(
                 socket = DatagramSocket().apply {
                     soTimeout = 250
                     receiveBufferSize = 128 * 1024
+                    connect(hostAddr, udpPort)
                 }
                 socketRef = socket
 
@@ -86,6 +88,9 @@ class AudioUdpClient(
                 while (isActive && !fellBack) {
                     try {
                         socket.receive(pkt)
+                        if (pkt.address != null && pkt.address != hostAddr) {
+                            continue
+                        }
                         val len = pkt.length
                         if (len >= 12 && buf[0] == ACK_MAGIC[0] && buf[1] == ACK_MAGIC[1] &&
                             buf[2] == ACK_MAGIC[2] && buf[3] == ACK_MAGIC[3]
@@ -105,6 +110,8 @@ class AudioUdpClient(
                             lastAudioRxMs.set(System.currentTimeMillis())
                             onAudioFrame(frame)
                         }
+                    } catch (_: PortUnreachableException) {
+                        fellBack = true
                     } catch (_: SocketTimeoutException) {
                         val now = System.currentTimeMillis()
                         val everGotUdp = udpHealthy.get()

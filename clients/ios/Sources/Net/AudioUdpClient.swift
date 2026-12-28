@@ -68,7 +68,24 @@ final class AudioUdpClient {
         dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         dest.sin_family = sa_family_t(AF_INET)
         dest.sin_port = udpPort.bigEndian
-        inet_pton(AF_INET, hostIp, &dest.sin_addr)
+        guard inet_pton(AF_INET, hostIp, &dest.sin_addr) == 1 else {
+            close(sock)
+            fd = -1
+            DispatchQueue.main.async { self.onFallbackToWs?() }
+            return
+        }
+
+        let connectRc = withUnsafePointer(to: &dest) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connectRc == 0 else {
+            close(sock)
+            fd = -1
+            DispatchQueue.main.async { self.onFallbackToWs?() }
+            return
+        }
 
         let startEpoch = Date().timeIntervalSince1970
         var lastHbEpoch: TimeInterval = 0
@@ -80,11 +97,7 @@ final class AudioUdpClient {
             let now = Date().timeIntervalSince1970
             let hbInterval = udpHealthy ? 1.5 : 0.12
             if now - lastHbEpoch >= hbInterval {
-                _ = withUnsafePointer(to: &dest) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        sendto(sock, hbBytes, hbBytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
+                _ = send(sock, hbBytes, hbBytes.count, 0)
                 lastHbEpoch = now
             }
 

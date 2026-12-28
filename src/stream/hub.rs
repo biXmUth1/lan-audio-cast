@@ -724,9 +724,23 @@ impl AppState {
     }
 
     pub fn refresh_udp_peer(&self, token: u64, peer: SocketAddr) -> bool {
+        let peer_ip = peer.ip().to_canonical();
         if let Ok(mut map) = self.clients.write() {
             for entry in map.values_mut() {
                 if entry.udp_token == Some(token) && !entry.udp_fallback {
+                    let ip_matches = entry
+                        .info
+                        .ip
+                        .parse::<IpAddr>()
+                        .map(|ws_ip| ws_ip.to_canonical() == peer_ip)
+                        .unwrap_or(false);
+                    if !ip_matches {
+                        warn!(
+                            "Rejected UDP token from mismatched IP {} (expected {})",
+                            peer_ip, entry.info.ip
+                        );
+                        return false;
+                    }
                     entry.udp_addr = Some(peer);
                     entry.udp_last_seen = Some(Instant::now());
                     return true;
@@ -839,6 +853,7 @@ impl AppState {
             if entry.info.mode == ClientMode::PocketMp3 {
                 if let Ok(ip) = entry.info.ip.parse::<IpAddr>() {
                     if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
+                        kicks.retain(|_, ts| ts.elapsed() <= Duration::from_secs(12));
                         kicks.insert(ip.to_canonical(), Instant::now());
                     }
                 }
