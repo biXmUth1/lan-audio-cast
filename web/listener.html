@@ -555,6 +555,7 @@
       offsetVal.textContent = `${manualOffsetMs > 0 ? "+" : ""}${manualOffsetMs} ms`;
       syncOffsetVisual();
 
+      let keepaliveBlobUrl = null;
       function initSilentKeepaliveWav() {
         const sr = 8000;
         const numSamples = sr;
@@ -579,11 +580,19 @@
         for (let i = 0; i < numSamples; i++) {
           view.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
         }
+        if (keepaliveBlobUrl) URL.revokeObjectURL(keepaliveBlobUrl);
         const blob = new Blob([buf], { type: "audio/wav" });
-        keepaliveAudio.src = URL.createObjectURL(blob);
+        keepaliveBlobUrl = URL.createObjectURL(blob);
+        keepaliveAudio.src = keepaliveBlobUrl;
         keepaliveAudio.volume = 0.01;
       }
       initSilentKeepaliveWav();
+      window.addEventListener("pagehide", () => {
+        if (keepaliveBlobUrl) {
+          URL.revokeObjectURL(keepaliveBlobUrl);
+          keepaliveBlobUrl = null;
+        }
+      });
 
       function setBadge(kind, pillText, message) {
         badgeState = kind;
@@ -906,6 +915,7 @@
 
         let burstCount = 0;
         let telemetryTicks = 0;
+        let lastPcmPerfMs = performance.now();
         const sendPing = () => {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
           try { socket.send(JSON.stringify({ type: "sync_ping", t1: performance.now() })); } catch (_) {}
@@ -918,9 +928,15 @@
           if (ws !== socket) return;
           reconnectAttempt = 0;
           burstCount = 0;
+          lastPcmPerfMs = performance.now();
           sendPing();
 
           metricsTimer = setInterval(() => {
+            if (wantsPlay && ws === socket && (performance.now() - lastPcmPerfMs > 4000)) {
+              stopTransports();
+              scheduleReconnect("Audio stream stalled");
+              return;
+            }
             if (minRttMs !== null) rttVal.textContent = `${minRttMs.toFixed(1)} ms`;
             if (lastReportedErrorMs !== null && syncedStarted) {
               const absErr = Math.abs(lastReportedErrorMs);
@@ -968,8 +984,22 @@
             return;
           }
 
-          if (!(ev.data instanceof ArrayBuffer) || !audioCtx || !clockLocked) return;
-          if (ev.data.byteLength <= 16) return;
+          if (!(ev.data instanceof ArrayBuffer)) return;
+          const pcmByteLen = ev.data.byteLength - 16;
+          if (pcmByteLen <= 0 || (pcmByteLen % 4) !== 0) return;
+
+          const header = new DataView(ev.data, 0, 16);
+          const seq = header.getUint32(0, true);
+          const rawRate = header.getUint32(4, true);
+          const sampleRate = rawRate === 0 ? 48000 : rawRate;
+          if (sampleRate < 8000 || sampleRate > 192000) return;
+          const tsLo = header.getUint32(8, true);
+          const tsHi = header.getInt32(12, true);
+          if (tsHi < 0) return;
+          const captureTsMs = (tsHi * 4294967296 + tsLo) / 1000;
+
+          lastPcmPerfMs = performance.now();
+          if (!audioCtx || !clockLocked) return;
 
           if (audioCtx.state === "suspended") {
             audioCtx.resume().catch(() => {});
@@ -977,15 +1007,8 @@
           }
           if (audioCtx.currentTime <= 0) return;
 
-          const header = new DataView(ev.data, 0, 16);
-          const seq = header.getUint32(0, true);
-          const sampleRate = header.getUint32(4, true) || 48000;
-          const tsLo = header.getUint32(8, true);
-          const tsHi = header.getUint32(12, true);
-          const captureTsMs = (tsHi * 4294967296 + tsLo) / 1000;
-
-          const pcm = new Int16Array(ev.data, 16);
-          const frames = Math.floor(pcm.length / 2);
+          const pcm = new Int16Array(ev.data, 16, pcmByteLen / 2);
+          const frames = pcmByteLen / 4;
           if (frames <= 0) return;
 
           const chunkDurSec = frames / sampleRate;

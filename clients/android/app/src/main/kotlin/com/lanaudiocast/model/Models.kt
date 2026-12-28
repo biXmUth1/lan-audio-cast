@@ -110,14 +110,20 @@ object PcmFrameParser {
     fun parseBinaryFrame(bytes: ByteArray): DecodedAudioFrame? {
         if (bytes.size <= HEADER_BYTES) return null
         val pcmByteLen = bytes.size - HEADER_BYTES
-        val totalShorts = pcmByteLen / 2
-        val stereoFrames = totalShorts / 2
+        if (pcmByteLen % 4 != 0) return null
+        val stereoFrames = pcmByteLen / 4
         if (stereoFrames <= 0) return null
 
         val header = ByteBuffer.wrap(bytes, 0, HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         val seq = header.int.toLong() and 0xFFFF_FFFFL
-        val sampleRate = header.int.takeIf { it > 0 } ?: 48_000
+        val rawRate = header.int
+        val sampleRate = when {
+            rawRate == 0 -> 48_000
+            rawRate in 8_000..192_000 -> rawRate
+            else -> return null
+        }
         val captureTsUs = header.long
+        if (captureTsUs < 0L) return null
 
         val pcm = ShortArray(stereoFrames * 2)
         val pcmBuf = ByteBuffer.wrap(bytes, HEADER_BYTES, stereoFrames * 4).order(ByteOrder.LITTLE_ENDIAN)

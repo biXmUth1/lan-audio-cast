@@ -108,6 +108,7 @@ enum PcmFrameParser {
     static func parse(_ data: Data) -> DecodedAudioFrame? {
         guard data.count > headerBytes else { return nil }
         let pcmByteLen = data.count - headerBytes
+        guard pcmByteLen % 4 == 0 else { return nil }
         let stereoFrames = pcmByteLen / 4
         guard stereoFrames > 0 else { return nil }
 
@@ -117,9 +118,18 @@ enum PcmFrameParser {
         let srRaw: UInt32 = data.withUnsafeBytes { raw in
             UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
         }
+        let sampleRate: Int
+        if srRaw == 0 {
+            sampleRate = 48_000
+        } else if (8_000...192_000).contains(srRaw) {
+            sampleRate = Int(srRaw)
+        } else {
+            return nil
+        }
         let captureTsUs: Int64 = data.withUnsafeBytes { raw in
             Int64(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: Int64.self))
         }
+        guard captureTsUs >= 0 else { return nil }
 
         var samples = [Int16](repeating: 0, count: stereoFrames * 2)
         data.withUnsafeBytes { raw in
@@ -131,7 +141,7 @@ enum PcmFrameParser {
 
         return DecodedAudioFrame(
             seq: seq,
-            sampleRate: srRaw > 0 ? Int(srRaw) : 48_000,
+            sampleRate: sampleRate,
             captureTsUs: captureTsUs,
             samples: samples,
             stereoFrames: stereoFrames
