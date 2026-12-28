@@ -1,6 +1,7 @@
 package com.lanaudiocast.audio
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -105,8 +106,27 @@ class RingPcmBuffer(
             if (prevSeq != null) {
                 val delta = (seq - prevSeq) and 0xFFFF_FFFFL
                 if (delta == 0L) return
-                // Drop stale out-of-order UDP datagram silently without rewinding clock
-                if (delta > 0x8000_0000L) return
+                // Backfill late out-of-order UDP datagram into its pre-zeroed gap slot if still ahead of read head
+                if (delta > 0x8000_0000L) {
+                    val backSteps = (prevSeq - seq) and 0xFFFF_FFFFL
+                    if (backSteps in 1L..MAX_GAP_FILL_CHUNKS) {
+                        val slotStart = writeFrameTotal - (backSteps + 1L) * stereoFrames.toLong()
+                        val minUnread = if (syncedStarted) ceil(readPosFrames).toLong() + 3L else 0L
+                        val oldestValid = max(0L, writeFrameTotal - RING_FRAMES + 64L)
+                        if (slotStart >= max(minUnread, oldestValid) &&
+                            slotStart + stereoFrames <= writeFrameTotal
+                        ) {
+                            var pos = slotStart
+                            for (i in 0 until stereoFrames) {
+                                val idx = ((pos and RING_MASK.toLong()).toInt()) * 2
+                                ring[idx] = pcmStereo[i * 2]
+                                ring[idx + 1] = pcmStereo[i * 2 + 1]
+                                pos++
+                            }
+                        }
+                    }
+                    return
+                }
                 if (delta in 2L..MAX_GAP_FILL_CHUNKS) {
                     val missingFrames = ((delta - 1L) * stereoFrames).toInt()
                     writeSilenceLocked(missingFrames)

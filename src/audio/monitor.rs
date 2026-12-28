@@ -102,6 +102,32 @@ impl MonitorSyncRing {
             if delta == 0 {
                 return;
             }
+            if delta > 0x8000_0000 {
+                let back_steps = prev.wrapping_sub(chunk.seq);
+                if (1..=25).contains(&back_steps) {
+                    let slot_start =
+                        self.write_frame_total - (back_steps as i64 + 1) * frames as i64;
+                    let min_unread = if self.synced_started {
+                        self.read_pos_frames.ceil() as i64 + 3
+                    } else {
+                        0
+                    };
+                    let oldest_valid = (self.write_frame_total - RING_FRAMES as i64 + 64).max(0);
+                    if slot_start >= min_unread.max(oldest_valid)
+                        && slot_start + frames as i64 <= self.write_frame_total
+                    {
+                        const INV: f32 = 1.0 / 32768.0;
+                        for (i, frame_bytes) in chunk.pcm_bytes.as_chunks::<4>().0.iter().enumerate()
+                        {
+                            let l = i16::from_le_bytes([frame_bytes[0], frame_bytes[1]]) as f32 * INV;
+                            let r = i16::from_le_bytes([frame_bytes[2], frame_bytes[3]]) as f32 * INV;
+                            let idx = ((slot_start + i as i64) as usize) & RING_MASK;
+                            self.ring[idx] = [l, r];
+                        }
+                    }
+                }
+                return;
+            }
             if delta > 1 && delta <= 25 {
                 let missing = (delta - 1) as usize * frames;
                 for _ in 0..missing {

@@ -141,7 +141,24 @@ final class AudioSyncEngine {
         if let prev = lastSeq {
             let delta = frame.seq &- prev
             if delta == 0 { return }
-            if delta > 0x8000_0000 { return }
+            if delta > 0x8000_0000 {
+                let backSteps = prev &- frame.seq
+                if backSteps >= 1 && backSteps <= 25 {
+                    let slotStart = writeFrameTotal - Int64(backSteps + 1) * Int64(frame.stereoFrames)
+                    let minUnread: Int64 = syncedStarted ? (Int64(ceil(readPosFrames)) + 3) : 0
+                    let oldestValid = max(Int64(0), writeFrameTotal - Int64(Self.ringFrames) + 64)
+                    if slotStart >= max(minUnread, oldestValid) &&
+                        slotStart + Int64(frame.stereoFrames) <= writeFrameTotal {
+                        let inv: Float = 1.0 / 32768.0
+                        for i in 0..<frame.stereoFrames {
+                            let idx = Int((slotStart + Int64(i)) & Int64(Self.ringMask)) * 2
+                            ring[idx] = Float(frame.samples[i * 2]) * inv
+                            ring[idx + 1] = Float(frame.samples[i * 2 + 1]) * inv
+                        }
+                    }
+                }
+                return
+            }
             if delta > 1 && delta <= 25 {
                 let missing = Int(delta - 1) * frame.stereoFrames
                 for _ in 0..<missing {
