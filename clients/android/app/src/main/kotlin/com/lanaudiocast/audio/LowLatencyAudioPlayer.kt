@@ -8,6 +8,7 @@ import android.os.Process
 import com.lanaudiocast.model.AudioRouteInfo
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -34,12 +35,17 @@ class LowLatencyAudioPlayer(
 
     private val running = AtomicBoolean(false)
     private var renderThread: Thread? = null
+    private val lastRenderHeartbeatMs = AtomicLong(0L)
 
     private val syncDelayMs = AtomicInteger(80)
     private val manualOffsetMs = AtomicInteger(0)
     private val gainBits = AtomicInteger(java.lang.Float.floatToIntBits(1.0f))
     private val autoHwCompEnabled = AtomicBoolean(true)
     private val routeRef = AtomicReference(AudioRouteInfo())
+
+    fun isAlive(): Boolean = running.get()
+
+    fun lastHeartbeatMs(): Long = lastRenderHeartbeatMs.get()
 
     fun setSyncDelayMs(ms: Int) {
         syncDelayMs.set(ms.coerceIn(25, 1200))
@@ -65,6 +71,7 @@ class LowLatencyAudioPlayer(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        lastRenderHeartbeatMs.set(System.currentTimeMillis())
         renderThread = Thread(::runRenderLoop, "lan-audio-render").apply {
             priority = Thread.MAX_PRIORITY
             start()
@@ -81,6 +88,65 @@ class LowLatencyAudioPlayer(
         renderThread = null
     }
 
+    private fun createAudioTrack(
+        bufferSizeBytes: Int,
+        channelMask: Int,
+        encoding: Int,
+    ): AudioTrack {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setEncoding(encoding)
+            .setChannelMask(channelMask)
+            .build()
+
+        val lowLatencyTrack = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferSizeBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+        }.getOrNull()
+
+        if (lowLatencyTrack != null && lowLatencyTrack.state == AudioTrack.STATE_INITIALIZED) {
+            return lowLatencyTrack
+        }
+        runCatching { lowLatencyTrack?.release() }
+
+        val standardTrack = AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferSizeBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            .build()
+        check(standardTrack.state == AudioTrack.STATE_INITIALIZED) {
+            "AudioTrack failed to initialize"
+        }
+        return standardTrack
+    }
+
+    private fun releaseTrackQuietly(track: AudioTrack?) {
+        if (track == null) return
+        try {
+            track.pause()
+        } catch (_: Throwable) {
+        }
+        try {
+            track.flush()
+        } catch (_: Throwable) {
+        }
+        try {
+            track.release()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun runRenderLoop() {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -92,25 +158,6 @@ class LowLatencyAudioPlayer(
         val minBufBytes = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
             .coerceAtLeast(sampleRate / 40 * 4) // >= 25ms floor
         val bufferSizeBytes = maxOf(minBufBytes, 48 * 25 * 4) // 25ms ultra-low-latency stereo buffer
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(encoding)
-                    .setChannelMask(channelMask)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferSizeBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
 
         // 5ms render blocks (240 stereo frames at 48kHz) -> ultra-tight timing & snappy RMS visuals
         val blockFrames = sampleRate / 200
@@ -124,11 +171,17 @@ class LowLatencyAudioPlayer(
         var hwTimestampLocked = false
         var lastStatsPushNs = 0L
         var lastRouteKey = routeRef.get().deviceKey
+        var recreateFailures = 0
+        var track: AudioTrack? = null
 
         try {
-            track.play()
+            val initialTrack = createAudioTrack(bufferSizeBytes, channelMask, encoding)
+            track = initialTrack
+            initialTrack.play()
+            lastRenderHeartbeatMs.set(System.currentTimeMillis())
 
             while (running.get() && !Thread.currentThread().isInterrupted) {
+                val activeTrack = track ?: break
                 val nowNs = System.nanoTime()
                 val nowMs = nowNs / 1_000_000.0
                 val curRoute = routeRef.get()
@@ -143,7 +196,7 @@ class LowLatencyAudioPlayer(
                 }
 
                 // Query physical hardware AudioTimestamp with strict monotonic sanity gating
-                if (track.getTimestamp(ts)) {
+                if (activeTrack.getTimestamp(ts)) {
                     val tsDeltaNs = nowNs - ts.nanoTime
                     if (ts.framePosition > 0L && ts.nanoTime > 0L && tsDeltaNs in -5_000_000L..1_000_000_000L) {
                         if (ts.framePosition > lastValidTsFramePos) {
@@ -187,11 +240,34 @@ class LowLatencyAudioPlayer(
                     gain = gain,
                 )
 
-                val written = track.write(outBuf, 0, outBuf.size, AudioTrack.WRITE_BLOCKING)
+                val written = activeTrack.write(outBuf, 0, outBuf.size, AudioTrack.WRITE_BLOCKING)
                 if (written > 0) {
                     totalFramesWritten += (written / 2)
+                    recreateFailures = 0
+                    lastRenderHeartbeatMs.set(System.currentTimeMillis())
                 } else if (written < 0) {
-                    break
+                    if (!running.get() || Thread.currentThread().isInterrupted) break
+                    releaseTrackQuietly(activeTrack)
+                    track = null
+                    recreateFailures++
+                    if (recreateFailures > 5) {
+                        break
+                    }
+                    Thread.sleep(60L)
+                    val replacement = runCatching {
+                        createAudioTrack(bufferSizeBytes, channelMask, encoding).also { it.play() }
+                    }.getOrNull()
+                    if (replacement == null) {
+                        continue
+                    }
+                    track = replacement
+                    totalFramesWritten = 0L
+                    lastValidTsFramePos = -1L
+                    stableTsHits = 0
+                    hwTimestampLocked = false
+                    ringBuffer.requestResync()
+                    lastRenderHeartbeatMs.set(System.currentTimeMillis())
+                    continue
                 }
 
                 // Publish UI stats at ~20 Hz (50ms) so Compose visuals glide effortlessly
@@ -213,12 +289,8 @@ class LowLatencyAudioPlayer(
             }
         } catch (_: Throwable) {
         } finally {
-            try {
-                track.pause()
-                track.flush()
-                track.release()
-            } catch (_: Throwable) {
-            }
+            running.set(false)
+            releaseTrackQuietly(track)
         }
     }
 }

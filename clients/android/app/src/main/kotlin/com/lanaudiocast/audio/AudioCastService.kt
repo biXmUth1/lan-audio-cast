@@ -395,15 +395,22 @@ class AudioCastService : Service() {
             )
         }
 
-        // PCM flow watchdog: if stream stalls for >4s (e.g. host restarted or Wi-Fi dropped silently), auto-recover!
+        // PCM & render flow watchdog: recover automatically if network stream or AudioTrack HAL stalls >4s
         lastPcmFrameMs.set(System.currentTimeMillis())
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             while (isActive && wantsPlayback) {
                 delay(1_500L)
-                val silentFor = System.currentTimeMillis() - lastPcmFrameMs.get()
+                val now = System.currentTimeMillis()
+                val silentFor = now - lastPcmFrameMs.get()
+                val curPlayer = audioPlayer
+                val renderStalled = curPlayer != null &&
+                    (!curPlayer.isAlive() || (now - curPlayer.lastHeartbeatMs() > 4_000L))
                 if (silentFor > 4_000L && wantsPlayback) {
                     scheduleReconnect("Audio stream stalled")
+                    break
+                } else if (renderStalled && wantsPlayback) {
+                    scheduleReconnect("Audio output reset — recovering")
                     break
                 }
             }
