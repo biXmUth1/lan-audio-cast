@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,9 +23,11 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -110,10 +113,41 @@ class MainActivity : ComponentActivity() {
                 val recentHosts by hostRepository.recentHosts.collectAsState(initial = emptyList())
                 val updateState by updateManager.state.collectAsState()
                 val skippedTag by hostRepository.skippedUpdateTag.collectAsState(initial = null)
-                var showUpdateSheet by remember { mutableStateOf(false) }
+                var showUpdateSheet by rememberSaveable { mutableStateOf(false) }
 
-                var onReceiverScreen by remember {
+                var onReceiverScreen by rememberSaveable {
                     mutableStateOf(session.host != null && session.phase != PlaybackPhase.IDLE)
+                }
+                var savedHostIp by rememberSaveable { mutableStateOf(session.host?.ip ?: "") }
+                var savedHostPort by rememberSaveable { mutableIntStateOf(session.host?.port ?: 8080) }
+                var savedHostName by rememberSaveable { mutableStateOf(session.host?.hostName ?: "") }
+
+                BackHandler(enabled = onReceiverScreen) {
+                    onReceiverScreen = false
+                }
+
+                // Re-hydrate selected host cleanly after Activity rotation or background process death
+                LaunchedEffect(onReceiverScreen, session.host, savedHostIp, savedHostPort, recentHosts, discoveredHosts) {
+                    val activeHost = session.host
+                    if (activeHost != null) {
+                        savedHostIp = activeHost.ip
+                        savedHostPort = activeHost.port
+                        savedHostName = activeHost.hostName
+                    } else if (onReceiverScreen) {
+                        if (savedHostIp.isNotBlank()) {
+                            val key = "$savedHostIp:$savedHostPort"
+                            val matched = discoveredHosts.firstOrNull { it.addressKey == key }
+                                ?: recentHosts.firstOrNull { it.addressKey == key }
+                                ?: HostEndpoint(
+                                    ip = savedHostIp,
+                                    port = savedHostPort,
+                                    hostName = savedHostName.ifBlank { savedHostIp },
+                                )
+                            AudioCastController.selectHost(matched)
+                        } else {
+                            onReceiverScreen = false
+                        }
+                    }
                 }
 
                 // Auto-open update sheet once if a non-skipped release was discovered
@@ -143,6 +177,9 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun openHost(host: HostEndpoint) {
+                    savedHostIp = host.ip
+                    savedHostPort = host.port
+                    savedHostName = host.hostName
                     AudioCastController.selectHost(host)
                     scope.launch { hostRepository.rememberHost(host) }
                     onReceiverScreen = true

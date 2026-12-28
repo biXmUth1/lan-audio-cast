@@ -941,7 +941,7 @@ class AudioCastService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("LAN Audio Cast")
             .setContentText(subtitle)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_cast)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
