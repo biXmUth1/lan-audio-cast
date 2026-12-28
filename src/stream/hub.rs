@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -138,6 +138,7 @@ pub struct AppState {
     pub chirp_tx: broadcast::Sender<ChirpScheduleEvent>,
     pub controls: SharedAudioControls,
     pub ffmpeg_available: bool,
+    udp_audio_port: AtomicU16,
     sync_delay_ms: Arc<AtomicU32>,
     manual_sync_delay_ms: AtomicU32,
     auto_sync_delay: AtomicBool,
@@ -176,6 +177,7 @@ impl AppState {
             chirp_tx,
             controls: Arc::new(AudioControls::default()),
             ffmpeg_available,
+            udp_audio_port: AtomicU16::new(0),
             sync_delay_ms: Arc::new(AtomicU32::new(DEFAULT_SYNC_DELAY_MS)),
             manual_sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             auto_sync_delay: AtomicBool::new(true),
@@ -188,6 +190,15 @@ impl AppState {
             kicked_mp3_ips: RwLock::new(HashMap::new()),
             shutdown_tx,
         })
+    }
+
+    pub fn set_udp_audio_port(&self, port: u16) {
+        self.udp_audio_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn udp_audio_port(&self) -> Option<u16> {
+        let port = self.udp_audio_port.load(Ordering::Relaxed);
+        (port > 0).then_some(port)
     }
 
     pub fn sync_delay_ms(&self) -> u32 {

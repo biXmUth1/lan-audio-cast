@@ -386,18 +386,25 @@ async fn handle_ws_audio(
     let mut shutdown_rx = state.subscribe_shutdown();
     let mut sync_delay_rx = state.subscribe_sync_delay();
     let mut chirp_rx = state.subscribe_chirps();
-    let udp_token_hex = state
-        .client_udp_token(client_id)
-        .map(|t| format!("{t:016x}"));
+    let bound_udp_port = state.udp_audio_port();
+    let udp_token_hex = if bound_udp_port.is_some() {
+        state
+            .client_udp_token(client_id)
+            .map(|t| format!("{t:016x}"))
+    } else {
+        None
+    };
 
-    let initial_cfg = serde_json::json!({
+    let mut cfg_obj = serde_json::json!({
         "type": "sync_config",
         "sync_delay_ms": *sync_delay_rx.borrow_and_update(),
         "auto_sync_delay": state.is_auto_sync_delay(),
-        "udp_audio_port": UDP_AUDIO_PORT,
-        "udp_token": udp_token_hex,
-    })
-    .to_string();
+    });
+    if let (Some(udp_port), Some(token_hex)) = (bound_udp_port, udp_token_hex) {
+        cfg_obj["udp_audio_port"] = serde_json::json!(udp_port);
+        cfg_obj["udp_token"] = serde_json::json!(token_hex);
+    }
+    let initial_cfg = cfg_obj.to_string();
     if !ws_send_timeout(&mut socket, Message::Text(initial_cfg.into())).await {
         state.unregister_client(client_id);
         return;
@@ -572,9 +579,10 @@ async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
     let listener_url = format!("http://{}:{}", selected_ip, state.port);
     let qr_svg = generate_qr_svg(&listener_url);
 
+    let effective_udp_port = state.udp_audio_port().unwrap_or(UDP_AUDIO_PORT);
     let firewall_command = format!(
         "New-NetFirewallRule -DisplayName \"LAN Audio Cast TCP {}\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -Profile Private; New-NetFirewallRule -DisplayName \"LAN Audio Cast UDP\" -Direction Inbound -Action Allow -Protocol UDP -LocalPort {},{} -Profile Private",
-        state.port, state.port, DISCOVERY_PORT, UDP_AUDIO_PORT
+        state.port, state.port, DISCOVERY_PORT, effective_udp_port
     );
 
     Json(AdminStateResponse {

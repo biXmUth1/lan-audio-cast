@@ -184,6 +184,8 @@ fn run_app(opts: CliOptions) -> Result<()> {
     }
     info!("========================================================");
 
+    let udp_socket = rt.block_on(crate::server::udp_audio::bind_udp_audio_socket(&state));
+
     let discovery_state = Arc::clone(&state);
     let _discovery_handle = rt.spawn(async move {
         let _ = crate::server::discovery::spawn_discovery_service(discovery_state).await;
@@ -191,7 +193,7 @@ fn run_app(opts: CliOptions) -> Result<()> {
 
     let udp_audio_state = Arc::clone(&state);
     let _udp_audio_handle = rt.spawn(async move {
-        let _ = crate::server::udp_audio::spawn_udp_audio_service(udp_audio_state).await;
+        let _ = crate::server::udp_audio::spawn_udp_audio_service(udp_audio_state, udp_socket).await;
     });
 
     let mut shutdown_rx = state.subscribe_shutdown();

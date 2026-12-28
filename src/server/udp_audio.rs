@@ -29,21 +29,61 @@ pub fn parse_udp_heartbeat(buf: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(token_bytes))
 }
 
-/// Spawns non-blocking UDP `:48292` audio transport:
+/// Binds the UDP audio fast-path socket on `:48292` (falling back to an OS-assigned ephemeral UDP port
+/// if `48292` is already occupied) and records the bound port in `AppState`.
+pub async fn bind_udp_audio_socket(state: &AppState) -> Option<UdpSocket> {
+    match UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], UDP_AUDIO_PORT))).await {
+        Ok(s) => {
+            state.set_udp_audio_port(UDP_AUDIO_PORT);
+            info!("UDP low-latency audio fast-path listening on port {UDP_AUDIO_PORT}");
+            Some(s)
+        }
+        Err(primary_err) => {
+            match UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await {
+                Ok(s) => match s.local_addr() {
+                    Ok(addr) if addr.port() > 0 => {
+                        state.set_udp_audio_port(addr.port());
+                        warn!(
+                            "UDP port {UDP_AUDIO_PORT} busy ({primary_err}); bound ephemeral UDP audio port {}",
+                            addr.port()
+                        );
+                        Some(s)
+                    }
+                    _ => {
+                        state.set_udp_audio_port(0);
+                        warn!(
+                            "Could not determine fallback UDP port ({primary_err}); using WebSocket TCP only"
+                        );
+                        None
+                    }
+                },
+                Err(fallback_err) => {
+                    state.set_udp_audio_port(0);
+                    warn!(
+                        "Could not bind UDP audio port {UDP_AUDIO_PORT} ({primary_err}) or ephemeral fallback ({fallback_err}); using WebSocket TCP only"
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Spawns non-blocking UDP audio transport using a pre-bound socket (or binding on demand):
 /// - Accepts 12-byte token heartbeats from authenticated `/ws/audio` peers
 /// - Replies with 12-byte `LACA` ACK so clients verify UDP reachability immediately
 /// - Splits each 10ms `PcmChunk` (1920B) into two 5ms MTU-safe UDP datagrams (976B total)
-pub fn spawn_udp_audio_service(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_udp_audio_service(
+    state: Arc<AppState>,
+    prebound: Option<UdpSocket>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let socket = match UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], UDP_AUDIO_PORT))).await {
-            Ok(s) => {
-                info!("UDP low-latency audio fast-path listening on port {UDP_AUDIO_PORT}");
-                s
-            }
-            Err(err) => {
-                warn!("Could not bind UDP audio port {UDP_AUDIO_PORT} ({err}); using WebSocket TCP only");
-                return;
-            }
+        let socket = match prebound {
+            Some(s) => s,
+            None => match bind_udp_audio_socket(&state).await {
+                Some(s) => s,
+                None => return,
+            },
         };
 
         let mut shutdown_rx = state.subscribe_shutdown();
