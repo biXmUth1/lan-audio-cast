@@ -14,7 +14,9 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -208,6 +210,47 @@ class AudioCastService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var focusPaused = false
+    private var focusDucked = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                focusPaused = false
+                focusDucked = false
+                if (wantsPlayback) {
+                    AudioCastController.stopPlayback(this@AudioCastService)
+                    AudioCastController.updateState {
+                        it.copy(statusMessage = "Paused — another app took audio focus")
+                    }
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusPaused = true
+                focusDucked = false
+                applyGain()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusPaused = false
+                focusDucked = true
+                applyGain()
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                val wasPaused = focusPaused
+                focusPaused = false
+                focusDucked = false
+                applyGain()
+                if (wasPaused && wantsPlayback) {
+                    ringBuffer.requestResync()
+                    wsClient?.sendImmediateSyncPing()
+                    runCatching {
+                        if (mp3Player != null && mp3Player?.isPlaying == false) {
+                            mp3Player?.start()
+                        }
+                    }
+                }
+            }
+        }
+    }
     private var reconnectJob: Job? = null
     private var connectJob: Job? = null
     private var watchdogJob: Job? = null
@@ -371,7 +414,7 @@ class AudioCastService : Service() {
         player.setSyncDelayMs(syncDelayMs)
         player.setManualOffsetMs(snap.manualOffsetMs)
         player.setAutoHardwareCompensation(snap.autoHwComp)
-        player.setGain(if (snap.muted) 0f else snap.volume)
+        player.setGain(effectiveGain())
         player.updateRoute(snap.route)
         player.start()
         audioPlayer = player
@@ -434,10 +477,11 @@ class AudioCastService : Service() {
             setOnPreparedListener { player ->
                 if (!wantsPlayback) return@setOnPreparedListener
                 reconnectAttempt = 0
-                val st = AudioCastController.state.value
-                val vol = if (st.muted) 0f else st.volume
+                val vol = effectiveGain()
                 player.setVolume(vol, vol)
-                player.start()
+                if (!focusPaused) {
+                    player.start()
+                }
                 AudioCastController.updateState {
                     it.copy(
                         phase = PlaybackPhase.LIVE,
@@ -708,6 +752,8 @@ class AudioCastService : Service() {
     }
 
     private fun requestAudioFocus() {
+        focusPaused = false
+        focusDucked = false
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
@@ -716,13 +762,17 @@ class AudioCastService : Service() {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
+            .setAcceptsDelayedFocusGain(true)
             .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(audioFocusListener, Handler(Looper.getMainLooper()))
             .build()
         audioFocusRequest = req
         runCatching { am.requestAudioFocus(req) }
     }
 
     private fun abandonAudioFocus() {
+        focusPaused = false
+        focusDucked = false
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         audioFocusRequest?.let { req ->
             runCatching { am.abandonAudioFocusRequest(req) }
@@ -730,11 +780,21 @@ class AudioCastService : Service() {
         audioFocusRequest = null
     }
 
-    internal fun applyGain() {
+    private fun effectiveGain(): Float {
         val st = AudioCastController.state.value
-        val eff = if (st.muted) 0f else st.volume
+        val base = if (st.muted || focusPaused) 0f else st.volume
+        return if (focusDucked) base * 0.22f else base
+    }
+
+    internal fun applyGain() {
+        val eff = effectiveGain()
         audioPlayer?.setGain(eff)
-        runCatching { mp3Player?.setVolume(eff, eff) }
+        runCatching {
+            mp3Player?.setVolume(eff, eff)
+            if (focusPaused && mp3Player?.isPlaying == true) {
+                mp3Player?.pause()
+            }
+        }
     }
 
     internal fun applyManualOffset(offsetMs: Int) {
