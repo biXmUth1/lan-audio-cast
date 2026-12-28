@@ -355,6 +355,7 @@ fn capture_loop<F, V, D, C>(
     let mut active: Option<ActiveWasapi> = Some(initial);
     let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 6);
     let mut scratch_stereo = Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4);
+    let mut resampler = StreamResampler::new(TARGET_SAMPLE_RATE);
     let mut delay_line = TapeDelayLine::new();
     let mut analyzer = AudioAnalyzer::new();
 
@@ -384,6 +385,7 @@ fn capture_loop<F, V, D, C>(
                         old.stop_quietly();
                     }
                     queue.clear();
+                    resampler.reset();
                     last_reopen_attempt = now_loop - Duration::from_secs(1);
                 }
             }
@@ -420,9 +422,12 @@ fn capture_loop<F, V, D, C>(
 
         // 3. Drain available WASAPI packets into normalized 48kHz stereo i16 queue
         if let Some(ref cur) = active {
-            if let Err(err) =
-                drain_wasapi_packets(&cur.capture_client, cur.native_fmt, &mut scratch_stereo)
-            {
+            if let Err(err) = drain_wasapi_packets(
+                &cur.capture_client,
+                cur.native_fmt,
+                &mut resampler,
+                &mut scratch_stereo,
+            ) {
                 warn!(
                     "WASAPI capture invalidated on '{}' ({err:#}); hot-reconnecting...",
                     cur.device_name
@@ -431,6 +436,7 @@ fn capture_loop<F, V, D, C>(
                     old.stop_quietly();
                 }
                 queue.clear();
+                resampler.reset();
                 last_reopen_attempt = Instant::now() - Duration::from_secs(1);
             }
         }
@@ -552,6 +558,7 @@ fn compute_mono_rms(samples: &[i16]) -> f32 {
 fn drain_wasapi_packets(
     capture_client: &IAudioCaptureClient,
     native_fmt: NativeFormat,
+    resampler: &mut StreamResampler,
     out_stereo_48k: &mut Vec<i16>,
 ) -> Result<()> {
     loop {
@@ -583,13 +590,12 @@ fn drain_wasapi_packets(
                     channels,
                 } => {
                     if is_silent {
-                        let out_frames = scaled_frame_count(num_frames as usize, sample_rate);
-                        out_stereo_48k.resize(out_stereo_48k.len() + out_frames * 2, 0);
+                        resampler.process_silence(num_frames as usize, sample_rate, out_stereo_48k);
                     } else {
                         let total_samples = num_frames as usize * channels as usize;
                         let slice =
                             unsafe { std::slice::from_raw_parts(data_ptr as *const i16, total_samples) };
-                        convert_pcm16_to_stereo_48k(slice, channels, sample_rate, out_stereo_48k);
+                        resampler.process_pcm16(slice, channels, sample_rate, out_stereo_48k);
                     }
                 }
                 NativeFormat::Float32 {
@@ -597,13 +603,12 @@ fn drain_wasapi_packets(
                     channels,
                 } => {
                     if is_silent {
-                        let out_frames = scaled_frame_count(num_frames as usize, sample_rate);
-                        out_stereo_48k.resize(out_stereo_48k.len() + out_frames * 2, 0);
+                        resampler.process_silence(num_frames as usize, sample_rate, out_stereo_48k);
                     } else {
                         let total_samples = num_frames as usize * channels as usize;
                         let slice =
                             unsafe { std::slice::from_raw_parts(data_ptr as *const f32, total_samples) };
-                        convert_f32_to_stereo_48k(slice, channels, sample_rate, out_stereo_48k);
+                        resampler.process_f32(slice, channels, sample_rate, out_stereo_48k);
                     }
                 }
             }
@@ -618,103 +623,209 @@ fn drain_wasapi_packets(
     Ok(())
 }
 
-fn scaled_frame_count(in_frames: usize, src_rate: u32) -> usize {
-    if src_rate == TARGET_SAMPLE_RATE || src_rate == 0 {
-        in_frames
-    } else {
-        ((in_frames as u64 * TARGET_SAMPLE_RATE as u64) / src_rate as u64) as usize
-    }
-}
-
-pub fn convert_pcm16_to_stereo_48k(
-    input: &[i16],
-    channels: u16,
+/// Stateful streaming resampler preserving fractional phase and inter-packet boundary samples
+/// so non-48kHz WASAPI fallback devices (e.g. 44.1 / 88.2 / 96 kHz) never drift or click.
+pub struct StreamResampler {
     src_rate: u32,
-    out: &mut Vec<i16>,
-) {
-    let ch = channels.max(1) as usize;
-    let in_frames = input.len() / ch;
-    if in_frames == 0 {
-        return;
-    }
-
-    if ch == 2 && src_rate == TARGET_SAMPLE_RATE {
-        out.extend_from_slice(&input[..in_frames * 2]);
-        return;
-    }
-
-    let mut stereo = Vec::with_capacity(in_frames * 2);
-    for f in 0..in_frames {
-        let base = f * ch;
-        let l = input[base];
-        let r = if ch >= 2 { input[base + 1] } else { l };
-        stereo.push(l);
-        stereo.push(r);
-    }
-
-    resample_stereo_i16(&stereo, src_rate, TARGET_SAMPLE_RATE, out);
+    dst_rate: u32,
+    phase: f64,
+    prev_frame: Option<[f32; 2]>,
+    scratch: Vec<[f32; 2]>,
 }
 
-pub fn convert_f32_to_stereo_48k(
+impl StreamResampler {
+    pub fn new(dst_rate: u32) -> Self {
+        Self {
+            src_rate: dst_rate,
+            dst_rate: dst_rate.max(1),
+            phase: 0.0,
+            prev_frame: None,
+            scratch: Vec::with_capacity(1024),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.prev_frame = None;
+        self.scratch.clear();
+    }
+
+    fn ensure_rate(&mut self, src_rate: u32) {
+        let clean_rate = if src_rate == 0 { self.dst_rate } else { src_rate };
+        if self.src_rate != clean_rate {
+            self.reset();
+            self.src_rate = clean_rate;
+        }
+    }
+
+    pub fn process_silence(&mut self, in_frames: usize, src_rate: u32, out: &mut Vec<i16>) {
+        if in_frames == 0 {
+            return;
+        }
+        self.ensure_rate(src_rate);
+        if self.src_rate == self.dst_rate {
+            out.resize(out.len() + in_frames * 2, 0);
+            self.prev_frame = Some([0.0, 0.0]);
+            self.phase = 0.0;
+            return;
+        }
+        self.scratch.clear();
+        self.scratch.resize(in_frames, [0.0, 0.0]);
+        self.resample_scratch(out);
+    }
+
+    pub fn process_pcm16(
+        &mut self,
+        input: &[i16],
+        channels: u16,
+        src_rate: u32,
+        out: &mut Vec<i16>,
+    ) {
+        let ch = channels.max(1) as usize;
+        let in_frames = input.len() / ch;
+        if in_frames == 0 {
+            return;
+        }
+        self.ensure_rate(src_rate);
+        if ch == 2 && self.src_rate == self.dst_rate {
+            out.extend_from_slice(&input[..in_frames * 2]);
+            let last_l = input[(in_frames - 1) * 2] as f32;
+            let last_r = input[(in_frames - 1) * 2 + 1] as f32;
+            self.prev_frame = Some([last_l, last_r]);
+            self.phase = 0.0;
+            return;
+        }
+        self.scratch.clear();
+        self.scratch.reserve(in_frames);
+        for f in 0..in_frames {
+            let base = f * ch;
+            let l = input[base] as f32;
+            let r = if ch >= 2 { input[base + 1] as f32 } else { l };
+            self.scratch.push([l, r]);
+        }
+        if self.src_rate == self.dst_rate {
+            out.reserve(in_frames * 2);
+            for &[l, r] in &self.scratch {
+                out.push(l as i16);
+                out.push(r as i16);
+            }
+            self.prev_frame = self.scratch.last().copied();
+            self.phase = 0.0;
+            return;
+        }
+        self.resample_scratch(out);
+    }
+
+    pub fn process_f32(
+        &mut self,
+        input: &[f32],
+        channels: u16,
+        src_rate: u32,
+        out: &mut Vec<i16>,
+    ) {
+        let ch = channels.max(1) as usize;
+        let in_frames = input.len() / ch;
+        if in_frames == 0 {
+            return;
+        }
+        self.ensure_rate(src_rate);
+        self.scratch.clear();
+        self.scratch.reserve(in_frames);
+        for f in 0..in_frames {
+            let base = f * ch;
+            let l = input[base].clamp(-1.0, 1.0) * 32767.0;
+            let r = if ch >= 2 {
+                input[base + 1].clamp(-1.0, 1.0) * 32767.0
+            } else {
+                l
+            };
+            self.scratch.push([l, r]);
+        }
+        if self.src_rate == self.dst_rate {
+            out.reserve(in_frames * 2);
+            for &[l, r] in &self.scratch {
+                out.push(l.round().clamp(-32768.0, 32767.0) as i16);
+                out.push(r.round().clamp(-32768.0, 32767.0) as i16);
+            }
+            self.prev_frame = self.scratch.last().copied();
+            self.phase = 0.0;
+            return;
+        }
+        self.resample_scratch(out);
+    }
+
+    fn resample_scratch(&mut self, out: &mut Vec<i16>) {
+        let in_frames = self.scratch.len();
+        if in_frames == 0 {
+            return;
+        }
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        if self.prev_frame.is_none() && self.phase < 0.0 {
+            self.phase = 0.0;
+        }
+        let est_out = (((in_frames as f64) / step).ceil() as usize + 2) * 2;
+        out.reserve(est_out);
+
+        let max_pos = (in_frames - 1) as f64;
+        while self.phase <= max_pos {
+            let (p0, p1, frac) = if self.phase < 0.0 {
+                let prev = self.prev_frame.unwrap_or(self.scratch[0]);
+                (prev, self.scratch[0], (self.phase + 1.0) as f32)
+            } else {
+                let idx0 = self.phase.floor() as usize;
+                let idx1 = (idx0 + 1).min(in_frames - 1);
+                (
+                    self.scratch[idx0],
+                    self.scratch[idx1],
+                    (self.phase - idx0 as f64) as f32,
+                )
+            };
+
+            let l = (p0[0] + (p1[0] - p0[0]) * frac)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            let r = (p0[1] + (p1[1] - p0[1]) * frac)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            out.push(l);
+            out.push(r);
+            self.phase += step;
+        }
+
+        self.prev_frame = self.scratch.last().copied();
+        self.phase -= in_frames as f64;
+    }
+
+    /// Flushes any held sub-sample tail at end-of-stream using the last input frame.
+    #[cfg(test)]
+    pub fn flush(&mut self, out: &mut Vec<i16>) {
+        if self.src_rate == self.dst_rate {
+            return;
+        }
+        let Some(prev) = self.prev_frame else {
+            return;
+        };
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let l = prev[0].round().clamp(-32768.0, 32767.0) as i16;
+        let r = prev[1].round().clamp(-32768.0, 32767.0) as i16;
+        while self.phase < -1e-9 {
+            out.push(l);
+            out.push(r);
+            self.phase += step;
+        }
+    }
+}
+
+#[cfg(test)]
+fn convert_f32_to_stereo_48k(
     input: &[f32],
     channels: u16,
     src_rate: u32,
     out: &mut Vec<i16>,
 ) {
-    let ch = channels.max(1) as usize;
-    let in_frames = input.len() / ch;
-    if in_frames == 0 {
-        return;
-    }
-
-    let mut stereo = Vec::with_capacity(in_frames * 2);
-    for f in 0..in_frames {
-        let base = f * ch;
-        let l = f32_to_i16(input[base]);
-        let r = if ch >= 2 {
-            f32_to_i16(input[base + 1])
-        } else {
-            l
-        };
-        stereo.push(l);
-        stereo.push(r);
-    }
-
-    resample_stereo_i16(&stereo, src_rate, TARGET_SAMPLE_RATE, out);
-}
-
-fn resample_stereo_i16(stereo: &[i16], src_rate: u32, dst_rate: u32, out: &mut Vec<i16>) {
-    if src_rate == dst_rate || src_rate == 0 {
-        out.extend_from_slice(stereo);
-        return;
-    }
-    let in_frames = stereo.len() / 2;
-    let out_frames = scaled_frame_count(in_frames, src_rate);
-    if out_frames == 0 || in_frames == 0 {
-        return;
-    }
-
-    let ratio = src_rate as f64 / dst_rate as f64;
-    out.reserve(out_frames * 2);
-    for i in 0..out_frames {
-        let src_pos = i as f64 * ratio;
-        let idx0 = (src_pos.floor() as usize).min(in_frames - 1);
-        let idx1 = (idx0 + 1).min(in_frames - 1);
-        let frac = (src_pos - idx0 as f64) as f32;
-
-        let l0 = stereo[idx0 * 2] as f32;
-        let l1 = stereo[idx1 * 2] as f32;
-        let r0 = stereo[idx0 * 2 + 1] as f32;
-        let r1 = stereo[idx1 * 2 + 1] as f32;
-
-        out.push((l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16);
-        out.push((r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16);
-    }
-}
-
-#[inline]
-fn f32_to_i16(s: f32) -> i16 {
-    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+    let mut resampler = StreamResampler::new(TARGET_SAMPLE_RATE);
+    resampler.process_f32(input, channels, src_rate, out);
+    resampler.flush(out);
 }
 
 /// Applies gain & mute in place and computes stereo RMS and peak levels in 0.0..=1.0.
