@@ -19,6 +19,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, warn};
@@ -366,6 +367,13 @@ fn handle_sync_ping_text(text: &str, t2_us: i64, sync_delay_ms: u32) -> Option<S
     )
 }
 
+async fn ws_send_timeout(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(4), socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_ws_audio(
     mut socket: WebSocket,
     state: Arc<AppState>,
@@ -390,10 +398,15 @@ async fn handle_ws_audio(
         "udp_token": udp_token_hex,
     })
     .to_string();
-    if socket.send(Message::Text(initial_cfg.into())).await.is_err() {
+    if !ws_send_timeout(&mut socket, Message::Text(initial_cfg.into())).await {
         state.unregister_client(client_id);
         return;
     }
+
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(10));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_tick.tick().await;
+    let mut last_client_rx = Instant::now();
 
     loop {
         tokio::select! {
@@ -405,51 +418,71 @@ async fn handle_ws_audio(
                     "reason": "Disconnected by host",
                 })
                 .to_string();
-                let _ = socket.send(Message::Text(kick_msg.into())).await;
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
+                let _ = ws_send_timeout(&mut socket, Message::Text(kick_msg.into())).await;
+                let _ = ws_send_timeout(
+                    &mut socket,
+                    Message::Close(Some(CloseFrame {
                         code: 4000,
                         reason: "kicked_by_host".into(),
-                    })))
-                    .await;
+                    })),
+                )
+                .await;
                 break;
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = ws_send_timeout(&mut socket, Message::Close(None)).await;
                     break;
                 }
             }
             incoming = socket.next() => {
                 match incoming {
-                    Some(Ok(Message::Text(txt))) => {
-                        let t2_us = server_now_us();
-                        if let Some(pong) = handle_sync_ping_text(&txt, t2_us, state.sync_delay_ms()) {
-                            if socket.send(Message::Text(pong.into())).await.is_err() {
-                                break;
-                            }
-                        } else if let Some(telemetry) = handle_client_telemetry_text(&txt) {
-                            state.update_client_telemetry(client_id, telemetry);
-                        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            match v["type"].as_str() {
-                                Some("udp_fallback") => state.mark_udp_fallback(client_id),
-                                Some("request_acoustic_chirp") if !state.request_acoustic_chirp() => {
-                                    let busy = serde_json::json!({
-                                        "type": "acoustic_chirp_busy",
-                                    })
-                                    .to_string();
-                                    let _ = socket.send(Message::Text(busy.into())).await;
+                    Some(Ok(msg)) => {
+                        last_client_rx = Instant::now();
+                        match msg {
+                            Message::Text(txt) => {
+                                let t2_us = server_now_us();
+                                if let Some(pong) = handle_sync_ping_text(&txt, t2_us, state.sync_delay_ms()) {
+                                    if !ws_send_timeout(&mut socket, Message::Text(pong.into())).await {
+                                        break;
+                                    }
+                                } else if let Some(telemetry) = handle_client_telemetry_text(&txt) {
+                                    state.update_client_telemetry(client_id, telemetry);
+                                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                    match v["type"].as_str() {
+                                        Some("udp_fallback") => state.mark_udp_fallback(client_id),
+                                        Some("request_acoustic_chirp") if !state.request_acoustic_chirp() => {
+                                            let busy = serde_json::json!({
+                                                "type": "acoustic_chirp_busy",
+                                            })
+                                            .to_string();
+                                            if !ws_send_timeout(&mut socket, Message::Text(busy.into())).await {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                _ => {}
                             }
+                            Message::Close(_) => break,
+                            Message::Ping(payload) => {
+                                if !ws_send_timeout(&mut socket, Message::Pong(payload)).await {
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Ping(payload))) => {
-                        let _ = socket.send(Message::Pong(payload)).await;
-                    }
-                    Some(Err(_)) => break,
-                    _ => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+            _ = keepalive_tick.tick() => {
+                if last_client_rx.elapsed() > Duration::from_secs(35) {
+                    debug!("Evicting unresponsive half-open WS client {client_id}");
+                    break;
+                }
+                if !ws_send_timeout(&mut socket, Message::Ping(Bytes::new())).await {
+                    break;
                 }
             }
             Ok(ev) = chirp_rx.recv() => {
@@ -463,7 +496,7 @@ async fn handle_ws_audio(
                     "f1_hz": ev.f1_hz,
                 })
                 .to_string();
-                if socket.send(Message::Text(msg.into())).await.is_err() {
+                if !ws_send_timeout(&mut socket, Message::Text(msg.into())).await {
                     break;
                 }
             }
@@ -475,7 +508,7 @@ async fn handle_ws_audio(
                     "auto_sync_delay": state.is_auto_sync_delay(),
                 })
                 .to_string();
-                if socket.send(Message::Text(msg.into())).await.is_err() {
+                if !ws_send_timeout(&mut socket, Message::Text(msg.into())).await {
                     break;
                 }
             }
@@ -491,7 +524,7 @@ async fn handle_ws_audio(
                             pcm.capture_ts_us,
                             &pcm.pcm_bytes,
                         );
-                        if socket.send(Message::Binary(frame)).await.is_err() {
+                        if !ws_send_timeout(&mut socket, Message::Binary(frame)).await {
                             break;
                         }
                     }
@@ -695,7 +728,9 @@ async fn handle_admin_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(Message::Ping(p))) => {
-                        let _ = socket.send(Message::Pong(p)).await;
+                        if !ws_send_timeout(&mut socket, Message::Pong(p)).await {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -704,7 +739,7 @@ async fn handle_admin_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 match event {
                     Ok(ev) => {
                         if let Ok(json) = serde_json::to_string(&ev) {
-                            if socket.send(Message::Text(json.into())).await.is_err() {
+                            if !ws_send_timeout(&mut socket, Message::Text(json.into())).await {
                                 break;
                             }
                         }
