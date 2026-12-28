@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -102,16 +103,25 @@ object GitHubReleaseParser {
         if (!SemVer.isNewer(currentVersion, dto.tag_name)) return null
 
         val apkAsset = dto.assets.firstOrNull {
-            it.name.endsWith(".apk", ignoreCase = true) && it.browser_download_url.isNotBlank()
+            val url = it.browser_download_url.trim()
+            it.name.endsWith(".apk", ignoreCase = true) &&
+                url.startsWith("https://", ignoreCase = true)
         } ?: return null
+
+        val safeFileName = File(apkAsset.name).name
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank { "lan-audio-cast-update.apk" }
+        val safeHtmlUrl = dto.html_url.trim().takeIf {
+            it.startsWith("https://", ignoreCase = true)
+        }.orEmpty()
 
         return AppReleaseInfo(
             version = dto.tag_name.trim().removePrefix("v").removePrefix("V"),
             tagName = dto.tag_name,
             releaseNotes = dto.body.trim().ifEmpty { "Performance, stability, and sync improvements." },
-            htmlUrl = dto.html_url,
-            apkDownloadUrl = apkAsset.browser_download_url,
-            apkFileName = apkAsset.name,
+            htmlUrl = safeHtmlUrl,
+            apkDownloadUrl = apkAsset.browser_download_url.trim(),
+            apkFileName = safeFileName,
             apkSizeBytes = apkAsset.size,
         )
     }
@@ -132,6 +142,8 @@ class AppUpdateManager(private val context: Context) {
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
+    private val opMutex = Mutex()
+    @Volatile
     private var lastCheckedAtMs = 0L
 
     fun currentVersionName(): String = BuildConfig.VERSION_NAME
@@ -141,121 +153,141 @@ class AppUpdateManager(private val context: Context) {
         if (!force && now - lastCheckedAtMs < CHECK_COOLDOWN_MS && _state.value !is UpdateUiState.Error) {
             return
         }
-        _state.value = UpdateUiState.Checking
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                val req = Request.Builder()
-                    .url(LATEST_RELEASE_URL)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "LanAudioCast-Android/${BuildConfig.VERSION_NAME}")
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        if (resp.code == 404) return@runCatching null // No releases published yet
-                        throw IllegalStateException("GitHub API HTTP ${resp.code}")
+        if (_state.value is UpdateUiState.Downloading) return
+        if (!opMutex.tryLock()) return
+        try {
+            _state.value = UpdateUiState.Checking
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(LATEST_RELEASE_URL)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "LanAudioCast-Android/${BuildConfig.VERSION_NAME}")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        check(resp.request.url.isHttps) { "Refusing non-HTTPS update metadata response" }
+                        if (!resp.isSuccessful) {
+                            if (resp.code == 404) return@runCatching null // No releases published yet
+                            throw IllegalStateException("GitHub API HTTP ${resp.code}")
+                        }
+                        val body = resp.body?.string() ?: throw IllegalStateException("Empty release body")
+                        GitHubReleaseParser.parseLatestApkRelease(body, BuildConfig.VERSION_NAME)
                     }
-                    val body = resp.body?.string() ?: throw IllegalStateException("Empty release body")
-                    GitHubReleaseParser.parseLatestApkRelease(body, BuildConfig.VERSION_NAME)
                 }
             }
+            lastCheckedAtMs = System.currentTimeMillis()
+            result.fold(
+                onSuccess = { release ->
+                    _state.value = if (release != null) {
+                        UpdateUiState.Available(release)
+                    } else {
+                        UpdateUiState.UpToDate
+                    }
+                },
+                onFailure = { err ->
+                    _state.value = if (force) {
+                        UpdateUiState.Error(err.message ?: "Could not check GitHub Releases")
+                    } else {
+                        UpdateUiState.Idle
+                    }
+                },
+            )
+        } finally {
+            opMutex.unlock()
         }
-        lastCheckedAtMs = System.currentTimeMillis()
-        result.fold(
-            onSuccess = { release ->
-                _state.value = if (release != null) {
-                    UpdateUiState.Available(release)
-                } else {
-                    UpdateUiState.UpToDate
-                }
-            },
-            onFailure = { err ->
-                _state.value = if (force) {
-                    UpdateUiState.Error(err.message ?: "Could not check GitHub Releases")
-                } else {
-                    UpdateUiState.Idle
-                }
-            },
-        )
     }
 
     suspend fun downloadAndInstall(release: AppReleaseInfo) {
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // Remove stale APK files before downloading
-        updatesDir.listFiles()?.forEach { file ->
-            if (file.name != release.apkFileName) {
-                runCatching { file.delete() }
-            }
+        if (!release.apkDownloadUrl.startsWith("https://", ignoreCase = true)) {
+            _state.value = UpdateUiState.Error("Blocked non-HTTPS APK download URL", release)
+            return
         }
-        val destFile = File(updatesDir, release.apkFileName)
-        _state.value = UpdateUiState.Downloading(
-            release = release,
-            progress = 0f,
-            downloadedMb = 0f,
-            totalMb = (release.apkSizeBytes / (1024f * 1024f)).coerceAtLeast(0f),
-        )
+        if (!opMutex.tryLock()) return
+        try {
+            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val safeFileName = File(release.apkFileName).name
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .ifBlank { "lan-audio-cast-update.apk" }
+            // Remove stale APK files before downloading
+            updatesDir.listFiles()?.forEach { file ->
+                if (file.name != safeFileName) {
+                    runCatching { file.delete() }
+                }
+            }
+            val destFile = File(updatesDir, safeFileName)
+            _state.value = UpdateUiState.Downloading(
+                release = release,
+                progress = 0f,
+                downloadedMb = 0f,
+                totalMb = (release.apkSizeBytes / (1024f * 1024f)).coerceAtLeast(0f),
+            )
 
-        val dlResult = withContext(Dispatchers.IO) {
-            runCatching {
-                val req = Request.Builder()
-                    .url(release.apkDownloadUrl)
-                    .header("User-Agent", "LanAudioCast-Android/${BuildConfig.VERSION_NAME}")
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("Download failed (HTTP ${resp.code})")
-                    }
-                    val body = resp.body ?: throw IllegalStateException("Empty APK stream")
-                    val total = body.contentLength().takeIf { it > 0 } ?: release.apkSizeBytes.coerceAtLeast(1L)
-                    val tmpFile = File(updatesDir, "${release.apkFileName}.part")
-                    body.byteStream().use { input ->
-                        tmpFile.outputStream().use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            var downloaded = 0L
-                            var lastUiAt = 0L
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read < 0) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiAt >= 80L || downloaded >= total) {
-                                    lastUiAt = now
-                                    _state.value = UpdateUiState.Downloading(
-                                        release = release,
-                                        progress = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f),
-                                        downloadedMb = downloaded / (1024f * 1024f),
-                                        totalMb = total / (1024f * 1024f),
-                                    )
+            val dlResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(release.apkDownloadUrl)
+                        .header("User-Agent", "LanAudioCast-Android/${BuildConfig.VERSION_NAME}")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        check(resp.request.url.isHttps) { "Blocked non-HTTPS redirect during APK download" }
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("Download failed (HTTP ${resp.code})")
+                        }
+                        val body = resp.body ?: throw IllegalStateException("Empty APK stream")
+                        val total = body.contentLength().takeIf { it > 0 } ?: release.apkSizeBytes.coerceAtLeast(1L)
+                        val tmpFile = File(updatesDir, "$safeFileName.part")
+                        body.byteStream().use { input ->
+                            tmpFile.outputStream().use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                var downloaded = 0L
+                                var lastUiAt = 0L
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read < 0) break
+                                    output.write(buf, 0, read)
+                                    downloaded += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiAt >= 80L || downloaded >= total) {
+                                        lastUiAt = now
+                                        _state.value = UpdateUiState.Downloading(
+                                            release = release,
+                                            progress = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                            downloadedMb = downloaded / (1024f * 1024f),
+                                            totalMb = total / (1024f * 1024f),
+                                        )
+                                    }
                                 }
                             }
                         }
+                        if (!tmpFile.renameTo(destFile)) {
+                            tmpFile.copyTo(destFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        verifyApkArchive(destFile)
                     }
-                    if (!tmpFile.renameTo(destFile)) {
-                        tmpFile.copyTo(destFile, overwrite = true)
-                        tmpFile.delete()
-                    }
-                    verifyApkArchive(destFile)
                 }
             }
-        }
 
-        dlResult.fold(
-            onSuccess = {
-                if (canInstallPackages()) {
-                    _state.value = UpdateUiState.ReadyToInstall(release, destFile)
-                    launchInstaller(destFile)
-                } else {
-                    _state.value = UpdateUiState.NeedsInstallPermission(release, destFile)
-                }
-            },
-            onFailure = { err ->
-                runCatching { destFile.delete() }
-                _state.value = UpdateUiState.Error(
-                    message = err.message ?: "APK download failed",
-                    release = release,
-                )
-            },
-        )
+            dlResult.fold(
+                onSuccess = {
+                    if (canInstallPackages()) {
+                        _state.value = UpdateUiState.ReadyToInstall(release, destFile)
+                        launchInstaller(destFile)
+                    } else {
+                        _state.value = UpdateUiState.NeedsInstallPermission(release, destFile)
+                    }
+                },
+                onFailure = { err ->
+                    runCatching { destFile.delete() }
+                    _state.value = UpdateUiState.Error(
+                        message = err.message ?: "APK download failed",
+                        release = release,
+                    )
+                },
+            )
+        } finally {
+            opMutex.unlock()
+        }
     }
 
     fun canInstallPackages(): Boolean =
@@ -279,16 +311,34 @@ class AppUpdateManager(private val context: Context) {
     }
 
     fun launchInstaller(apkFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile,
-        )
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val currentRel = when (val st = _state.value) {
+            is UpdateUiState.ReadyToInstall -> st.release
+            is UpdateUiState.NeedsInstallPermission -> st.release
+            is UpdateUiState.Available -> st.release
+            is UpdateUiState.Error -> st.release
+            else -> null
         }
-        runCatching { context.startActivity(intent) }
+        if (!apkFile.exists()) {
+            _state.value = UpdateUiState.Error("Downloaded APK file is no longer in cache", currentRel)
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        }.onFailure { err ->
+            _state.value = UpdateUiState.Error(
+                message = "Could not open Android installer: ${err.message ?: err.javaClass.simpleName}",
+                release = currentRel,
+            )
+        }
     }
 
     private fun verifyApkArchive(apkFile: File) {
