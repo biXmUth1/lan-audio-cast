@@ -11,8 +11,22 @@ final class AudioUdpClient {
     var onFallbackToWs: (() -> Void)?
 
     private let queue = DispatchQueue(label: "com.lanaudiocast.udp", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var healthyState = false
     private var fd: Int32 = -1
     private var running = false
+
+    var isHealthy: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return healthyState
+    }
+
+    private func setHealthy(_ value: Bool) {
+        stateLock.lock()
+        healthyState = value
+        stateLock.unlock()
+    }
 
     func start(hostIp: String, udpPort: UInt16, tokenHex: String) {
         stop()
@@ -31,6 +45,7 @@ final class AudioUdpClient {
 
     func stop() {
         running = false
+        setHealthy(false)
         queue.async { [weak self] in
             guard let self else { return }
             if self.fd >= 0 {
@@ -79,6 +94,7 @@ final class AudioUdpClient {
                 if n >= 12 && Array(buf[0..<4]) == Self.ackMagic {
                     if !udpHealthy {
                         udpHealthy = true
+                        setHealthy(true)
                         lastAudioEpoch = now
                         DispatchQueue.main.async { self.onUdpActive?(true) }
                     }
@@ -87,6 +103,7 @@ final class AudioUdpClient {
                 if let frame = PcmFrameParser.parse(data) {
                     if !udpHealthy {
                         udpHealthy = true
+                        setHealthy(true)
                         DispatchQueue.main.async { self.onUdpActive?(true) }
                     }
                     lastAudioEpoch = now
@@ -97,6 +114,7 @@ final class AudioUdpClient {
                 if (!udpHealthy && cur - startEpoch > 0.65) ||
                    (udpHealthy && lastAudioEpoch > 0 && cur - lastAudioEpoch > 0.7) {
                     running = false
+                    setHealthy(false)
                     DispatchQueue.main.async {
                         self.onUdpActive?(false)
                         self.onFallbackToWs?()

@@ -48,6 +48,8 @@ class AudioUdpClient(
     private val udpHealthy = AtomicBoolean(false)
     private val lastAudioRxMs = AtomicLong(0L)
 
+    fun isHealthy(): Boolean = udpHealthy.get()
+
     fun start(hostIp: String, udpPort: Int, tokenHex: String, scope: CoroutineScope) {
         stop()
         val hbBytes = buildHeartbeatPacket(tokenHex) ?: return

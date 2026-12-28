@@ -538,6 +538,9 @@ class AudioCastService : Service() {
         return AudioWebSocketClient(
             clockSync = clockSync,
             onAudioFrame = { frame ->
+                if (udpClient?.isHealthy() == true) {
+                    return@AudioWebSocketClient
+                }
                 lastPcmFrameMs.set(System.currentTimeMillis())
                 ringBuffer.pushChunk(
                     seq = frame.seq,

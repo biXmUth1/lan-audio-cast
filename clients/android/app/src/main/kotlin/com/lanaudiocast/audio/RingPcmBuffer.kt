@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -91,7 +92,10 @@ class RingPcmBuffer(
             if (stereoFrames <= 0 || pcmStereo.size < stereoFrames * 2) return
 
             val captureTsMs = captureTsUs / 1000.0
-            if (lastSourceWasUdp != null && lastSourceWasUdp != fromUdp) {
+            val chunkDurMs = stereoFrames * 1000.0 / sampleRate
+            val chunkEndCaptureMs = captureTsMs + chunkDurMs
+            val transportSwitched = lastSourceWasUdp != null && lastSourceWasUdp != fromUdp
+            if (transportSwitched) {
                 // Smoothly transition seq namespaces when switching between UDP 5ms and WS 10ms
                 lastSeq = null
             }
@@ -114,19 +118,55 @@ class RingPcmBuffer(
                     smoothedErrorMs = 0.0
                     integralErrTerm = 0.0
                     currentPllRate = 1.0
+                    writeEndCaptureMs = 0.0
+                }
+            } else if (transportSwitched && hasAudio && writeFrameTotal > 0L) {
+                val gapMs = captureTsMs - writeEndCaptureMs
+                if (gapMs > 0.5 && gapMs <= 125.0) {
+                    val gapFrames = ((gapMs * sampleRate) / 1000.0).roundToInt()
+                    if (gapFrames > 0) {
+                        writeSilenceLocked(gapFrames)
+                    }
+                } else if (gapMs > 125.0 || gapMs < -500.0) {
+                    writeFrameTotal = 0L
+                    readPosFrames = 0.0
+                    syncedStarted = false
+                    smoothedErrorMs = 0.0
+                    integralErrTerm = 0.0
+                    currentPllRate = 1.0
+                    writeEndCaptureMs = 0.0
+                }
+            }
+
+            // Guard against WS-to-UDP or UDP-to-WS overlap so buffered frames are never appended twice
+            var startFrameOffset = 0
+            if (hasAudio && writeFrameTotal > 0L && writeEndCaptureMs > 0.0) {
+                val overlapMs = writeEndCaptureMs - captureTsMs
+                if (overlapMs > 0.05 && overlapMs < 500.0) {
+                    if (chunkEndCaptureMs <= writeEndCaptureMs + 0.05) {
+                        lastSeq = seq
+                        return
+                    }
+                    startFrameOffset = ((overlapMs * sampleRate) / 1000.0)
+                        .roundToInt()
+                        .coerceIn(0, stereoFrames)
+                    if (startFrameOffset >= stereoFrames) {
+                        lastSeq = seq
+                        return
+                    }
                 }
             }
             lastSeq = seq
 
             var w = writeFrameTotal
-            for (i in 0 until stereoFrames) {
+            for (i in startFrameOffset until stereoFrames) {
                 val idx = ((w and RING_MASK.toLong()).toInt()) * 2
                 ring[idx] = pcmStereo[i * 2]
                 ring[idx + 1] = pcmStereo[i * 2 + 1]
                 w++
             }
             writeFrameTotal = w
-            writeEndCaptureMs = captureTsMs + (stereoFrames * 1000.0 / sampleRate)
+            writeEndCaptureMs = chunkEndCaptureMs
             hasAudio = true
 
             // Prevent write head from lapping read cursor

@@ -78,8 +78,9 @@ final class CastViewModel: ObservableObject {
         }
 
         wsClient.onAudioFrame = { [weak self] frame in
-            self?.lastPcmEpoch = Date().timeIntervalSince1970
-            self?.audioEngine.pushFrame(frame, fromUdp: false)
+            guard let self, !self.udpClient.isHealthy else { return }
+            self.lastPcmEpoch = Date().timeIntervalSince1970
+            self.audioEngine.pushFrame(frame, fromUdp: false)
         }
         udpClient.onAudioFrame = { [weak self] frame in
             self?.lastPcmEpoch = Date().timeIntervalSince1970
