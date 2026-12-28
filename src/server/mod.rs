@@ -702,16 +702,49 @@ struct QrQuery {
     ip: String,
 }
 
+fn format_validated_qr_listener_url(raw_host: &str, port: u16) -> Option<String> {
+    let trimmed = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(match ip {
+            std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+            std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+        });
+    }
+    let valid_hostname = !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && !trimmed.contains("..")
+        && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    valid_hostname.then(|| format!("http://{trimmed}:{port}"))
+}
+
 async fn admin_get_qr(
     State(state): State<Arc<AppState>>,
     Query(query): Query<QrQuery>,
-) -> Json<serde_json::Value> {
-    let url = format!("http://{}:{}", query.ip.trim(), state.port);
+) -> Response {
+    let Some(url) = format_validated_qr_listener_url(&query.ip, state.port) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid IP address or hostname" })),
+        )
+            .into_response();
+    };
     let qr_svg = generate_qr_svg(&url);
     Json(serde_json::json!({
         "listener_url": url,
         "qr_svg": qr_svg,
     }))
+    .into_response()
 }
 
 async fn admin_ws_handler(

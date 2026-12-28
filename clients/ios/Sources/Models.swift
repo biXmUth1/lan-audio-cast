@@ -150,11 +150,24 @@ enum PcmFrameParser {
 }
 
 enum HostUrlParser {
+    private static func isValidIpv4(_ candidate: String) -> Bool {
+        let octets = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        for part in octets {
+            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0.isNumber }),
+                  let val = Int(part), (0...255).contains(val) else {
+                return false
+            }
+        }
+        return true
+    }
+
     static func parse(_ raw: String) -> HostEndpoint? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for prefix in ["http://", "https://", "ws://", "wss://", "lan-audio-cast://"] {
             if cleaned.lowercased().hasPrefix(prefix) {
                 cleaned = String(cleaned.dropFirst(prefix.count))
+                break
             }
         }
         if let slash = cleaned.firstIndex(of: "/") {
@@ -163,13 +176,25 @@ enum HostUrlParser {
         if let query = cleaned.firstIndex(of: "?") {
             cleaned = String(cleaned[..<query])
         }
+        if let hash = cleaned.firstIndex(of: "#") {
+            cleaned = String(cleaned[..<hash])
+        }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
 
-        let parts = cleaned.split(separator: ":", maxSplits: 1)
+        let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
         let host = String(parts[0]).trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, host.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
-            return nil
+        guard !host.isEmpty else { return nil }
+
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            guard isValidIpv4(host) else { return nil }
+        } else {
+            guard host.contains(where: { $0.isLetter }),
+                  !host.contains(".."),
+                  host.range(of: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$", options: .regularExpression) != nil else {
+                return nil
+            }
         }
 
         var port = 8080

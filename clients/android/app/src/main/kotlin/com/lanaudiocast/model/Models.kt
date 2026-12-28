@@ -140,34 +140,77 @@ object PcmFrameParser {
 }
 
 object HostUrlParser {
-    private val IPV4_OR_HOST = Regex("^[A-Za-z0-9._-]+$")
+    private val HOSTNAME_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
+    private val IPV6_INNER_REGEX = Regex("^[0-9A-Fa-f:]+$")
+    private val SCHEMES = listOf("http://", "https://", "ws://", "wss://", "lan-audio-cast://")
+
+    private fun isValidIpv4(candidate: String): Boolean {
+        val octets = candidate.split(".")
+        if (octets.size != 4) return false
+        for (part in octets) {
+            if (part.isEmpty() || part.length > 3 || !part.all { it.isDigit() }) return false
+            val value = part.toIntOrNull() ?: return false
+            if (value !in 0..255) return false
+        }
+        return true
+    }
 
     /**
      * Accepts raw inputs from QR codes or manual entry:
-     * - "http://192.168.1.14:8080"
+     * - "http://192.168.1.14:8080" (case-insensitive scheme)
      * - "https://192.168.1.14:8080/"
      * - "lan-audio-cast://192.168.1.14:8080"
      * - "192.168.1.14:8080"
      * - "192.168.1.14" (defaults to port 8080)
      */
     fun parse(raw: String): HostEndpoint? {
-        val cleaned = raw.trim()
-            .removePrefix("http://")
-            .removePrefix("https://")
-            .removePrefix("ws://")
-            .removePrefix("wss://")
-            .removePrefix("lan-audio-cast://")
+        var cleaned = raw.trim()
+        for (scheme in SCHEMES) {
+            if (cleaned.startsWith(scheme, ignoreCase = true)) {
+                cleaned = cleaned.substring(scheme.length)
+                break
+            }
+        }
+        cleaned = cleaned
             .substringBefore("/")
             .substringBefore("?")
+            .substringBefore("#")
             .trim()
         if (cleaned.isEmpty()) return null
 
-        val parts = cleaned.split(":")
-        val host = parts[0].trim()
-        if (host.isEmpty() || !IPV4_OR_HOST.matches(host)) return null
+        val host: String
+        val portStr: String?
 
-        val port = if (parts.size >= 2) {
-            parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        if (cleaned.startsWith("[")) {
+            val closeIdx = cleaned.indexOf(']')
+            if (closeIdx <= 1) return null
+            val inner = cleaned.substring(1, closeIdx)
+            if (!inner.contains(':') || !IPV6_INNER_REGEX.matches(inner)) return null
+            host = "[$inner]"
+            val rest = cleaned.substring(closeIdx + 1).trim()
+            portStr = when {
+                rest.isEmpty() -> null
+                rest.startsWith(":") -> rest.substring(1)
+                else -> return null
+            }
+        } else {
+            val parts = cleaned.split(":")
+            if (parts.size > 2) return null
+            host = parts[0].trim()
+            if (host.isEmpty()) return null
+            val numericOrDotsOnly = host.all { it.isDigit() || it == '.' }
+            if (numericOrDotsOnly) {
+                if (!isValidIpv4(host)) return null
+            } else {
+                if (!HOSTNAME_REGEX.matches(host) || !host.any { it.isLetter() } || host.contains("..")) {
+                    return null
+                }
+            }
+            portStr = if (parts.size == 2) parts[1].trim() else null
+        }
+
+        val port = if (portStr != null) {
+            portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         } else {
             8080
         }
