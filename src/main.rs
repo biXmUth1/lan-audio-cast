@@ -75,6 +75,25 @@ fn parse_cli() -> CliOptions {
     opts
 }
 
+fn show_startup_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        use windows_core::{HSTRING, PCWSTR};
+
+        let wide_title = HSTRING::from(title);
+        let wide_msg = HSTRING::from(message);
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(wide_msg.as_ptr()),
+                PCWSTR(wide_title.as_ptr()),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     attach_parent_console_if_present();
 
@@ -92,6 +111,34 @@ fn main() -> Result<()> {
     }));
 
     let opts = parse_cli();
+    let headless = opts.headless;
+    let port = opts.port;
+
+    if let Err(err) = run_app(opts) {
+        error!("Startup failed: {err:#}");
+        if !headless {
+            let is_addr_in_use = err
+                .chain()
+                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                .any(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse);
+            let msg = if is_addr_in_use {
+                format!(
+                    "Port {port} is already in use.\n\n\
+                     LAN Audio Cast may already be running in your Windows System Tray \
+                     (near the clock in the taskbar). Click the tray icon to open the window, \
+                     or launch with --port <PORT>."
+                )
+            } else {
+                format!("LAN Audio Cast could not start:\n\n{err:#}")
+            };
+            show_startup_error_dialog("LAN Audio Cast", &msg);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_app(opts: CliOptions) -> Result<()> {
     let state = AppState::new(opts.port);
 
     // Ctrl+C handler: stop broadcast & restore Windows speakers cleanly.
