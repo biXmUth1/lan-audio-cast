@@ -97,13 +97,22 @@ object AudioCastController {
                 statusMessage = "Connecting to ${host.hostName}…",
             )
         }
-        val intent = Intent(context, AudioCastService::class.java).apply {
+        val intent = Intent(context.applicationContext, AudioCastService::class.java).apply {
             action = AudioCastService.ACTION_START
             putExtra(AudioCastService.EXTRA_IP, host.ip)
             putExtra(AudioCastService.EXTRA_PORT, host.port)
             putExtra(AudioCastService.EXTRA_NAME, host.hostName)
         }
-        ContextCompat.startForegroundService(context, intent)
+        runCatching {
+            ContextCompat.startForegroundService(context.applicationContext, intent)
+        }.onFailure { err ->
+            _state.update {
+                it.copy(
+                    phase = PlaybackPhase.ERROR,
+                    statusMessage = "Open LAN Audio Cast to start playback (${err.javaClass.simpleName})",
+                )
+            }
+        }
     }
 
     fun stopPlayback(context: Context) {
@@ -286,12 +295,26 @@ class AudioCastService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val ip = intent.getStringExtra(EXTRA_IP) ?: return START_NOT_STICKY
+                val ip = intent.getStringExtra(EXTRA_IP)?.trim()
+                if (ip.isNullOrEmpty()) {
+                    startForegroundSafe(buildNotification("Stopping…"))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val port = intent.getIntExtra(EXTRA_PORT, 8080)
-                val name = intent.getStringExtra(EXTRA_NAME) ?: ip
+                val name = intent.getStringExtra(EXTRA_NAME)?.takeIf { it.isNotBlank() } ?: ip
                 val host = HostEndpoint(ip = ip, port = port, hostName = name, live = true)
-                startForegroundSafe(buildNotification("Connecting to $name…"))
+                if (!startForegroundSafe(buildNotification("Connecting to $name…"))) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 startPlaybackInternal(host)
+            }
+            else -> {
+                if (!wantsPlayback) {
+                    stopSelf()
+                }
             }
         }
         return START_NOT_STICKY
@@ -862,7 +885,10 @@ class AudioCastService : Service() {
                 }
 
                 override fun onPlay() {
-                    activeHost?.let { startPlaybackInternal(it) }
+                    val host = activeHost ?: AudioCastController.state.value.host
+                    if (host != null) {
+                        AudioCastController.startPlayback(this@AudioCastService, host)
+                    }
                 }
             })
             isActive = true
@@ -917,16 +943,25 @@ class AudioCastService : Service() {
             .build()
     }
 
-    private fun startForegroundSafe(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+    private fun startForegroundSafe(notification: Notification): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.onFailure { err ->
+            AudioCastController.updateState {
+                it.copy(
+                    phase = PlaybackPhase.ERROR,
+                    statusMessage = "Foreground playback blocked by system (${err.javaClass.simpleName})",
+                )
+            }
+        }.isSuccess
     }
 
     private fun updateNotification(subtitle: String) {
