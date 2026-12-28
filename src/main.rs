@@ -12,7 +12,9 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::audio::policy::emergency_restore_default_device;
+use crate::audio::policy::{
+    emergency_restore_default_device, recover_stale_virtual_sink_on_startup,
+};
 use crate::server::build_router;
 use crate::server::network::primary_lan_ip;
 use crate::stream::hub::AppState;
@@ -120,6 +122,9 @@ fn main() -> Result<()> {
             )
         })
     })?;
+
+    // Now that we own the host port (no live tray instance running), recover any crashed virtual-sink switch.
+    recover_stale_virtual_sink_on_startup();
 
     let lan_ip = primary_lan_ip();
     let listener_url = format!("http://{}:{}", lan_ip, opts.port);
