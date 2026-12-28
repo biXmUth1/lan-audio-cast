@@ -74,6 +74,12 @@ object ChirpMatchedFilter {
         val end = min(searchEndIdx, signal.size - m)
         if (end <= start) return null
 
+        val prefixSq = DoubleArray(signal.size + 1)
+        for (k in signal.indices) {
+            val v = signal[k].toDouble()
+            prefixSq[k + 1] = prefixSq[k] + v * v
+        }
+
         var bestIdx = start
         var bestScore = -1f
         var sumAbs = 0.0
@@ -81,12 +87,10 @@ object ChirpMatchedFilter {
 
         for (i in start..end) {
             var dot = 0.0
-            var segEnergy = 0.0
             for (j in 0 until m) {
-                val x = signal[i + j].toDouble()
-                dot += x * unitTemplate[j].toDouble()
-                segEnergy += x * x
+                dot += signal[i + j].toDouble() * unitTemplate[j].toDouble()
             }
+            val segEnergy = (prefixSq[i + m] - prefixSq[i]).coerceAtLeast(0.0)
             val denom = sqrt(segEnergy).toFloat().coerceAtLeast(1e-5f)
             val corr = (abs(dot).toFloat() / denom)
             sumAbs += corr
@@ -213,6 +217,15 @@ class AcousticCalibrator {
                     IllegalStateException("Host did not emit calibration sweep")
                 )
 
+            // Drain pre-schedule buffered mic samples so pcm[0] and fallbackStartMs align tightly
+            var drainedPreFrames = 0L
+            val drainScratch = ShortArray(1024)
+            while (true) {
+                val drained = ar.read(drainScratch, 0, drainScratch.size, AudioRecord.READ_NON_BLOCKING)
+                if (drained <= 0) break
+                drainedPreFrames += drained
+            }
+
             var readFrames = 0
             var anchorLocalMs: Double? = null
             val fallbackStartMs = System.nanoTime() / 1_000_000.0
@@ -221,8 +234,10 @@ class AcousticCalibrator {
                 val n = ar.read(pcm, readFrames, min(1024, totalFrames - readFrames))
                 if (n <= 0) break
                 if (anchorLocalMs == null && ar.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
-                    if (ts.nanoTime > 0L) {
-                        anchorLocalMs = (ts.nanoTime / 1_000_000.0) - (ts.framePosition * 1000.0 / sampleRate)
+                    if (ts.nanoTime > 0L && ts.framePosition >= drainedPreFrames) {
+                        val framesSinceWindowStart = ts.framePosition - drainedPreFrames
+                        anchorLocalMs =
+                            (ts.nanoTime / 1_000_000.0) - (framesSinceWindowStart * 1000.0 / sampleRate)
                     }
                 }
                 readFrames += n

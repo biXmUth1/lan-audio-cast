@@ -176,6 +176,17 @@ object AudioCastController {
         _state.update { it.copy(telemetry = it.telemetry.copy(calibrationStatus = null)) }
     }
 
+    fun setCalibrationStatusMessage(message: String) {
+        _state.update {
+            it.copy(
+                telemetry = it.telemetry.copy(
+                    calibrating = false,
+                    calibrationStatus = message,
+                )
+            )
+        }
+    }
+
     fun setStreamMode(context: Context, mode: StreamMode) {
         val prev = _state.value
         if (prev.mode == mode) return

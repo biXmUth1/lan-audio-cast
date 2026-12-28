@@ -59,7 +59,13 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         val action = pendingCalibrationAction
         pendingCalibrationAction = null
-        if (granted) action?.invoke()
+        if (granted) {
+            action?.invoke()
+        } else {
+            AudioCastController.setCalibrationStatusMessage(
+                "Microphone permission is required for acoustic auto-calibration"
+            )
+        }
     }
 
     private val installPermLauncher = registerForActivityResult(
