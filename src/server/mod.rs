@@ -955,4 +955,35 @@ mod tests {
         let bad_resp = app.oneshot(invalid_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn mp3_stream_enforces_kick_cooldown_until_manual_reconnect() {
+        let state = AppState::new(8080);
+        let client_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 88));
+        let (id, _kick) = state.register_client(client_ip, Some("Android"), ClientMode::PocketMp3);
+        assert!(state.kick_client(id));
+
+        let app = build_router(Arc::clone(&state));
+        let mut auto_retry = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .body(Body::empty())
+            .unwrap();
+        auto_retry
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55001)));
+        let blocked = app.clone().oneshot(auto_retry).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        let mut manual_retry = HttpRequest::builder()
+            .uri("/stream.mp3?manual=1")
+            .body(Body::empty())
+            .unwrap();
+        manual_retry
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55002)));
+        let cleared = app.oneshot(manual_retry).await.unwrap();
+        // Kick cleared -> now fails only with 503 because host broadcast is idle in unit test
+        assert_eq!(cleared.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!state.is_mp3_kicked(client_ip));
+    }
 }

@@ -5,13 +5,19 @@ import com.lanaudiocast.audio.ChirpMatchedFilter
 import com.lanaudiocast.audio.ChirpScheduleDto
 import com.lanaudiocast.audio.NtpClockSync
 import com.lanaudiocast.audio.RingPcmBuffer
+import com.lanaudiocast.model.AudioRouteInfo
 import com.lanaudiocast.model.HostUrlParser
+import com.lanaudiocast.model.OutputRouteType
 import com.lanaudiocast.model.PcmFrameParser
 import com.lanaudiocast.net.AudioUdpClient
+import com.lanaudiocast.net.AudioWebSocketClient
 import com.lanaudiocast.net.LanDiscoveryClient
 import com.lanaudiocast.ui.components.YuvLuminanceExtractor
 import com.lanaudiocast.update.GitHubReleaseParser
 import com.lanaudiocast.update.SemVer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -445,5 +451,40 @@ class AudioAndProtocolTests {
         assertEquals(4_096L, AudioCastService.computeReconnectDelayMs(3))
         assertEquals(5_000L, AudioCastService.computeReconnectDelayMs(4))
         assertEquals(5_000L, AudioCastService.computeReconnectDelayMs(15))
+    }
+
+    @Test
+    fun discoveryBeaconRejectsOutOfRangePortAndTelemetryEscapesControlChars() {
+        assertNull(
+            LanDiscoveryClient.parseBeacon(
+                """{"app":"lan-audio-cast","host_name":"PC","ip":"192.168.1.10","port":0,"live":true}""",
+                senderIp = "192.168.1.10",
+            )
+        )
+        assertNull(
+            LanDiscoveryClient.parseBeacon(
+                """{"app":"lan-audio-cast","host_name":"PC","ip":"192.168.1.10","port":70000,"live":true}""",
+                senderIp = "192.168.1.10",
+            )
+        )
+
+        val encoded = AudioWebSocketClient.encodeTelemetryJson(
+            deviceName = "Pixel \"8\"\nLine2\tTab",
+            snap = AudioWebSocketClient.TelemetrySnapshot(
+                route = AudioRouteInfo(
+                    type = OutputRouteType.BLUETOOTH,
+                    name = "BT\r\nHeadset\\Pro",
+                    deviceKey = "bt:headset",
+                ),
+                hwLatencyMs = 172.34f,
+                syncErrorMs = -0.45f,
+                rttMs = Float.NaN,
+            ),
+        )
+        val parsed = Json.parseToJsonElement(encoded).jsonObject
+        assertEquals("client_telemetry", parsed["type"]?.jsonPrimitive?.content)
+        assertEquals("Pixel \"8\"\nLine2\tTab", parsed["device_name"]?.jsonPrimitive?.content)
+        assertEquals("BT\r\nHeadset\\Pro", parsed["output_name"]?.jsonPrimitive?.content)
+        assertEquals("0.0", parsed["rtt_ms"]?.jsonPrimitive?.content)
     }
 }
