@@ -30,9 +30,15 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfigs.findByName("release")?.let { signingConfig = it }
+      val releaseSigning = signingConfigs.findByName("release")
+      if (releaseSigning != null) {
+        signingConfig = releaseSigning
+      } else if (project.findProperty("signReleaseWithDebug")?.toString()?.toBoolean() == true) {
+        signingConfig = signingConfigs.getByName("debug")
+      }
     }
   }
 
