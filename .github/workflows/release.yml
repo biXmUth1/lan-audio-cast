@@ -114,8 +114,11 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Verify signed release APK certificate (refuse debug keys)
+      - name: Verify signed release APK certificate (refuse debug keys & match keystore)
         shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           APK="clients/android/app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK" ]; then
@@ -134,11 +137,18 @@ jobs:
             exit 1
           fi
           APK_SHA256="$(echo "${CERTS}" | grep -iE 'certificate sha-?256 digest:' | head -n 1 | awk '{gsub(/:/, "", $NF); print tolower($NF)}')"
-          if [ -z "${APK_SHA256}" ]; then
-            echo "::error::Could not verify release APK SHA-256 certificate digest."
+          KS_SHA256="$(keytool -list -v -keystore "${ANDROID_KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD | awk '/SHA-?256:/ {gsub(/:/, "", $NF); print tolower($NF); exit}')"
+          if [ -z "${APK_SHA256}" ] || [ -z "${KS_SHA256}" ]; then
+            echo "::error::Could not verify release APK and keystore SHA-256 certificate digests."
             exit 1
           fi
           echo "RELEASE_APK_CERT_SHA256=${APK_SHA256}"
+          echo "KEYSTORE_CERT_SHA256=${KS_SHA256}"
+          if [ "${APK_SHA256}" != "${KS_SHA256}" ]; then
+            echo "::error::Release APK certificate SHA-256 does not match release keystore!"
+            exit 1
+          fi
+          echo "Release APK certificate SHA-256 verified against release keystore."
 
       - name: Remove temporary keystore
         if: always()
@@ -192,14 +202,21 @@ jobs:
           ASSETS=(release-assets/*.exe release-assets/*.apk)
           if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"
+            if [ -s "${NOTES_FILE}" ]; then
+              gh release edit "${TAG}" --latest --notes-file "${NOTES_FILE}" --repo "${{ github.repository }}"
+            else
+              gh release edit "${TAG}" --latest --repo "${{ github.repository }}"
+            fi
           elif [ -s "${NOTES_FILE}" ]; then
             gh release create "${TAG}" "${ASSETS[@]}" \
               --repo "${{ github.repository }}" \
               --title "LAN Audio Cast ${TAG}" \
-              --notes-file "${NOTES_FILE}"
+              --notes-file "${NOTES_FILE}" \
+              --latest
           else
             gh release create "${TAG}" "${ASSETS[@]}" \
               --repo "${{ github.repository }}" \
               --title "LAN Audio Cast ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              --latest
           fi

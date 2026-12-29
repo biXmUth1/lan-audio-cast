@@ -12,7 +12,7 @@ on:
 
 jobs:
   build-ios-simulator:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
