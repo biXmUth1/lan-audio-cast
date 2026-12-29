@@ -146,16 +146,21 @@ jobs:
             echo "::error::apksigner not found in ANDROID_HOME/build-tools"
             exit 1
           fi
-          CERTS="$("${APKSIGNER}" verify --verbose --print-certs "$APK")"
-          echo "${CERTS}" | grep -E "^(Verifies|Verified using|Signer #1 certificate DN:|Signer #1 certificate SHA-256 digest:|Signer #1 certificate SHA-1 digest:)"
+          echo "Using apksigner: ${APKSIGNER}"
+          CERTS="$("${APKSIGNER}" verify --verbose --print-certs "$APK" 2>&1)"
+          echo "${CERTS}"
           if echo "${CERTS}" | grep -qi "CN=Android Debug"; then
             echo "::error::APK was signed with an Android Debug certificate!"
             exit 1
           fi
-          APK_SHA256="$(echo "${CERTS}" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}')"
-          KS_SHA256="$(keytool -list -v -keystore "${ANDROID_KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD | awk '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')"
-          if [ -z "${APK_SHA256}" ] || [ -z "${KS_SHA256}" ]; then
-            echo "::error::Could not extract SHA-256 certificate fingerprints."
+          APK_SHA256="$(echo "${CERTS}" | grep -iE 'certificate sha-?256 digest:' | head -n 1 | awk '{gsub(/:/, "", $NF); print tolower($NF)}')"
+          KS_SHA256="$(keytool -list -v -keystore "${ANDROID_KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD | awk '/SHA-?256:/ {gsub(/:/, "", $NF); print tolower($NF); exit}')"
+          if [ -z "${APK_SHA256}" ]; then
+            echo "::error::Could not extract SHA-256 fingerprint from apksigner output."
+            exit 1
+          fi
+          if [ -z "${KS_SHA256}" ]; then
+            echo "::error::Could not extract SHA-256 fingerprint from release keystore."
             exit 1
           fi
           echo "APK_CERT_SHA256=${APK_SHA256}"
