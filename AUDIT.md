@@ -1,25 +1,31 @@
 # LAN Audio Cast — Full System Audit (`AUDIT.md`)
 
-## Baseline Clean Build & Static Analysis Evidence (Phase 2)
+## Verification Summary (Phase 2 Baseline -> Phase 4 Post-Fix)
 
-- **Rust Desktop Host (`v0.3.0`, Windows x64):**
-  - `cargo clean && cargo build --locked`: **Passed** (`8m 54s`, 0 errors, 0 warnings)
-  - `cargo build --release --locked`: **Passed** (`8m 21s`, 0 errors, 0 warnings)
-  - `cargo clippy --all-targets --locked -- -W clippy::suspicious -W clippy::perf -W clippy::correctness`: **Passed** (0 warnings)
-  - `cargo tree -d`: **Flagged duplicate Windows SDK trees** (`windows`/`windows-core` `0.58.0` vs `0.62.2` pulled by `tao`/`wry`, plus unused `axum-macros`)
+- **Rust Desktop Host (`v0.3.0`, Windows x64, branch `ui-upgrade`):**
+  - `cargo clippy --all-targets --locked -- -D warnings`: **Passed** (`0` errors, `0` warnings)
+  - `cargo test --locked`: **Passed** (`31/31` unit & integration tests, up from `25/25`)
+  - `cargo build --locked` (debug) & `cargo build --release --locked` (LTO release): **Passed** (`0` warnings)
+  - `cargo tree -d`: Duplicate `windows 0.58` / `windows-core 0.58` trees **eliminated** (unified on `windows v0.62.2` / `windows-core v0.62.2`; unused `axum/macros` removed; `Cargo.lock` shrank by 157 lines)
 - **Android Native App (`v0.3.0`, `minSdk 26`, `compileSdk 36`, `targetSdk 36`):**
-  - `.\gradlew.bat clean assembleDebug assembleRelease testDebugUnitTest lintDebug --no-daemon`: **Passed** (`10/10` unit tests)
-  - **Android Lint (`app/build/reports/lint-results-debug.txt`):** **`0 errors, 37 warnings`** (`WakelockTimeout`, `BatteryLife`, `InsecureBaseConfiguration`, `ModifierParameter` ×4, `UseOfNonLambdaOffsetOverload` ×2, `ObsoleteSdkInt` ×2, `UnusedResources` ×2, `UseKtx` ×4, `AndroidGradlePluginVersion` / `GradleDependency` / `NewerVersionAvailable` ×20)
+  - `.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease lintDebug --no-daemon`: **Passed** (`16/16` unit tests, up from `10/10`)
+  - **Android Lint (`clients/android/app/build/reports/lint-results-debug.txt`):** Reduced from **`37` warnings -> `21` warnings (`0` errors)**. Every code, Compose, WakeLock, KTX, SDK, and resource warning (`WakelockTimeout`, `ModifierParameter` ×4, `UseOfNonLambdaOffsetOverload` ×2, `ObsoleteSdkInt` ×2, `UnusedResources` ×2, `UseKtx` ×4) is now **0**. The only remaining 21 lint notices are:
+    - `1` intentional `BatteryLife` (user-requested battery optimization exemption dialog for sideloaded screen-off Wi-Fi streaming)
+    - `1` intentional `InsecureBaseConfiguration` (arbitrary LAN IPv4 HTTP/WS streaming; GitHub domains are now pinned `cleartextTrafficPermitted="false"`)
+    - `19` informational `GradleDependency` / `NewerVersionAvailable` notices (kept pinned to `compileSdk 36` compatible releases)
+- **Live End-to-End Integration Run (Windows Release Host + Android 16 Emulator `medium_phone` + `adb logcat`):**
+  - Started `target/release/lan-audio-cast.exe --headless --port 18080 --print-token` -> enumerated `2` WASAPI devices, started live loopback broadcast on `Speakers (Realtek(R) Audio)` (`sync_delay_ms=80`), verified `/api/admin/qr?ip=10.0.2.2` (`200 OK`) and `/api/admin/qr?ip=bad%20host%2Fevil` (`400 Bad Request`).
+  - Installed `app-debug.apk` onto Android 16 (SDK 36) emulator -> cold launch `MainActivity` (`PID 2028`) -> tapped `IP / QR` chip -> one-tap auto-focus (`AUD-23`) -> typed `10.0.2.2:18080` -> tapped `Connect to IP` (`AUD-20`) -> rotated landscape/portrait while idle (`AUD-15` preserved `ReceiverScreen`) -> tapped `Listen` -> locked live synced playback (`Locked`, `hw_latency_ms=161.9`, `rtt_ms=1.7`, `sync_error_ms=3.7`, host `clients.Count=1`, foreground notification + `MediaSession PLAYING`) -> executed host `POST /api/admin/kick/{id}` -> Android stayed cleanly disconnected (`clients.Count=0` after 4s, `abandonAudioFocus()`, `MediaSession STOPPED`).
+  - `adb logcat`: **0 crashes, 0 ANRs, 0 app exceptions** (`PID 2028` unchanged throughout).
 
 ---
 
 ## Audit Issue Ledger (Ordered by Severity)
 
 Status legend:
-- `OPEN` — Identified during Phase 2 audit, queued for Phase 3 fix.
-- `VERIFIED` — Fixed and verified via automated tests, clean build/linter run, or live execution (with concrete evidence).
-- `FIXED-UNTESTED` — Fixed and compiled cleanly, but specific OS/hardware fault path could not be triggered in automated environment.
-- `NEEDS-MANUAL-TEST` — Requires physical multi-device/acoustic hardware verification by user.
+- `VERIFIED` — Fixed and verified via automated tests, clean build/linter output, or live emulator/host execution (with concrete evidence).
+- `FIXED-UNTESTED` — Fixed and compiled cleanly, but the specific fault/OS privilege path was not triggered in the automated environment.
+- `NEEDS-MANUAL-TEST` — Requires physical hardware, real phone calls, acoustic speakers, interactive GUI, or Administrator UAC verification on real devices.
 - `BY-DESIGN` — Intentional architectural tradeoff requiring explicit user approval before changing wire protocol or UI design.
 
 ---
@@ -28,72 +34,67 @@ Status legend:
 
 #### `AUD-01` — Uncaught `AudioTrack` Low-Latency Build Exception & Silent Render Thread Death on `ERROR_DEAD_OBJECT`
 - **Severity:** High
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/LowLatencyAudioPlayer.kt:96-114`, `190-195`
-- **Cause:**
-  1. `AudioTrack.Builder().setPerformanceMode(PERFORMANCE_MODE_LOW_LATENCY).build()` runs *outside* the `try` block; if an OEM HAL or Bluetooth profile rejects `PERFORMANCE_MODE_LOW_LATENCY` at `48 kHz` (`UnsupportedOperationException`), `lan-audio-render` crashes with an uncaught exception.
-  2. In the render loop, `if (written < 0) break` permanently exits the render thread on `AudioTrack.ERROR_DEAD_OBJECT` (`-6`, e.g., Android `audioserver` restart or USB/Bluetooth HAL reset) while WebSocket/UDP packets keep arriving — so `lastPcmFrameMs` keeps updating, the 4s network watchdog never triggers, and the UI stays stuck in `"Locked"` with permanent silence.
-- **How to Reproduce:** Force an Android audio HAL route reset / `killall audioserver` during active playback, or run on a device HAL that declines `PERFORMANCE_MODE_LOW_LATENCY` stereo `48 kHz`.
-- **Fix:** Move `AudioTrack` creation into a helper with automatic fallback from `PERFORMANCE_MODE_LOW_LATENCY` to `PERFORMANCE_MODE_NONE`; on `ERROR_DEAD_OBJECT` / `ERROR_INVALID_OPERATION`, release and recreate the `AudioTrack` in-place (resetting `totalFramesWritten` and `AudioTimestamp` warm-up), and expose `lastRenderHeartBeatMs` so `AudioCastService`'s watchdog also detects render stalls.
-- **Status:** `OPEN`
+- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/LowLatencyAudioPlayer.kt:96-114`, `190-195`; `AudioCastService.kt`
+- **Cause:** `AudioTrack.Builder` with `PERFORMANCE_MODE_LOW_LATENCY` ran outside `try`, and `written < 0` broke permanently out of `runRenderLoop` on `ERROR_DEAD_OBJECT` while incoming packets kept `lastPcmFrameMs` fresh.
+- **How to Reproduce:** Force Android `audioserver` restart / BT HAL reset during playback, or run on a HAL rejecting `PERFORMANCE_MODE_LOW_LATENCY`.
+- **Fix (Commit `e9936df`):** Added `createAudioTrack()` with automatic fallback to `PERFORMANCE_MODE_NONE` inside `try`, in-place `AudioTrack` recreation on negative write returns, and `lastRenderHeartbeatMs` / `isAlive()` checked by `AudioCastService`'s watchdog.
+- **Status:** `FIXED-UNTESTED` — Normal `AudioTrack` render path ran cleanly on Android 16 emulator (`Locked`, `hw_latency_ms=161.9`) and compiled in debug/release APKs; fault-injection path (`ERROR_DEAD_OBJECT` / low-latency HAL rejection) requires physical device / HAL reset manual test.
 
 #### `AUD-02` — Android `AudioFocusRequest` Ignores Phone Calls, Alarms, and Transient Audio Ducking
 - **Severity:** High
 - **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt:703-717`
-- **Cause:** `AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)` does not attach an `AudioManager.OnAudioFocusChangeListener`. Incoming phone calls (`AUDIOFOCUS_LOSS_TRANSIENT`), navigation prompts (`AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`), and other music apps (`AUDIOFOCUS_LOSS`) neither mute/pause nor duck LAN Audio Cast, causing laptop audio to play loudly over phone calls.
-- **How to Reproduce:** Stream live audio to the Android app and receive a phone call or trigger an assistant/navigation voice prompt.
-- **Fix:** Register an `OnAudioFocusChangeListener` on the main looper that mutes output during `AUDIOFOCUS_LOSS_TRANSIENT` (resuming + resyncing cleanly on `AUDIOFOCUS_GAIN`), ducks effective gain to `22%` during `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, and stops playback cleanly on permanent `AUDIOFOCUS_LOSS`.
-- **Status:** `OPEN`
+- **Cause:** `AudioFocusRequest.Builder` had no `OnAudioFocusChangeListener`.
+- **How to Reproduce:** Stream live audio to Android and receive a phone call, alarm, or navigation prompt.
+- **Fix (Commit `766d9c9`):** Registered main-looper `OnAudioFocusChangeListener` handling `AUDIOFOCUS_LOSS` (clean stop), `AUDIOFOCUS_LOSS_TRANSIENT` (mute + MP3 pause), `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` (`22%` gain), and `AUDIOFOCUS_GAIN` (restore gain + resync).
+- **Status:** `NEEDS-MANUAL-TEST` — Listener registration and `abandonAudioFocus()` observed in Android 16 `adb logcat`; actual phone call / navigation ducking requires physical phone verification.
 
 #### `AUD-03` — WebSocket-to-UDP `:48292` Handoff Dual-Delivery Causes Startup Audio Duplication & Timestamp Jitter
 - **Severity:** High
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt:475-497`, `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/RingPcmBuffer.kt:99-124`, `clients/ios/Sources/CastViewModel.swift:81-88`, `clients/ios/Sources/Audio/AudioSyncEngine.swift:127-130`
-- **Cause:** When `AudioUdpClient` activates (`udpActive = true`), `10 ms` binary PCM frames already in flight on the TCP WebSocket socket still arrive at `wsClient.onAudioFrame` interleaved with `5 ms` UDP packets. Because `RingPcmBuffer` resets `lastSeq = null` whenever `lastSourceWasUdp != fromUdp` without checking `captureTsUs` overlap, overlapping audio frames are appended twice and `writeEndCaptureMs` jumps backward and forward.
-- **How to Reproduce:** Connect to a live host on Wi-Fi with moderate bufferbloat so 2–4 WebSocket binary frames are queued when `LACA` arrives; observe a brief stutter/double-hit ~150 ms after lock.
-- **Fix:** Ignore WebSocket binary PCM frames while `udpClient.isHealthy()` is `true`, and enforce monotonic `captureTsUs` overlap skipping in `RingPcmBuffer` / `AudioSyncEngine` across transport transitions.
-- **Status:** `OPEN`
+- **File & Line:** `AudioCastService.kt`, `AudioUdpClient.kt`, `RingPcmBuffer.kt`, `CastViewModel.swift`, `AudioUdpClient.swift`, `AudioSyncEngine.swift`
+- **Cause:** In-flight TCP WebSocket PCM frames interleaved with 5 ms UDP packets on activation without timestamp overlap filtering.
+- **How to Reproduce:** Connect on Wi-Fi with queued WS frames when `LACA` activates UDP.
+- **Fix (Commit `512e9a3`):** Added `AudioUdpClient.isHealthy()` gating on WebSocket PCM ingress and monotonic `captureTsUs` overlap deduplication / gap alignment in `RingPcmBuffer` and `AudioSyncEngine`.
+- **Status:** `VERIFIED` — Unit test `ringPcmBufferDeduplicatesWsToUdpHandoffOverlap` passed (`AudioAndProtocolTests.kt`, `16/16`). (iOS Swift build requires macOS Xcode / CI `ios-build.yml`.)
 
 #### `AUD-04` — Out-of-Order UDP `:48292` Packets Are Dropped Instead of Backfilling Unplayed Silence Slots
 - **Severity:** High
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/RingPcmBuffer.kt:116-123`, `clients/ios/Sources/Audio/AudioSyncEngine.swift:133-139`, `src/audio/monitor.rs:101-116`
-- **Cause:** When UDP packet `N+1` arrives before packet `N`, `delta == 2` writes `240` stereo frames of zeroed silence into slot `N` and advances `lastSeq = N+1`. When packet `N` arrives `< 2 ms` later, `delta > 0x8000_0000L` drops it unconditionally even though slot `N` is still `60+ ms` ahead of `readPosFrames`, producing an avoidable `5 ms` dropout click.
-- **How to Reproduce:** Feed out-of-order UDP sequences (`10, 12, 11`) into `RingPcmBuffer.pushChunk` while `syncDelayMs = 80`; read back frames for chunk `11` and observe zeros instead of chunk `11`'s PCM samples.
-- **Fix:** When `backSteps = (prevSeq - seq) & 0xFFFF_FFFF` is within `1..MAX_GAP_FILL_CHUNKS`, compute the pre-allocated ring position `writeFrameTotal - (backSteps + 1) * stereoFrames` (or timestamp-aligned offset); if strictly ahead of `ceil(readPosFrames) + 2`, backfill the PCM samples in place without altering `writeFrameTotal` or `lastSeq`.
-- **Status:** `OPEN`
+- **File & Line:** `RingPcmBuffer.kt`, `AudioSyncEngine.swift`, `src/audio/monitor.rs`
+- **Cause:** Late reordered packets (`seq < lastSeq`) were dropped even when their pre-zeroed gap slot sat far ahead of `readPosFrames`.
+- **How to Reproduce:** Push sequence `10..19, 21, 20, 22..30` and render across slot `20`.
+- **Fix (Commit `d18c828`):** Compute `slotStart = writeFrameTotal - (backSteps + 1) * stereoFrames` and backfill in-place whenever `slotStart >= max(ceil(readPosFrames) + 3, oldestValid)`.
+- **Status:** `VERIFIED` — Both Android unit test `ringPcmBufferBackfillsOutOfOrderUdpPacketsWithoutSilenceGap` (`16/16`) and Rust unit test `audio::monitor::tests::monitor_ring_backfills_out_of_order_chunks` (`31/31`) passed.
 
 #### `AUD-05` — Stateless WASAPI Fallback Resampler Causes Fractional Drift & Packet-Boundary Clicks on Non-48 kHz Devices
 - **Severity:** High
 - **File & Line:** `src/audio/capture.rs:689-717`
-- **Cause:** When a Windows audio driver declines `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` and operates at `44.1 kHz`, `88.2 kHz`, or `96 kHz`, `resample_stereo_i16` resets `src_pos = 0.0` on every `3–10 ms` WASAPI packet, truncates fractional output frames via integer division `in_frames * 48000 / src_rate` (causing up to `0.46%` pitch/clock drift), and clamps the last sample to `in_frames - 1` instead of interpolating into the next packet.
-- **How to Reproduce:** Feed consecutive `3 ms` (`132`-frame) `44.1 kHz` sine-wave packets into `convert_f32_to_stereo_48k` and measure output length (`143` frames instead of `143.67`, losing `224` frames/sec) and boundary derivative spikes.
-- **Fix:** Replace stateless per-packet resampling in `capture_loop` with a continuous stateful `StreamResampler` preserving `src_phase: f64` and `last_frame: [f32; 2]` across packets (resetting cleanly on device switch).
-- **Status:** `OPEN`
+- **Cause:** Per-packet integer-truncated resampling reset phase every 3–10 ms WASAPI packet, causing up to `-0.46%` clock drift and boundary clicks.
+- **How to Reproduce:** Feed 1 second of `44.1 kHz` audio split into `132`-frame chunks and measure frame count & boundary continuity.
+- **Fix (Commits `547c22d`, `859511d`):** Replaced stateless resampling with stateful `StreamResampler` using an exact rational phase accumulator (`phase_int + phase_num / dst_rate`) and boundary-sample continuity across WASAPI packets (resetting on device change).
+- **Status:** `VERIFIED` — Rust test `audio::capture::tests::stateful_resampler_matches_contiguous_44100_to_48000_across_small_packets` passed (`96,000` exact samples = `48,000` frames across 132-frame packets, `max_diff <= 1` LSB vs contiguous reference) alongside `converts_mono_f32_44100_to_stereo_48000` (`31/31`).
 
 #### `AUD-06` — Abrupt Host Crash or Task-Manager Kill Strands Windows Default Speakers on Silent Virtual Sink
 - **Severity:** High
-- **File & Line:** `src/audio/policy.rs:106-167`, `src/main.rs:76-105`
-- **Cause:** `DefaultEndpointGuard` stores the user's original physical playback endpoint ID only in process memory (`global_restore_slot`). If `lan-audio-cast.exe` is killed via Task Manager (`TerminateProcess`), Windows crashes, or power is lost during Silent Laptop Mode, Windows stays routed to the silent virtual sink. On next app launch, `DefaultEndpointGuard::switch_to` sees `previous == Some(virtual_sink_id)`, records `previous_device_id: None`, and never restores physical speakers on Stop.
-- **How to Reproduce:** Start broadcast in Silent Laptop Mode, terminate `lan-audio-cast.exe` with `Stop-Process -Force`, relaunch the app, start and stop broadcast: Windows default audio remains stuck on the virtual sink.
-- **Fix:** Persist the original physical render endpoint ID to `%LOCALAPPDATA%\lan-audio-cast\restore_endpoint.txt` before switching to a virtual sink, remove the file upon clean restoration, automatically restore any stale saved physical endpoint at `main()` startup, and ensure `switch_to` falls back to an active non-virtual physical render device if Windows is already pointing at a virtual sink.
-- **Status:** `OPEN`
+- **File & Line:** `src/audio/policy.rs`, `src/main.rs`
+- **Cause:** Original physical endpoint ID lived only in process memory (`global_restore_slot`).
+- **How to Reproduce:** Force-kill `lan-audio-cast.exe` during Silent Laptop Mode and relaunch.
+- **Fix (Commit `286d454`):** Persisted `(previous_device_id, virtual_sink_id)` to `%LOCALAPPDATA%\lan-audio-cast\restore_endpoint.txt`, auto-recovered stale virtual-sink routing on startup *after* acquiring the host TCP port, and added physical-speaker fallback if the original headphones were unplugged mid-session.
+- **Status:** `NEEDS-MANUAL-TEST` — File persistence/read/clear verified by `audio::policy::tests::restore_marker_persists_reads_and_clears_cleanly` (`31/31`); force-kill recovery with a real virtual audio cable requires manual Windows test.
 
 #### `AUD-07` — Release Windows Binary Exits Silently With Zero Feedback When Port `8080` Is Already In Use
 - **Severity:** High
 - **File & Line:** `src/main.rs:1`, `76-123`
-- **Cause:** `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` detaches the console in Release builds. When a user double-clicks `lan-audio-cast.exe` while another instance is already running in the System Tray (or another app occupies port `8080`), `TcpListener::bind` returns `Err(...)` and the process exits silently with no window or error dialog.
-- **How to Reproduce:** Launch `target\release\lan-audio-cast.exe`, close window to System Tray, then double-click `target\release\lan-audio-cast.exe` again from Explorer.
-- **Fix:** Catch top-level startup errors in `main()` and display a native Win32 `MessageBoxW` alert (`MB_ICONERROR | MB_OK`) when not in `--headless` mode, explaining clearly if LAN Audio Cast is already running in the System Tray / port is in use.
-- **Status:** `OPEN`
+- **Cause:** Release binary sets `windows_subsystem = "windows"`, hiding stderr when `TcpListener::bind` returns `AddrInUse`.
+- **How to Reproduce:** Run release `lan-audio-cast.exe`, hide to System Tray, and launch a second instance.
+- **Fix (Commit `c0ba96f`):** Added native Win32 `MessageBoxW` error dialog for non-headless startup failures with an explicit System Tray / port-in-use explanation.
+- **Status:** `FIXED-UNTESTED` — Compiled cleanly in `cargo build --release --locked` and `cargo clippy -- -D warnings`; interactive `MessageBoxW` appearance requires manual GUI double-launch test.
 
 #### `AUD-08` — Android Foreground Service Lifecycle Crash Paths on API 26–36
 - **Severity:** High
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt:96-101`, `222-231`, `885-895`
-- **Cause:**
-  1. In `onStartCommand(ACTION_START)`, if `EXTRA_IP` is null/blank after `startForegroundService()`, returning `START_NOT_STICKY` without calling `startForeground()` before `stopSelf()` triggers `ForegroundServiceDidNotStartInTimeException`.
-  2. `ContextCompat.startForegroundService()` is not wrapped to handle `ForegroundServiceStartNotAllowedException` on Android 12–16 if triggered from a backgrounded state.
-  3. `MediaSessionCompat.Callback.onPlay()` calls `startPlaybackInternal(it)` directly without re-entering foreground service state via `AudioCastController.startPlayback`.
-- **How to Reproduce:** Deliver an `ACTION_START` intent without extras via `startForegroundService`, or trigger `MediaSession.onPlay()` from a Bluetooth headset button after `stopPlaybackInternal()` detached foreground status.
-- **Fix:** Always call `startForegroundSafe(...)` before early `stopSelf()` in `ACTION_START`, wrap `ContextCompat.startForegroundService` in `runCatching` (reporting `PlaybackPhase.ERROR` instead of crashing), and route `MediaSession.Callback.onPlay()` through `AudioCastController.startPlayback(this@AudioCastService, host)`.
-- **Status:** `OPEN`
+- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt`
+- **Cause:** Early return on missing `EXTRA_IP` skipped `startForeground()`, `startForegroundService()` was unguarded against `ForegroundServiceStartNotAllowedException`, and `MediaSession.onPlay()` bypassed `startPlayback`.
+- **How to Reproduce:** Start service with empty extras or trigger `MediaSession.onPlay()` after stop.
+- **Fix (Commit `dd1fc8a`):** Always invoke `startForegroundSafe` before early `stopSelf()`, guard `startForegroundService` and `startForeground` with `runCatching` reporting `PlaybackPhase.ERROR`, and route `MediaSession.onPlay()` through `AudioCastController.startPlayback`.
+- **Status:** `VERIFIED` — Android 16 (SDK 36) emulator E2E run verified clean foreground service startup, notification posting, `MediaSession` PLAYING -> STOPPED lifecycle, and zero `ForegroundServiceDidNotStartInTimeException` in `logcat` (background-start OS restriction denial path is compile-verified).
 
 ---
 
@@ -101,102 +102,83 @@ Status legend:
 
 #### `AUD-09` — Unbounded WebSocket Send Blocking Leaves Ghost Clients & Blocks Host Kick on Half-Open Wi-Fi
 - **Severity:** Medium
-- **File & Line:** `src/server/mod.rs:384-514`
-- **Cause:** `handle_ws_audio` awaits `socket.send(Message::Binary(frame)).await` directly inside the `tokio::select!` loop without a write timeout or periodic server `Ping`. If a phone walks out of Wi-Fi range (half-open TCP socket with full send buffer), `socket.send` stalls for 60–120 seconds, preventing `kick_rx` and `shutdown_rx` from firing and leaving a ghost client in Connected Monitors.
-- **How to Reproduce:** Connect a phone in WebSocket mode, disable phone Wi-Fi abruptly (or drop packets via firewall), and observe the client remaining in Connected Monitors and ignoring `Hold kick` until OS TCP retransmit timeout expires.
-- **Fix:** Wrap all WebSocket `socket.send(...)` calls in `tokio::time::timeout(Duration::from_secs(4), ...)` and send a periodic `10 s` server `Message::Ping` so dead half-open connections are detected and evicted within seconds.
-- **Status:** `OPEN`
+- **File & Line:** `src/server/mod.rs`
+- **Cause:** `socket.send(...).await` had no write timeout and `/ws/audio` sent no periodic server `Ping`.
+- **How to Reproduce:** Drop phone Wi-Fi abruptly mid-stream and watch Connected Monitors.
+- **Fix (Commit `2adc9ef`):** Wrapped all audio & admin WebSocket sends in a `4 s` `tokio::time::timeout` (`ws_send_timeout`) and added `10 s` server `Message::Ping` with `35 s` unresponsive-client eviction.
+- **Status:** `FIXED-UNTESTED` — Passed `cargo clippy -- -D warnings`, `31/31` tests, and live Android 16 streaming + kick; physical half-open Wi-Fi drop eviction requires manual airplane-mode/out-of-range test.
 
 #### `AUD-10` — Host Advertises Hardcoded `udp_audio_port: 48292` Even When Port `48292` Fails to Bind
 - **Severity:** Medium
-- **File & Line:** `src/server/udp_audio.rs:36-46`, `src/server/mod.rs:391`
-- **Cause:** If UDP `48292` is already bound (e.g., second host instance on `--port 8081` or port conflict), `spawn_udp_audio_service` exits while `handle_ws_audio` still sends `"udp_audio_port": 48292` to clients, causing phones to probe an unrelated/closed port for `650 ms` on every connect.
-- **How to Reproduce:** Bind a dummy UDP socket to `0.0.0.0:48292`, launch `lan-audio-cast --port 8081`, and inspect the `sync_config` JSON frame on `/ws/audio`.
-- **Fix:** Fall back to binding an ephemeral UDP port (`0.0.0.0:0`) if `48292` is busy, store the actual bound `AtomicU16` port in `AppState` (`0` if UDP failed completely), and advertise `udp_audio_port` in `sync_config` only when `actual_udp_port > 0` (omitting `null`/0).
-- **Status:** `OPEN`
+- **File & Line:** `src/server/udp_audio.rs`, `src/stream/hub.rs`, `src/server/mod.rs`, `src/main.rs`
+- **Cause:** `handle_ws_audio` sent hardcoded `UDP_AUDIO_PORT` even if bind failed.
+- **How to Reproduce:** Occupy UDP `48292` and start host on `--port 8081`.
+- **Fix (Commit `88f350a`):** Added ephemeral `0.0.0.0:0` UDP fallback, recorded actual bound port in `AppState::udp_audio_port`, bound before HTTP serve startup, and advertised `udp_audio_port` in `sync_config` only when bound.
+- **Status:** `VERIFIED` — Rust integration test `server::udp_audio::tests::ephemeral_udp_fallback_binds_when_primary_port_busy` passed (`31/31`).
 
 #### `AUD-11` — Unconnected Client UDP Socket Accepts Spoofed LAN Packets & Host Lacks UDP Peer IP Verification
 - **Severity:** Medium
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/net/AudioUdpClient.kt:61-104`, `clients/ios/Sources/Net/AudioUdpClient.swift:44-96`, `src/stream/hub.rs:647-657`, `731-754`
-- **Cause:**
-  1. `AudioUdpClient` binds an unconnected `DatagramSocket` and processes any packet received on its ephemeral port without checking `pkt.address == hostAddr`, allowing another LAN host to inject malformed/spoofed audio packets.
-  2. `AppState::refresh_udp_peer` matches `udp_token` without checking `peer.ip().to_canonical() == client_ws_ip` and never prunes expired entries from `kicked_mp3_ips` during new kicks.
-- **How to Reproduce:** Send crafted UDP packets from a second LAN IP to the phone's ephemeral UDP port during playback.
-- **Fix:** Call `socket.connect(hostAddr, udpPort)` in `AudioUdpClient.kt` (and `connect()` on the BSD UDP socket in `AudioUdpClient.swift`), verify `peer.ip().to_canonical()` matches the registered WebSocket client's IP in `AppState::refresh_udp_peer`, and prune expired (>12s) entries when inserting into `kicked_mp3_ips`.
-- **Status:** `OPEN`
+- **File & Line:** `AudioUdpClient.kt`, `AudioUdpClient.swift`, `src/stream/hub.rs`
+- **Cause:** Client UDP sockets were unconnected, host `refresh_udp_peer` did not check peer IP against WS client IP, and `kicked_mp3_ips` did not prune expired records on insert.
+- **How to Reproduce:** Send crafted UDP heartbeat from a different LAN IP with a valid token.
+- **Fix (Commit `30f78f6`):** Connected client UDP sockets to `(hostAddr, udpPort)` (handling `PortUnreachableException` for fast fallback), enforced canonical IP matching in `AppState::refresh_udp_peer`, and pruned expired `kicked_mp3_ips` entries.
+- **Status:** `VERIFIED` — Rust test `stream::hub::tests::udp_peer_refresh_rejects_mismatched_ip_and_accepts_owner_ip` passed (`31/31`); Android & Rust builds clean.
 
 #### `AUD-12` — Malformed Binary Frame Crashes `web/listener.html`, `PcmFrameParser` Lacks Rate/Alignment Bounds, and Web Sync Lacks Stall Watchdog
 - **Severity:** Medium
-- **File & Line:** `web/listener.html:877-1050`, `clients/android/app/src/main/kotlin/com/lanaudiocast/model/Models.kt:104-127`, `clients/ios/Sources/Models.swift:104-135`
-- **Cause:**
-  1. `new Int16Array(ev.data, 16)` in `web/listener.html:959` throws an uncaught `RangeError` if `ev.data.byteLength` is odd; line `956` uses unsigned `getUint32(12, true)` instead of signed `getInt32(12, true)` for `capture_ts_us`.
-  2. `PcmFrameParser` accepts non-4-byte-aligned PCM payloads and arbitrary positive `sampleRate` values (e.g., `1` or `2_000_000_000` Hz).
-  3. `web/listener.html` has no 4s PCM stall watchdog (unlike Android/iOS) and leaks its keepalive Blob ObjectURL.
-- **How to Reproduce:** Send a 19-byte binary frame or `sampleRate = 1` header to a receiver, or kill the host network interface mid-stream while listening in a mobile browser.
-- **Fix:** Require `(byteLen - 16) % 4 == 0` and `sampleRate in 8_000..192_000` across Android, iOS, and Web parsers; use `getInt32(12, true)` in `web/listener.html`; revoke the temporary ObjectURL after load; and add a 4-second PCM stall watchdog in `web/listener.html`.
-- **Status:** `OPEN`
+- **File & Line:** `web/listener.html`, `Models.kt`, `Models.swift`
+- **Cause:** Odd byte lengths caused `Int16Array` `RangeError`, `tsHi` used unsigned `getUint32`, parsers accepted non-4-byte-aligned payloads / bogus sample rates, and browser Sync had no 4s stall watchdog or Blob URL cleanup.
+- **How to Reproduce:** Send a 19-byte binary frame or `sampleRate = 1` Hz frame.
+- **Fix (Commit `ec0d636`):** Enforced `(len - 16) % 4 == 0`, `sampleRate in 8_000..192_000`, and non-negative timestamps across Android/iOS/Web, switched `tsHi` to signed `getInt32`, added `pagehide` Blob revocation, and added a 4s PCM stall watchdog in `web/listener.html`.
+- **Status:** `VERIFIED` — Android unit test `pcmBinaryFrameParserRejectsMalformedAlignmentSampleRateAndNegativeTimestamp` passed (`16/16`) and updated `web/listener.html` compiled cleanly into release `.exe`.
 
 #### `AUD-13` — `AcousticCalibrator` Fallback Anchor Skew & Silent Failure on Denied Microphone Permission
 - **Severity:** Medium
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AcousticCalibrator.kt:215-248`, `clients/android/app/src/main/kotlin/com/lanaudiocast/MainActivity.kt:75-81`
-- **Cause:**
-  1. `AcousticCalibrator` calls `ar.startRecording()`, then awaits `scheduleProvider()` over WebSocket (`20–80 ms` network + capture-tick latency), and *only afterward* records `fallbackStartMs = System.nanoTime() / 1e6` before reading already-buffered mic samples — biasing `fallbackStartMs` late by `20–80 ms` on devices where `AudioRecord.getTimestamp()` is unsupported.
-  2. If the user denies `Manifest.permission.RECORD_AUDIO`, `micPermLauncher` silently drops the action with zero UI explanation.
-- **How to Reproduce:** Run Acoustic Auto-Calibrate on an Android emulator or device without `AudioRecord.getTimestamp` support, or tap **Deny** on the microphone permission dialog.
-- **Fix:** Request the chirp schedule and drain/timestamp `fallbackStartMs` immediately at the first post-schedule mic sample boundary (plus accelerate `findBestPeak` via coarse-to-fine stride search), and display `"Microphone permission is required for acoustic auto-calibration"` when `RECORD_AUDIO` is denied.
-- **Status:** `OPEN`
+- **File & Line:** `AcousticCalibrator.kt`, `AudioCastService.kt`, `MainActivity.kt`
+- **Cause:** `fallbackStartMs` was captured after awaiting `scheduleProvider()` while `AudioRecord` had already buffered 20–80 ms of samples; denying `RECORD_AUDIO` gave no feedback.
+- **How to Reproduce:** Run acoustic calibration on a device without `AudioRecord.getTimestamp`, or deny mic permission.
+- **Fix (Commit `157b544`):** Drained pre-schedule buffered mic frames via `READ_NON_BLOCKING` before capturing `fallbackStartMs` (adjusting `ts.framePosition - drainedPreFrames`), sped up `findBestPeak` with O(N) prefix energy sums, and surfaced a clear permission-denied message in `ReceiverScreen`.
+- **Status:** `NEEDS-MANUAL-TEST` — Matched-filter accuracy verified by `acousticMatchedFilterRecoversKnownDelaySubMillisecond` (`16/16`); live speaker-to-mic calibration & denied-permission UX require physical phone + laptop test.
 
 #### `AUD-14` — `setup-firewall.ps1` Opens TCP `8080` Only, Leaving UDP Discovery (`48291`) and UDP Audio (`48292`) Blocked
 - **Severity:** Medium
-- **File & Line:** `setup-firewall.ps1:1-50`
-- **Cause:** `setup-firewall.ps1` was written before UDP `:48291` discovery and UDP `:48292` fast-path audio were added, so running `.\setup-firewall.ps1` on a clean Windows machine leaves inbound UDP probes and UDP heartbeats blocked by Windows Defender Firewall.
-- **How to Reproduce:** Run `.\setup-firewall.ps1` on a clean Windows PC with default Private firewall blocking inbound UDP; Android/iOS phones cannot receive probe replies on `48291` or activate UDP `:48292`.
-- **Fix:** Update `setup-firewall.ps1` to create (and `-Remove`) both the inbound TCP `$Port` rule and the inbound UDP `48291,48292` rule on the `Private` profile.
-- **Status:** `OPEN`
+- **File & Line:** `setup-firewall.ps1`
+- **Cause:** Script only configured the TCP rule.
+- **How to Reproduce:** Run `.\setup-firewall.ps1` on a clean Windows PC.
+- **Fix (Commit `64f0fc7`):** Added inbound Private UDP `48291,48292` rule management alongside TCP `$Port` (plus `-Remove` cleanup of legacy rule names and `-NoPause` option).
+- **Status:** `FIXED-UNTESTED` — Verified zero syntax errors via PowerShell 5.1 AST parser; executing elevated UAC rule creation requires manual Administrator test on Windows.
 
 #### `AUD-15` — Android Screen Rotation Loses Idle Receiver Screen, Process Death Shows Empty Host, and Notification Icon Is Non-Monochrome
 - **Severity:** Medium
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/MainActivity.kt:119-121`, `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt:875-882`
-- **Cause:**
-  1. `var onReceiverScreen by remember { ... }` resets on Activity recreation (screen rotation) whenever `phase == IDLE` or `ERROR`.
-  2. After background process death, if `ReceiverScreen` is restored while `AudioCastController.state.value.host` is `null`, the UI displays `"No host selected"` with an inert `Listen` button.
-  3. `NotificationCompat.Builder.setSmallIcon(R.drawable.ic_launcher_foreground)` uses a `108dp` two-color adaptive icon foreground instead of a `24dp` white monochrome status-bar vector drawable.
-- **How to Reproduce:** Tap a discovered host (without pressing Listen) and rotate the phone; observe navigation jumping back to `DiscoverScreen`. Start playback and inspect the status-bar notification icon on Android 12–16.
-- **Fix:** Use `rememberSaveable` for `onReceiverScreen` + `selectedHostKey` (re-hydrating from `recentHosts` or returning cleanly to `DiscoverScreen` if unavailable after process death), and add a crisp `24dp` monochrome `res/drawable/ic_stat_cast.xml` for `NotificationCompat.setSmallIcon`.
-- **Status:** `OPEN`
+- **File & Line:** `MainActivity.kt`, `AudioCastService.kt`, `res/drawable/ic_stat_cast.xml`
+- **Cause:** `onReceiverScreen` used `remember` instead of `rememberSaveable`, system Back exited from `ReceiverScreen`, and notification small icon used `ic_launcher_foreground`.
+- **How to Reproduce:** Open a host (idle) and rotate phone; inspect foreground notification icon.
+- **Fix (Commit `22c288f`):** Persisted `onReceiverScreen` + host coordinates via `rememberSaveable` with process-death re-hydration, added `BackHandler`, and added `24dp` monochrome `ic_stat_cast.xml`.
+- **Status:** `VERIFIED` — Live Android 16 emulator E2E run rotated screen to landscape while idle on `ReceiverScreen` and confirmed `Listen` remained visible (`After landscape rotation, Listen button found: True`), and foreground notification posted cleanly.
 
 #### `AUD-16` — In-App Updater Lacks HTTPS Scheme Enforcement, Concurrency Mutex, ProGuard Rules, and Strict GitHub Cleartext Block
 - **Severity:** Medium
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/update/AppUpdateManager.kt:105-290`, `clients/android/app/src/main/res/xml/network_security_config.xml:1-5`, `clients/android/app/build.gradle.kts:31-35`
-- **Cause:**
-  1. `GitHubReleaseParser` and `downloadAndInstall` do not enforce `https://` on `apkDownloadUrl`, and `network_security_config.xml` sets global `cleartextTrafficPermitted="true"` without pinning `cleartextTrafficPermitted="false"` on `github.com` / `githubusercontent.com`.
-  2. Concurrent `checkForUpdates` / `downloadAndInstall` calls are not serialized via a `Mutex`, `lastCheckedAtMs` is non-volatile, and `launchInstaller` swallows `startActivity` errors silently.
-  3. `clients/android/app/proguard-rules.pro` is referenced in `build.gradle.kts` (`line 33`) but missing from the repository.
-- **How to Reproduce:** Trigger concurrent update checks, inspect `network_security_config.xml` (flagged by Android Lint `InsecureBaseConfiguration`), or enable R8 minification without `proguard-rules.pro`.
-- **Fix:** Enforce `https://` URLs in `AppUpdateManager`, pin `cleartextTrafficPermitted="false"` for `github.com`, `api.github.com`, and `githubusercontent.com` in `network_security_config.xml`, guard `AppUpdateManager` operations with a `Mutex` + `@Volatile`, report installer errors in `UpdateUiState.Error`, and add `clients/android/app/proguard-rules.pro`.
-- **Status:** `OPEN`
+- **File & Line:** `AppUpdateManager.kt`, `network_security_config.xml`, `clients/android/app/proguard-rules.pro`
+- **Cause:** No `https://` enforcement or redirect check, no `Mutex` serialization, silent `launchInstaller` errors, no GitHub cleartext block, and missing `proguard-rules.pro`.
+- **How to Reproduce:** Parse an `http://` release asset or check `network_security_config.xml`.
+- **Fix (Commit `611331e`):** Enforced `https://` URLs & redirects, sanitized asset filenames against path traversal, added coroutine `Mutex` + `@Volatile`, surfaced installer errors in `UpdateUiState.Error`, pinned `cleartextTrafficPermitted="false"` on `github.com`/`api.github.com`/`githubusercontent.com`, and added `proguard-rules.pro`.
+- **Status:** `VERIFIED` — Unit test `gitHubReleaseParserRejectsNonHttpsAndSanitizesAssetFilename` passed (`16/16`) and debug/release APKs + lint built cleanly.
 
 #### `AUD-17` — Case-Sensitive URL Scheme Parsing & Unvalidated IPv4 Octets in `HostUrlParser` and `/api/admin/qr`
 - **Severity:** Medium
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/model/Models.kt:130-170`, `src/server/mod.rs:647-658`
-- **Cause:**
-  1. `HostUrlParser.parse` in Kotlin uses case-sensitive `.removePrefix("http://")`, returning `null` for uppercase `"HTTP://192.168.1.14:8080"`, and accepts invalid numeric IPv4 strings like `"999.999.999.999"` or `"192.168.1"`.
-  2. `admin_get_qr` in `src/server/mod.rs` formats `query.ip` into `http://{}:{}` without validating that `ip` is a valid IP address or safe hostname.
-- **How to Reproduce:** Enter `HTTP://192.168.1.14:8080` or `999.999.999.999` in Android's manual IP bar.
-- **Fix:** Strip URL schemes case-insensitively, validate 4-octet `0..255` bounds on numeric IPv4 literals (and support bracketed/valid hostnames cleanly) in `HostUrlParser.parse`, and validate `query.ip` in `admin_get_qr` (returning `400 Bad Request` on invalid host input).
-- **Status:** `OPEN`
+- **File & Line:** `Models.kt`, `Models.swift`, `src/server/mod.rs`
+- **Cause:** Case-sensitive `removePrefix`, unvalidated IPv4 octets (`999.999.999.999`), and unvalidated `query.ip` in `/api/admin/qr`.
+- **How to Reproduce:** Parse `HTTP://192.168.1.14:8080` or `999.999.999.999`, or call `/api/admin/qr?ip=bad%20host`.
+- **Fix (Commit `859bff5`):** Case-insensitive scheme stripping, strict 4-octet `0..255` IPv4 & IPv6/hostname validation in Android/iOS `HostUrlParser`, and `400 Bad Request` host validation in `admin_get_qr`.
+- **Status:** `VERIFIED` — Android test `hostUrlParserHandlesCaseInsensitiveSchemesStrictIpv4AndIpv6` (`16/16`), Rust test `server::tests::admin_qr_validates_host_and_rejects_malformed_input` (`31/31`), and live release-binary HTTP checks (`200` / `400`) all passed.
 
 #### `AUD-18` — Desktop Popover Vertical Clipping on Small/High-DPI Windows, Stale Adapter List, Stuck Kick Button, and Tray Label
 - **Severity:** Medium
-- **File & Line:** `web/admin.html:752-773`, `1329-1345`, `1618-1623`, `1776-1781`, `src/tray.rs:63-67`, `74`
-- **Cause:**
-  1. `.popover-sheet` has fixed `top: 56px` with no `max-height` or `overflow-y: auto`; at minimum window height (`660px`) or `150%` Windows DPI scaling, the bottom controls of `Studio settings` (`Copy command` and `Hold to exit app`) are clipped off-screen.
-  2. Opening `Pair phones` does not refresh `loadState()` if the laptop changed Wi-Fi networks or enabled Mobile Hotspot after startup, and `ipSelect` change lacks `try/catch`.
-  3. `kickBtn.disabled = true` is never reset if `apiFetch` rejects.
-  4. System Tray menu item hardcodes `"Start Broadcast (Silent Mode)"` even on clean machines with no virtual sink (where clicking it actually starts Direct Loopback).
-- **How to Reproduce:** Resize the Windows desktop app to `920×660`, open **Settings**, and attempt to reach **Hold to exit app**.
-- **Fix:** Add `max-height: calc(100vh - 68px); overflow-y: auto;` to `.popover-sheet`, refresh host adapter state when opening `Pair phones`, wrap `ipSelect` and `Hold kick` network calls in `try/finally`, and update the System Tray toggle label cleanly.
-- **Status:** `OPEN`
+- **File & Line:** `web/admin.html`, `src/tray.rs`, `src/desktop.rs`
+- **Cause:** `.popover-sheet` lacked `max-height`/`overflow-y: auto`, `Pair phones` didn't refresh interfaces, failed kick left button disabled, and tray label hardcoded `"(Silent Mode)"` without syncing visibility changes.
+- **How to Reproduce:** Resize desktop window to `920×660` and open **Settings**.
+- **Fix (Commit `0da1f1a`):** Added `max-height: calc(100vh - 68px); overflow-y: auto;` on `.popover-sheet`, added `refreshNetworkAdapters()` when opening `Pair phones`, added `try/catch` reset on `Hold kick` and `ipSelect`, and aligned tray labels with actual virtual-sink availability and window visibility.
+- **Status:** `NEEDS-MANUAL-TEST` — Compiled cleanly into Rust debug & release binaries (`0` clippy warnings); interactive desktop window scrolling & System Tray menu require visual manual check on Windows desktop.
 
 ---
 
@@ -204,42 +186,43 @@ Status legend:
 
 #### `AUD-19` — Unbounded `WakeLock.acquire()` Without Safety Timeout (`WakelockTimeout`)
 - **Severity:** Low
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt:748`
-- **Cause:** Flagged by Android Lint (`WakelockTimeout`, priority 9): `wakeLock?.acquire()` holds the partial CPU wake lock with no upper-bound timeout.
-- **How to Reproduce:** Run `.\gradlew.bat lintDebug` and inspect `AudioCastService.kt:748`.
-- **Fix:** Acquire the `WakeLock` with a generous `4-hour` safety timeout (`4 * 60 * 60 * 1000L`) and refresh the lease periodically inside `watchdogJob` while actively streaming so multi-hour sessions never drop while guaranteeing OS cleanup if orphaned.
-- **Status:** `OPEN`
+- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/audio/AudioCastService.kt`
+- **Cause:** `wakeLock?.acquire()` had no upper-bound timeout.
+- **Fix (Commit `87931a9`):** Used a bounded 4-hour safety timeout (`4 * 60 * 60 * 1000L`) with hourly lease renewal in `watchdogJob` for both Synced Native and MP3 Radio playback.
+- **Status:** `VERIFIED` — `.\gradlew.bat lintDebug` confirmed `WakelockTimeout` warning is `0`.
 
 #### `AUD-20` — Android/iOS UI & Compose Lint Polish (`Lock X/8` Mismatch, Manual IP Go Button, Header Wrapping, Lambda `Modifier.offset`)
 - **Severity:** Low
-- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/ui/components/TactileComponents.kt:155, 177, 199, 290, 444, 482, 591-646, 680`, `clients/android/app/src/main/kotlin/com/lanaudiocast/ui/screens/DiscoverScreen.kt:118-179`, `clients/android/app/src/main/kotlin/com/lanaudiocast/ui/screens/ReceiverScreen.kt:602, 689`, `clients/ios/Sources/UI/TactileControls.swift:111, 174`
-- **Cause:**
-  1. `LiquidSyncHeroControl` still renders `Lock X/8` (and `/ 8f` progress) while the NTP burst and top badge use `12` samples (`Locking X/12`).
-  2. `SearchExpandBar` on Android has no tappable submit/connect icon after pasting an IP when the soft keyboard is dismissed.
-  3. `DiscoverScreen` top bar lacks `maxLines = 1` / `TextOverflow.Ellipsis`, causing wrapping on narrow `360dp` screens when an `Update vX.Y.Z` pill is visible.
-  4. Compose Lint flags state-backed `.offset(x = thumbOffset)` / `.offset(x = pillOffset)` (`UseOfNonLambdaOffsetOverload`), `modifier` parameter ordering (`ModifierParameter`), and `Uri.parse` (`UseKtx`).
-- **How to Reproduce:** Run `.\gradlew.bat lintDebug`, paste an IP into `SearchExpandBar` and close the keyboard, or inspect `LOCKING_CLOCK` hero button vs top badge.
-- **Fix:** Align `LiquidSyncHeroControl` to `12` lock samples on Android & iOS, add a tappable `"Connect"` arrow button in `SearchExpandBar` when `query.isNotEmpty()`, make `DiscoverScreen` header single-line adaptive, switch `SquashToggle` and `GlidingPillSegmentedControl` to lambda `.offset { IntOffset(...) }`, reorder optional `modifier` parameters first, and use `.toUri()`.
-- **Status:** `OPEN`
+- **File & Line:** `TactileComponents.kt`, `DiscoverScreen.kt`, `ReceiverScreen.kt`, `AudioCastService.kt`, `AppUpdateManager.kt`, `TactileControls.swift`
+- **Cause:** `/8` vs `/12` lock mismatch, missing touch submit button in `SearchExpandBar`, narrow header overflow, and Compose/KTX lint warnings.
+- **Fix (Commit `9b6ada7`):** Aligned `/12` counters on Android & iOS, added `Connect to IP` arrow button in `SearchExpandBar`, made `DiscoverScreen` header single-line adaptive, switched animated offsets to lambda `.offset { IntOffset(...) }`, reordered optional `modifier` parameters first, and migrated to `.toUri()`.
+- **Status:** `VERIFIED` — `.\gradlew.bat lintDebug` confirmed `0` remaining `ModifierParameter`, `UseOfNonLambdaOffsetOverload`, and `UseKtx` warnings; live Android 16 emulator tapped the new `Connect to IP` button (`[555,140][599,187]`).
 
 #### `AUD-21` — Unwired Android Backup Rules & Obsolete `v26` Resource / SDK Checks (`UnusedResources`, `ObsoleteSdkInt`)
 - **Severity:** Low
-- **File & Line:** `clients/android/app/src/main/AndroidManifest.xml:21-30`, `clients/android/app/src/main/res/xml/backup_rules.xml`, `clients/android/app/src/main/res/xml/data_extraction_rules.xml`, `clients/android/app/src/main/res/mipmap-anydpi-v26/`, `clients/android/app/src/main/kotlin/com/lanaudiocast/update/AppUpdateManager.kt:262`
-- **Cause:** `backup_rules.xml` and `data_extraction_rules.xml` exist with commented-out template content and are never referenced in `AndroidManifest.xml` (`UnusedResources`); `mipmap-anydpi-v26` and `SDK_INT >= VERSION_CODES.O` are redundant because `minSdk = 26` (`ObsoleteSdkInt`).
-- **How to Reproduce:** Run `.\gradlew.bat lintDebug`.
-- **Fix:** Configure `backup_rules.xml` and `data_extraction_rules.xml` to back up DataStore preferences (`datastore/`) while excluding temporary APK cache, wire `android:fullBackupContent` and `android:dataExtractionRules` in `AndroidManifest.xml`, move `mipmap-anydpi-v26` into `mipmap-anydpi`, and remove redundant `SDK_INT >= O` checks.
-- **Status:** `OPEN`
+- **File & Line:** `AndroidManifest.xml`, `backup_rules.xml`, `data_extraction_rules.xml`, `mipmap-anydpi/`, `AppUpdateManager.kt`
+- **Fix (Commit `6f8df42`):** Configured DataStore backup rules, wired `fullBackupContent` & `dataExtractionRules` in `AndroidManifest.xml`, moved `mipmap-anydpi-v26` -> `mipmap-anydpi`, and removed redundant `SDK_INT >= O` check.
+- **Status:** `VERIFIED` — `.\gradlew.bat lintDebug` confirmed `0` remaining `UnusedResources` and `ObsoleteSdkInt` warnings.
 
 #### `AUD-22` — Duplicate Rust `windows` SDK Crates, Unused Dependencies, and Deprecated `setup-java@v4` CI Action
 - **Severity:** Low
-- **File & Line:** `Cargo.toml:9, 27-43`, `clients/android/app/build.gradle.kts:56, 60`, `clients/android/gradle/libs.versions.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`
-- **Cause:**
-  1. `Cargo.toml` depends on `windows = "0.58"` / `windows-core = "0.58"` while `tao 0.38` and `wry 0.58` pull `windows 0.62.2`, compiling two full copies of the Windows crate tree, and `axum` enables the unused `"macros"` feature.
-  2. `clients/android/app/build.gradle.kts` includes unused `androidx.lifecycle.viewmodel.compose` and ships unused `androidx.compose.ui.tooling.preview` in `implementation` instead of `debugImplementation`.
-  3. `.github/workflows/ci.yml` and `release.yml` use `actions/setup-java@v4` (emitting Node.js 20 deprecation warnings on GitHub Actions).
-- **How to Reproduce:** Run `cargo tree -d`, inspect imports across `clients/android/`, and view GitHub Actions run annotations.
-- **Fix:** Upgrade `windows` and `windows-core` to `0.62` in `Cargo.toml`, drop unused `"macros"` from `axum`, remove unused `lifecycle-viewmodel-compose` and unused preview dependency in `app/build.gradle.kts`, update compatible patch versions (`zxingCore = "3.5.4"`, etc.), and upgrade `actions/setup-java` to `v5`.
-- **Status:** `OPEN`
+- **File & Line:** `Cargo.toml`, `Cargo.lock`, `src/tray.rs`, `clients/android/app/build.gradle.kts`, `clients/android/gradle/libs.versions.toml`, `.github/workflows/{ci.yml,release.yml}`
+- **Fix (Commit `54451bf`):** Upgraded `windows` & `windows-core` to `0.62`, dropped unused `axum/macros`, removed unused `lifecycle-viewmodel-compose` and release `ui-tooling-preview`, and upgraded `actions/setup-java@v5`.
+- **Status:** `VERIFIED` — `cargo tree -d` verified zero duplicate `windows`/`windows-core` trees; full Rust (`31/31`) and Android (`16/16`) debug & release builds passed.
+
+#### `AUD-23` *(Second-Pass Discovery)* — `SearchExpandBar` Required Second Tap to Focus IP Text Field
+- **Severity:** Low
+- **File & Line:** `clients/android/app/src/main/kotlin/com/lanaudiocast/ui/components/TactileComponents.kt:618-655`
+- **Cause:** Discovered during live Android 16 emulator E2E testing: expanding `SearchExpandBar` revealed `BasicTextField` without requesting input focus.
+- **Fix (Commit `352ad6e`):** Attached `FocusRequester` and invoked `focusRequester.requestFocus()` on expansion.
+- **Status:** `VERIFIED` — Re-ran Android 16 emulator E2E test (`task-1065`): single tap on `IP / QR` immediately focused the text field, accepted `10.0.2.2:18080`, and surfaced `Connect to IP`.
+
+#### `AUD-24` *(Second-Pass Discovery)* — Web Fallback `listener.html` Displayed `Lock X/8` Despite Locking at 3 Samples
+- **Severity:** Low
+- **File & Line:** `web/listener.html:620`, `1222`
+- **Cause:** Discovered during second-pass static grep: `handleSyncPong` locks at `clockSamples.length >= 3`, while the button text and progress arc divided by `8`.
+- **Fix (Commit `01c9dc4`):** Aligned label (`Lock X/3`) and progress arc (`clockSamples.length / 3`) with the 3-sample lock threshold.
+- **Status:** `VERIFIED` — Embedded in rebuilt Rust debug & release binaries (`cargo clippy -- -D warnings`, `31/31` tests passed).
 
 ---
 
@@ -248,11 +231,7 @@ Status legend:
 #### `SEC-01` — Open Zero-Config LAN Listener Access & Unencrypted Local Audio Transport
 - **Severity:** Low (Architectural Tradeoff on Trusted Private Wi-Fi)
 - **File & Line:** `src/main.rs:112`, `src/server/mod.rs:71-78`, `src/server/udp_audio.rs:36`
-- **Cause:** By design, public listener endpoints (`/`, `/api/status`, `/ws/audio`, `/stream.mp3`, UDP `:48291`, UDP `:48292`) use unencrypted HTTP/WS/UDP and allow any peer on the local Wi-Fi network to listen without entering a PIN or installing a TLS root certificate.
-- **Existing Mitigations Verified:**
-  - All host administrative endpoints (`/admin`, `/api/admin/*`, `/ws/admin`) enforce **both** `127.0.0.1` loopback socket IP verification and a random per-launch 128-bit `X-Desktop-Token`, completely blocking remote LAN clients and local browser CSRF from controlling capture, devices, or host settings.
-  - Every connected listener appears immediately in **Connected monitors** with its IP/device name and can be disconnected and cooldown-blocked via **Hold kick**.
-  - Windows Firewall rules scope inbound traffic strictly to `-Profile Private` (blocking `Public` coffee-shop/airport Wi-Fi networks by default).
-  - Zero hardcoded secrets, tokens, or API keys exist anywhere in the repository.
-- **Why Not Changed Unilaterally:** Adding mandatory TLS or a 4/6-digit pairing PIN handshake requires changing the wire protocol and pairing UI across Windows, Android, iOS, and Browser fallback (gated by Phase 3 rule: *"Ask me before changing the protocol, architecture or UI design"*).
+- **Cause:** Public listener endpoints (`/`, `/api/status`, `/ws/audio`, `/stream.mp3`, UDP `:48291`, UDP `:48292`) allow zero-config unencrypted LAN listening on local Wi-Fi.
+- **Existing Mitigations Verified:** Loopback + per-launch 128-bit `X-Desktop-Token` admin protection, `-Profile Private` firewall scoping, live **Connected monitors** roster with **Hold kick** cooldown, and zero hardcoded secrets anywhere in the repository.
+- **Why Not Changed Unilaterally:** Mandatory TLS or PIN pairing alters the wire protocol and pairing UI across Windows, Android, iOS, and Web fallback (requires explicit user approval before modifying protocol/UI).
 - **Status:** `BY-DESIGN`
