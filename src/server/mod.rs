@@ -233,6 +233,8 @@ async fn stream_mp3_handler(
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+
                 _ = &mut kick_rx => {
                     debug!("MP3 client {client_id} kicked");
                     break;
@@ -245,7 +247,13 @@ async fn stream_mp3_handler(
                 chunk = mp3_rx.recv() => {
                     match chunk {
                         Ok(bytes) => {
-                            if tx.send(Ok(bytes)).await.is_err() {
+                            let sent = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                tx.send(Ok(bytes)),
+                            )
+                            .await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                debug!("MP3 client {client_id} write stalled or closed");
                                 break;
                             }
                         }
