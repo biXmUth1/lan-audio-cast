@@ -22,7 +22,12 @@ final class AudioSyncEngine {
     private var syncedStarted: Bool = false
     private var writeEndCaptureMs: Double = 0
     private var fadeInRemaining: Int = 0
-    private let fadeInTotal: Int = 144 // 3ms at 48kHz
+    private let fadeInTotal: Int = 192 // 4ms crossfade at 48kHz
+    private var lastOutL: Float = 0
+    private var lastOutR: Float = 0
+    private var snapFromL: Float = 0
+    private var snapFromR: Float = 0
+    private var consecutiveUnderrunFrames: Int = 0
 
     private var cachedHwLatencyMs: Double = 32.0
     private var smoothedErrorMs: Double = 0
@@ -100,6 +105,11 @@ final class AudioSyncEngine {
         syncedStarted = false
         writeEndCaptureMs = 0
         fadeInRemaining = 0
+        lastOutL = 0
+        lastOutR = 0
+        snapFromL = 0
+        snapFromR = 0
+        consecutiveUnderrunFrames = 0
         smoothedErrorMs = 0
         integralErrTerm = 0
         currentPllRate = 1.0
@@ -305,7 +315,6 @@ final class AudioSyncEngine {
         let rawIdealReadPos = Double(writeFrameTotal) - (deltaMsFromWriteEnd * Self.sampleRate / 1000.0)
 
         let oldest = max(0.0, Double(writeFrameTotal - Int64(Self.ringFrames) + 64))
-        let minLatencyPos = max(oldest, Double(writeFrameTotal - Int64(frames) - 120))
 
         if writeFrameTotal < Int64(frames + 120) {
             for i in 0..<frames {
@@ -316,9 +325,26 @@ final class AudioSyncEngine {
             return
         }
 
-        let idealReadPos = min(rawIdealReadPos, minLatencyPos)
-        let rawErrorMs = syncedStarted ? ((idealReadPos - readPosFrames) * 1000.0 / Self.sampleRate) : 0.0
-        let hardSnap = !syncedStarted || abs(rawErrorMs) > 26.0 || readPosFrames < oldest
+        let targetHeadroom: Int64 = Int64(Self.sampleRate * 0.032) // 32ms Wi-Fi jitter cushion
+        let availableAfterBlock = max(Int64(120), writeFrameTotal - Int64(frames))
+        let effectiveHeadroom = min(targetHeadroom, max(Int64(120), availableAfterBlock / 2))
+        let minLatencyPos = max(oldest, Double(writeFrameTotal - Int64(frames) - effectiveHeadroom))
+
+        let clampedToMin = rawIdealReadPos > minLatencyPos
+        let idealReadPos = clampedToMin ? minLatencyPos : rawIdealReadPos
+        let rawErrorMs: Double
+        if syncedStarted {
+            if clampedToMin && readPosFrames >= minLatencyPos {
+                rawErrorMs = max(-6.0, (minLatencyPos - readPosFrames) * 1000.0 / Self.sampleRate)
+            } else {
+                rawErrorMs = (idealReadPos - readPosFrames) * 1000.0 / Self.sampleRate
+            }
+        } else {
+            rawErrorMs = 0.0
+        }
+        let steadyErrorSnap = !clampedToMin && abs(rawErrorMs) > 45.0
+        let clampedBehindSnap = clampedToMin && (idealReadPos - readPosFrames) > (Self.sampleRate * 0.065)
+        let hardSnap = !syncedStarted || steadyErrorSnap || clampedBehindSnap || readPosFrames < oldest
 
         if hardSnap {
             readPosFrames = min(max(idealReadPos, oldest), minLatencyPos)
@@ -326,14 +352,17 @@ final class AudioSyncEngine {
             smoothedErrorMs = 0
             integralErrTerm = 0
             currentPllRate = 1.0
+            snapFromL = lastOutL
+            snapFromR = lastOutR
             fadeInRemaining = fadeInTotal
+            consecutiveUnderrunFrames = 0
             lastErrorMs = 0
         } else {
             let dtSec = Double(frames) / Self.sampleRate
-            smoothedErrorMs = smoothedErrorMs * 0.78 + rawErrorMs * 0.22
+            smoothedErrorMs = smoothedErrorMs * 0.85 + rawErrorMs * 0.15
             lastErrorMs = Float(smoothedErrorMs)
             integralErrTerm = min(0.004, max(-0.004, integralErrTerm + smoothedErrorMs * 0.00055 * dtSec))
-            currentPllRate = min(1.015, max(0.985, 1.0 + smoothedErrorMs * 0.0012 + integralErrTerm))
+            currentPllRate = min(1.008, max(0.992, 1.0 + smoothedErrorMs * 0.0010 + integralErrTerm))
         }
 
         var pos = readPosFrames
@@ -343,11 +372,28 @@ final class AudioSyncEngine {
         for i in 0..<frames {
             let idx1 = Int64(floor(pos))
             if idx1 + 2 >= writeFrameTotal {
-                left[i] = 0
-                right[i] = 0
-                underrunCount += 1
-                syncedStarted = false
+                if consecutiveUnderrunFrames == 0 {
+                    underrunCount += 1
+                }
+                consecutiveUnderrunFrames += 1
+                lastOutL *= 0.98
+                lastOutR *= 0.98
+                let outL = min(1.0, max(-1.0, lastOutL * g))
+                let outR = min(1.0, max(-1.0, lastOutR * g))
+                left[i] = outL
+                right[i] = outR
+                sumSq += Double(outL * outL + outR * outR) * 0.5
+                pos = max(0.0, Double(writeFrameTotal - 2))
+                if consecutiveUnderrunFrames >= Int(Self.sampleRate / 8.0) {
+                    syncedStarted = false
+                }
                 continue
+            }
+            if consecutiveUnderrunFrames > 0 {
+                snapFromL = lastOutL
+                snapFromR = lastOutR
+                fadeInRemaining = fadeInTotal
+                consecutiveUnderrunFrames = 0
             }
             let t = Float(pos - Double(idx1))
             let idx0 = max(Int64(0), idx1 - 1)
@@ -361,11 +407,13 @@ final class AudioSyncEngine {
 
             if fadeInRemaining > 0 {
                 let env = Float(fadeInTotal - fadeInRemaining + 1) / Float(fadeInTotal)
-                l *= env
-                r *= env
+                l = snapFromL * (1.0 - env) + l * env
+                r = snapFromR * (1.0 - env) + r * env
                 fadeInRemaining -= 1
             }
 
+            lastOutL = l
+            lastOutR = r
             l = min(1.0, max(-1.0, l * g))
             r = min(1.0, max(-1.0, r * g))
             left[i] = l

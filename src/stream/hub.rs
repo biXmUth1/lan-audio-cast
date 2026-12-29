@@ -307,7 +307,8 @@ impl AppState {
                     continue;
                 }
                 if let Some(ref tel) = entry.info.telemetry {
-                    let needed = tel.hw_latency_ms + (tel.rtt_ms * 0.5) + 22.0;
+                    // 10 ms chunkization + 35 ms Wi-Fi/5G coexistence jitter cushion
+                    let needed = tel.hw_latency_ms + (tel.rtt_ms * 0.5) + 45.0;
                     if needed.is_finite() && needed > max_req {
                         max_req = needed;
                     }
@@ -1122,10 +1123,10 @@ mod tests {
         let tel = clients[0].telemetry.as_ref().expect("telemetry attached");
         assert_eq!(tel.output_route, "bluetooth");
         assert!((tel.hw_latency_ms - 184.5).abs() < 0.01);
-        // Fleet Auto Sync Coordinator should immediately raise sync_delay_ms above 184.5 + 1.45 + 22 = 208ms
+        // Fleet Auto Sync Coordinator should immediately raise sync_delay_ms above 184.5 + 1.45 + 45 = 231ms
         assert!(
-            state.sync_delay_ms() >= 208,
-            "Auto fleet sync should expand to prevent slow device clamping, got {}",
+            state.sync_delay_ms() >= 231,
+            "Auto fleet sync should expand with 45ms Wi-Fi jitter cushion, got {}",
             state.sync_delay_ms()
         );
     }

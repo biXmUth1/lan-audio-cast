@@ -3,6 +3,7 @@ package com.lanaudiocast
 import com.lanaudiocast.audio.AudioCastService
 import com.lanaudiocast.audio.ChirpMatchedFilter
 import com.lanaudiocast.audio.ChirpScheduleDto
+import com.lanaudiocast.audio.HwLatencyFilter
 import com.lanaudiocast.audio.NtpClockSync
 import com.lanaudiocast.audio.RingPcmBuffer
 import com.lanaudiocast.model.AudioRouteInfo
@@ -530,5 +531,177 @@ class AudioAndProtocolTests {
         assertTrue(status.pinRequired)
         assertTrue(status.paired)
         assertFalse(status.blocked)
+    }
+
+    @Test
+    fun ringPcmBufferMinLatencyClampNeverRewindsOrBuzzesAcrossBurstJitter() {
+        val sr = 48_000
+        val ring = RingPcmBuffer(sampleRate = sr)
+        val chunkFrames = 480 // 10ms host chunk
+        val pcm = ShortArray(chunkFrames * 2)
+
+        fun pushSineChunk(seq: Long) {
+            for (f in 0 until chunkFrames) {
+                val t = ((seq - 1L) * chunkFrames + f) / sr.toDouble()
+                val s = (sin(2.0 * Math.PI * 440.0 * t) * 18_000.0).toInt().toShort()
+                pcm[f * 2] = s
+                pcm[f * 2 + 1] = s
+            }
+            ring.pushChunk(seq = seq, captureTsUs = (seq - 1L) * 10_000L, pcmStereo = pcm, stereoFrames = chunkFrames)
+        }
+
+        // Warm up with 80ms of continuous 440Hz sine
+        var nextSeq = 1L
+        repeat(8) { pushSineChunk(nextSeq++) }
+
+        val out = ShortArray(240 * 2) // 5ms render blocks
+        val renderedLeft = ArrayList<Short>(60 * 240)
+        // Simulate Pixel 8 Pro speaker hwLatencyMs (140ms) exceeding syncDelayMs (80ms)
+        var spkTimeMs = 220.0
+        var lastUnderruns = 0
+        for (block in 0 until 60) {
+            // Bursty Wi-Fi delivery: 20ms pairs every 4th 5ms render block (20ms jitter bursts)
+            if (block > 0 && block % 4 == 0) {
+                pushSineChunk(nextSeq++)
+                pushSineChunk(nextSeq++)
+            }
+            val res = ring.renderBlock(
+                outBuf = out,
+                outFrames = 240,
+                speakerOutputTimeMs = spkTimeMs,
+                clockOffsetMs = 0.0,
+                clockLocked = true,
+                syncDelayMs = 80,
+                manualOffsetMs = 0,
+                gain = 1.0f,
+            )
+            assertTrue("Expected clamped min-latency mode at block $block", res.clampedToMinLatency)
+            assertTrue("Expected continuous sync lock at block $block", res.synced)
+            lastUnderruns = res.underruns
+            for (i in 0 until 240) {
+                renderedLeft.add(out[i * 2])
+            }
+            spkTimeMs += 5.0
+        }
+
+        assertEquals("32ms min-latency cushion must prevent underruns across 20ms bursts", 0, lastUnderruns)
+        // Check waveform smoothness after initial 4ms fade-in (normal 440Hz slope is ~1,037/sample)
+        var maxStep = 0
+        for (i in 220 until renderedLeft.size) {
+            val step = abs(renderedLeft[i].toInt() - renderedLeft[i - 1].toInt())
+            if (step > maxStep) maxStep = step
+        }
+        assertTrue(
+            "Expected glitch-free 440Hz sine without backward grain-replay buzz (maxStep=$maxStep)",
+            maxStep < 2_200,
+        )
+    }
+
+    @Test
+    fun ringPcmBufferConcealsBriefWifiUnderrunWithoutDroppingSyncOrClicking() {
+        val sr = 48_000
+        val ring = RingPcmBuffer(sampleRate = sr)
+        val chunkFrames = 480
+        val pcm = ShortArray(chunkFrames * 2)
+
+        fun pushSineChunk(seq: Long) {
+            for (f in 0 until chunkFrames) {
+                val t = ((seq - 1L) * chunkFrames + f) / sr.toDouble()
+                val s = (sin(2.0 * Math.PI * 440.0 * t) * 18_000.0).toInt().toShort()
+                pcm[f * 2] = s
+                pcm[f * 2 + 1] = s
+            }
+            ring.pushChunk(seq = seq, captureTsUs = (seq - 1L) * 10_000L, pcmStereo = pcm, stereoFrames = chunkFrames)
+        }
+
+        var nextSeq = 1L
+        repeat(6) { pushSineChunk(nextSeq++) } // 60ms buffered
+
+        val out = ShortArray(240 * 2)
+        val renderedLeft = ArrayList<Short>(20 * 240)
+        // Start near capture=35ms (speaker=115ms, syncDelay=80ms) so 25ms remains before exhaustion
+        var spkTimeMs = 115.0
+        var sawUnderrun = false
+        for (block in 0 until 8) {
+            val res = ring.renderBlock(
+                outBuf = out,
+                outFrames = 240,
+                speakerOutputTimeMs = spkTimeMs,
+                clockOffsetMs = 0.0,
+                clockLocked = true,
+                syncDelayMs = 80,
+                manualOffsetMs = 0,
+                gain = 1.0f,
+            )
+            assertTrue("Brief 15ms Wi-Fi stall must keep synced=true (block $block)", res.synced)
+            if (res.underruns > 0) sawUnderrun = true
+            for (i in 0 until 240) renderedLeft.add(out[i * 2])
+            spkTimeMs += 5.0
+        }
+        assertTrue("Expected brief underrun during 40ms packet drought", sawUnderrun)
+
+        // Deliver delayed Wi-Fi burst and verify click-free crossfade recovery
+        repeat(6) { pushSineChunk(nextSeq++) }
+        for (block in 0 until 4) {
+            val res = ring.renderBlock(
+                outBuf = out,
+                outFrames = 240,
+                speakerOutputTimeMs = spkTimeMs,
+                clockOffsetMs = 0.0,
+                clockLocked = true,
+                syncDelayMs = 80,
+                manualOffsetMs = 0,
+                gain = 1.0f,
+            )
+            assertTrue(res.synced)
+            for (i in 0 until 240) renderedLeft.add(out[i * 2])
+            spkTimeMs += 5.0
+        }
+
+        var maxStep = 0
+        for (i in 220 until renderedLeft.size) {
+            val step = abs(renderedLeft[i].toInt() - renderedLeft[i - 1].toInt())
+            if (step > maxStep) maxStep = step
+        }
+        assertTrue(
+            "Expected smooth underrun decay and crossfade recovery without full-scale click (maxStep=$maxStep)",
+            maxStep < 2_800,
+        )
+    }
+
+    @Test
+    fun hwLatencyFilterRejectsHalTimestampSpikesAndEliminatesFastJitter() {
+        val filter = HwLatencyFilter(initialMs = 32.0)
+        // Warm-up on 78ms Pixel speaker baseline
+        repeat(15) { filter.update(78.0) }
+        assertTrue(filter.locked)
+        assertEquals(78.0, filter.smoothedMs, 0.5)
+
+        // Pollute steady-state with ±18ms alternating DMA jitter and isolated +65ms HAL spikes
+        var minOut = Double.MAX_VALUE
+        var maxOut = Double.MIN_VALUE
+        var prev = filter.smoothedMs
+        var maxDelta = 0.0
+        for (i in 0 until 40) {
+            val sample = when {
+                i % 9 == 0 -> 143.0 // isolated +65ms spike
+                i % 2 == 0 -> 96.0  // +18ms DMA burst
+                else -> 60.0        // -18ms DMA burst
+            }
+            val out = filter.update(sample)
+            minOut = minOf(minOut, out)
+            maxOut = maxOf(maxOut, out)
+            maxDelta = maxOf(maxDelta, abs(out - prev))
+            prev = out
+        }
+        assertTrue("Isolated spikes must not pull latency toward 143ms (got $maxOut)", maxOut < 82.0)
+        assertTrue("Steady-state per-step ripple must stay <0.35ms (got $maxDelta)", maxDelta < 0.35)
+
+        // Genuine sustained shift to 185ms (Bluetooth switch) steps cleanly after >= 12 samples
+        repeat(18) { filter.update(185.0) }
+        assertTrue(
+            "Expected filter to track sustained 185ms route shift (got ${filter.smoothedMs})",
+            filter.smoothedMs in 180.0..190.0,
+        )
     }
 }

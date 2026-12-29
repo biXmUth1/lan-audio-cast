@@ -23,7 +23,7 @@ use super::{
 
 const RING_FRAMES: usize = 1 << 17; // 131,072 stereo frames (~2.73s at 48 kHz)
 const RING_MASK: usize = RING_FRAMES - 1;
-const FADE_IN_FRAMES: usize = 144; // 3ms linear anti-click ramp on snap
+const FADE_IN_FRAMES: usize = 192; // 4ms linear anti-click crossfade on snap
 
 pub struct LocalMonitorHandle {
     stop_flag: Arc<AtomicBool>,
@@ -56,6 +56,9 @@ struct MonitorSyncRing {
     synced_started: bool,
     write_end_capture_us: i64,
     fade_in_remaining: usize,
+    last_out: [f32; 2],
+    snap_from: [f32; 2],
+    consecutive_underrun_frames: usize,
     smoothed_error_ms: f64,
     integral_term: f64,
     pll_rate: f64,
@@ -72,6 +75,9 @@ impl MonitorSyncRing {
             synced_started: false,
             write_end_capture_us: 0,
             fade_in_remaining: 0,
+            last_out: [0.0, 0.0],
+            snap_from: [0.0, 0.0],
+            consecutive_underrun_frames: 0,
             smoothed_error_ms: 0.0,
             integral_term: 0.0,
             pll_rate: 1.0,
@@ -87,6 +93,9 @@ impl MonitorSyncRing {
         self.synced_started = false;
         self.write_end_capture_us = 0;
         self.fade_in_remaining = 0;
+        self.last_out = [0.0, 0.0];
+        self.snap_from = [0.0, 0.0];
+        self.consecutive_underrun_frames = 0;
         self.smoothed_error_ms = 0.0;
         self.integral_term = 0.0;
         self.pll_rate = 1.0;
@@ -168,18 +177,22 @@ impl MonitorSyncRing {
 
         let oldest = (self.write_frame_total - RING_FRAMES as i64 + 64).max(4) as f64;
         let newest = (self.write_frame_total - frames_needed as i64 - 4).max(oldest as i64) as f64;
+        let clamped_to_min = ideal_read_pos > newest;
         let clamped_ideal = ideal_read_pos.clamp(oldest, newest);
 
         let raw_err_ms = if self.synced_started {
-            (clamped_ideal - self.read_pos_frames) * 1000.0 / TARGET_SAMPLE_RATE as f64
+            if clamped_to_min && self.read_pos_frames >= newest {
+                ((newest - self.read_pos_frames) * 1000.0 / TARGET_SAMPLE_RATE as f64).max(-6.0)
+            } else {
+                (clamped_ideal - self.read_pos_frames) * 1000.0 / TARGET_SAMPLE_RATE as f64
+            }
         } else {
             0.0
         };
 
         let hard_snap = !self.synced_started
-            || raw_err_ms.abs() > 22.0
-            || self.read_pos_frames < oldest
-            || self.read_pos_frames + (frames_needed as f64 * 1.02) >= self.write_frame_total as f64 - 2.0;
+            || (!clamped_to_min && raw_err_ms.abs() > 45.0)
+            || self.read_pos_frames < oldest;
 
         if hard_snap {
             self.read_pos_frames = clamped_ideal;
@@ -187,25 +200,40 @@ impl MonitorSyncRing {
             self.smoothed_error_ms = 0.0;
             self.integral_term = 0.0;
             self.pll_rate = 1.0;
+            self.snap_from = self.last_out;
             self.fade_in_remaining = FADE_IN_FRAMES;
+            self.consecutive_underrun_frames = 0;
         } else {
             let dt_sec = frames_needed as f64 / TARGET_SAMPLE_RATE as f64;
-            self.smoothed_error_ms = self.smoothed_error_ms * 0.78 + raw_err_ms * 0.22;
+            self.smoothed_error_ms = self.smoothed_error_ms * 0.85 + raw_err_ms * 0.15;
             // Zero-deadband PI loop locks out any DAC crystal mismatch (<0.1ms)
             self.integral_term =
                 (self.integral_term + self.smoothed_error_ms * 0.00055 * dt_sec).clamp(-0.004, 0.004);
             self.pll_rate =
-                (1.0 + self.smoothed_error_ms * 0.0012 + self.integral_term).clamp(0.985, 1.015);
+                (1.0 + self.smoothed_error_ms * 0.0010 + self.integral_term).clamp(0.992, 1.008);
         }
 
         let mut pos = self.read_pos_frames;
         for out_pair in out_slice.as_chunks_mut::<2>().0.iter_mut() {
             let idx1 = pos.floor() as i64;
             if idx1 + 2 >= self.write_frame_total || idx1 < 1 {
-                out_pair[0] = 0;
-                out_pair[1] = 0;
-                self.synced_started = false;
+                self.consecutive_underrun_frames += 1;
+                self.last_out[0] *= 0.98;
+                self.last_out[1] *= 0.98;
+                out_pair[0] = (self.last_out[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                out_pair[1] = (self.last_out[1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                if self.write_frame_total > 2 {
+                    pos = (self.write_frame_total - 2) as f64;
+                }
+                if self.consecutive_underrun_frames >= (TARGET_SAMPLE_RATE as usize / 8) {
+                    self.synced_started = false;
+                }
                 continue;
+            }
+            if self.consecutive_underrun_frames > 0 {
+                self.snap_from = self.last_out;
+                self.fade_in_remaining = FADE_IN_FRAMES;
+                self.consecutive_underrun_frames = 0;
             }
             let t = (pos - idx1 as f64) as f32;
             let p0 = self.ring[((idx1 - 1) as usize) & RING_MASK];
@@ -218,11 +246,12 @@ impl MonitorSyncRing {
 
             if self.fade_in_remaining > 0 {
                 let env = (FADE_IN_FRAMES - self.fade_in_remaining + 1) as f32 / FADE_IN_FRAMES as f32;
-                l *= env;
-                r *= env;
+                l = self.snap_from[0] * (1.0 - env) + l * env;
+                r = self.snap_from[1] * (1.0 - env) + r * env;
                 self.fade_in_remaining -= 1;
             }
 
+            self.last_out = [l, r];
             out_pair[0] = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             out_pair[1] = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             pos += self.pll_rate;
@@ -258,6 +287,7 @@ pub fn start_local_monitor(
     let join_handle = thread::Builder::new()
         .name("wasapi-local-monitor".to_string())
         .spawn(move || {
+            let _timer_guard = super::MmTimerGuard::new_1ms();
             let _com = match ComGuard::init_multithreaded() {
                 Ok(c) => c,
                 Err(e) => {

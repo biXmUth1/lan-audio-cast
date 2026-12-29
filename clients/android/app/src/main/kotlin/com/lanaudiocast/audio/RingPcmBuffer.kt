@@ -6,7 +6,9 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Zero-allocation stereo PCM ring buffer with continuous server-timestamp timeline tracking
@@ -38,9 +40,14 @@ class RingPcmBuffer(
     // Server capture timestamp (ms) corresponding to the exact frame at `writeFrameTotal`
     private var writeEndCaptureMs: Double = 0.0
 
-    // Smooth 3ms fade-in counter after hard snaps to guarantee zero clicks/pops
+    // Smooth 4ms crossfade counter after hard snaps or underrun recovery to guarantee zero clicks/pops
     private var fadeInRemaining: Int = 0
-    private val fadeInTotal: Int = max(1, (sampleRate * 0.003).toInt())
+    private val fadeInTotal: Int = max(1, (sampleRate * 0.004).toInt())
+    private var lastOutL: Float = 0f
+    private var lastOutR: Float = 0f
+    private var snapFromL: Float = 0f
+    private var snapFromR: Float = 0f
+    private var consecutiveUnderrunFrames: Int = 0
 
     // Zero-deadband PI-PLL state
     private var smoothedErrorMs: Double = 0.0
@@ -68,6 +75,11 @@ class RingPcmBuffer(
         syncedStarted = false
         writeEndCaptureMs = 0.0
         fadeInRemaining = 0
+        lastOutL = 0f
+        lastOutR = 0f
+        snapFromL = 0f
+        snapFromR = 0f
+        consecutiveUnderrunFrames = 0
         smoothedErrorMs = 0.0
         integralErrTerm = 0.0
         currentPllRate = 1.0
@@ -129,7 +141,7 @@ class RingPcmBuffer(
                 }
                 if (delta in 2L..MAX_GAP_FILL_CHUNKS) {
                     val missingFrames = ((delta - 1L) * stereoFrames).toInt()
-                    writeSilenceLocked(missingFrames)
+                    writeConcealmentGapLocked(missingFrames)
                 } else if (delta > MAX_GAP_FILL_CHUNKS) {
                     // Host restarted stream or huge network stall — clean re-anchor
                     writeFrameTotal = 0L
@@ -145,7 +157,7 @@ class RingPcmBuffer(
                 if (gapMs > 0.5 && gapMs <= 125.0) {
                     val gapFrames = ((gapMs * sampleRate) / 1000.0).roundToInt()
                     if (gapFrames > 0) {
-                        writeSilenceLocked(gapFrames)
+                        writeConcealmentGapLocked(gapFrames)
                     }
                 } else if (gapMs > 125.0 || gapMs < -500.0) {
                     writeFrameTotal = 0L
@@ -198,12 +210,35 @@ class RingPcmBuffer(
         }
     }
 
-    private fun writeSilenceLocked(frames: Int) {
+    /**
+     * Smoothly decays from the previous stereo sample into silence across a missing-packet slot
+     * so lost Wi-Fi UDP packets never punch hard square zero-notches ("dot-dot" clicks).
+     * If the out-of-order UDP packet arrives late, the backfill path overwrites this slot cleanly.
+     */
+    private fun writeConcealmentGapLocked(frames: Int) {
+        if (frames <= 0) return
+        val prevL: Float
+        val prevR: Float
+        if (writeFrameTotal > 0L) {
+            val prevIdx = (((writeFrameTotal - 1L) and RING_MASK.toLong()).toInt()) * 2
+            prevL = ring[prevIdx].toFloat()
+            prevR = ring[prevIdx + 1].toFloat()
+        } else {
+            prevL = 0f
+            prevR = 0f
+        }
+        val decayFrames = min(frames, 144) // 3 ms smooth release
         var w = writeFrameTotal
         for (i in 0 until frames) {
             val idx = ((w and RING_MASK.toLong()).toInt()) * 2
-            ring[idx] = 0
-            ring[idx + 1] = 0
+            if (i < decayFrames && (prevL != 0f || prevR != 0f)) {
+                val env = 1f - (i + 1).toFloat() / (decayFrames + 1).toFloat()
+                ring[idx] = (prevL * env).roundToInt().coerceIn(-32768, 32767).toShort()
+                ring[idx + 1] = (prevR * env).roundToInt().coerceIn(-32768, 32767).toShort()
+            } else {
+                ring[idx] = 0
+                ring[idx + 1] = 0
+            }
             w++
         }
         writeFrameTotal = w
@@ -236,31 +271,43 @@ class RingPcmBuffer(
         val rawIdealReadPos = writeFrameTotal.toDouble() - (deltaMsFromWriteEnd * sampleRate / 1000.0)
 
         val oldestReadable = max(0.0, (writeFrameTotal - RING_FRAMES + 64).toDouble())
-        // Leave a small 1.5-block safety margin (~7.5ms) at the write head for min-latency clamping
-        val minLatencyPos = max(oldestReadable, (writeFrameTotal - outFrames - 120).toDouble())
 
         if (writeFrameTotal < outFrames + 120L) {
             outBuf.fill(0, 0, outFrames * 2)
             return RenderResult(0f, null, 1.0f, underrunCount, false, false)
         }
 
+        // Keep an adaptive 32ms Wi-Fi jitter cushion behind writeFrameTotal when clamped so
+        // 10ms packet arrivals and 15-30ms Wi-Fi bursts never trigger 200Hz backward grain-replay snaps.
+        val targetHeadroomFrames = (sampleRate * 32L) / 1000L
+        val availableAfterBlock = (writeFrameTotal - outFrames).coerceAtLeast(120L)
+        val effectiveHeadroom = min(targetHeadroomFrames, (availableAfterBlock / 2L).coerceAtLeast(120L))
+        val minLatencyPos = max(oldestReadable, (writeFrameTotal - outFrames - effectiveHeadroom).toDouble())
+
         // If device hardware latency exceeds host syncDelayMs, rawIdealReadPos overshoots newest audio.
-        // Never mute into permanent silence — clamp smoothly to the newest playable audio!
+        // Never mute into permanent silence — clamp smoothly to the newest safely buffered audio!
         val clampedToMin = rawIdealReadPos > minLatencyPos
         val idealReadPos = if (clampedToMin) minLatencyPos else rawIdealReadPos
 
         // Error in ms: positive => we are reading behind ideal (playing LATE) => speed up (>1.0)
         //              negative => we are reading ahead of ideal (playing EARLY) => slow down (<1.0)
         val rawErrorMs = if (syncedStarted) {
-            ((idealReadPos - readPosFrames) * 1000.0) / sampleRate
+            if (clampedToMin && readPosFrames >= minLatencyPos) {
+                // Consuming the 32ms jitter cushion between Wi-Fi bursts: gently slow down to rebuild cushion, never backward-snap.
+                (((minLatencyPos - readPosFrames) * 1000.0) / sampleRate).coerceAtLeast(-6.0)
+            } else {
+                ((idealReadPos - readPosFrames) * 1000.0) / sampleRate
+            }
         } else {
             0.0
         }
 
+        val steadyErrorSnap = !clampedToMin && abs(rawErrorMs) > 45.0
+        val clampedBehindSnap = clampedToMin && (idealReadPos - readPosFrames) > (sampleRate * 0.065)
         val hardSnap = !syncedStarted ||
-            abs(rawErrorMs) > 26.0 ||
-            readPosFrames < oldestReadable ||
-            readPosFrames > (writeFrameTotal - outFrames - 4).toDouble()
+            steadyErrorSnap ||
+            clampedBehindSnap ||
+            readPosFrames < oldestReadable
 
         if (hardSnap) {
             val snapped = idealReadPos.coerceIn(oldestReadable, minLatencyPos)
@@ -269,7 +316,10 @@ class RingPcmBuffer(
             smoothedErrorMs = 0.0
             integralErrTerm = 0.0
             currentPllRate = 1.0
+            snapFromL = lastOutL
+            snapFromR = lastOutR
             fadeInRemaining = fadeInTotal
+            consecutiveUnderrunFrames = 0
             lastErrorMs = if (clampedToMin) {
                 (((rawIdealReadPos - minLatencyPos) * 1000.0) / sampleRate).toFloat()
             } else {
@@ -277,15 +327,15 @@ class RingPcmBuffer(
             }
         } else {
             val dtSec = outFrames.toDouble() / sampleRate.toDouble()
-            smoothedErrorMs = smoothedErrorMs * 0.78 + rawErrorMs * 0.22
+            smoothedErrorMs = smoothedErrorMs * 0.85 + rawErrorMs * 0.15
             lastErrorMs = if (clampedToMin) {
                 (((rawIdealReadPos - readPosFrames) * 1000.0) / sampleRate).toFloat()
             } else {
                 smoothedErrorMs.toFloat()
             }
-            // Zero-deadband PI-PLL eliminates static crystal offset to <0.15ms
+            // Zero-deadband PI-PLL eliminates static crystal offset to <0.15ms without audible pitch warble
             integralErrTerm = (integralErrTerm + smoothedErrorMs * 0.00055 * dtSec).coerceIn(-0.004, 0.004)
-            currentPllRate = (1.0 + smoothedErrorMs * 0.0012 + integralErrTerm).coerceIn(0.985, 1.015)
+            currentPllRate = (1.0 + smoothedErrorMs * 0.0010 + integralErrTerm).coerceIn(0.992, 1.008)
         }
 
         var pos = readPosFrames
@@ -296,11 +346,30 @@ class RingPcmBuffer(
         for (i in 0 until outFrames) {
             val idx1 = floor(pos).toLong()
             if (idx1 + 2L >= writeFrameTotal) {
-                outBuf[i * 2] = 0
-                outBuf[i * 2 + 1] = 0
-                underrunCount++
-                syncedStarted = false
+                if (consecutiveUnderrunFrames == 0) {
+                    underrunCount++
+                }
+                consecutiveUnderrunFrames++
+                lastOutL *= 0.98f
+                lastOutR *= 0.98f
+                val li = softClipInt16(lastOutL * effGain)
+                val ri = softClipInt16(lastOutR * effGain)
+                outBuf[i * 2] = li
+                outBuf[i * 2 + 1] = ri
+                val normL = li / 32768.0
+                val normR = ri / 32768.0
+                sumSq += (normL * normL + normR * normR) * 0.5
+                pos = max(0.0, (writeFrameTotal - 2L).toDouble())
+                if (consecutiveUnderrunFrames >= sampleRate / 8) {
+                    syncedStarted = false
+                }
                 continue
+            }
+            if (consecutiveUnderrunFrames > 0) {
+                snapFromL = lastOutL
+                snapFromR = lastOutR
+                fadeInRemaining = fadeInTotal
+                consecutiveUnderrunFrames = 0
             }
             val t = (pos - idx1).toFloat()
             val idx0 = max(0L, idx1 - 1L)
@@ -314,18 +383,18 @@ class RingPcmBuffer(
 
             if (fadeInRemaining > 0) {
                 val env = (fadeInTotal - fadeInRemaining + 1).toFloat() / fadeInTotal.toFloat()
-                l *= env
-                r *= env
+                l = snapFromL * (1f - env) + l * env
+                r = snapFromR * (1f - env) + r * env
                 fadeInRemaining--
             }
 
-            l *= effGain
-            r *= effGain
+            lastOutL = l
+            lastOutR = r
 
-            val li = l.toInt().coerceIn(-32768, 32767)
-            val ri = r.toInt().coerceIn(-32768, 32767)
-            outBuf[i * 2] = li.toShort()
-            outBuf[i * 2 + 1] = ri.toShort()
+            val li = softClipInt16(l * effGain)
+            val ri = softClipInt16(r * effGain)
+            outBuf[i * 2] = li
+            outBuf[i * 2 + 1] = ri
 
             val normL = li / 32768.0
             val normR = ri / 32768.0
@@ -356,5 +425,20 @@ class RingPcmBuffer(
         val c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3
         val c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2)
         return ((c3 * t + c2) * t + c1) * t + y1
+    }
+
+    /**
+     * Soft-knee limiter above ±30,000 prevents Hermite cubic inter-sample overshoot
+     * from harshly flat-topping 0 dBFS mastered tracks.
+     */
+    private fun softClipInt16(v: Float): Short {
+        val absV = abs(v)
+        val shaped = if (absV <= 30_000f) {
+            v
+        } else {
+            val excess = (absV - 30_000f) / 2_767f
+            sign(v) * (30_000f + 2_767f * tanh(excess.toDouble()).toFloat())
+        }
+        return shaped.roundToInt().coerceIn(-32768, 32767).toShort()
     }
 }
