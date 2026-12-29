@@ -178,4 +178,20 @@ mod tests {
         let pkt = build_sub_packet(84, 48_000, 12_345_678, &vec![0u8; 960]);
         assert_eq!(pkt.len(), 976, "5ms UDP packet + 16B header must stay well under 1472B MTU");
     }
+
+    #[tokio::test]
+    async fn ephemeral_udp_fallback_binds_when_primary_port_busy() {
+        // Hold primary UDP port if currently free so bind_udp_audio_socket exercises ephemeral fallback
+        let _blocker = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], UDP_AUDIO_PORT))).await.ok();
+        let state = AppState::new(8080);
+        let sock = bind_udp_audio_socket(&state)
+            .await
+            .expect("fallback ephemeral UDP port should bind");
+        let bound_port = state.udp_audio_port().expect("AppState records bound UDP port");
+        assert_eq!(bound_port, sock.local_addr().unwrap().port());
+        assert!(bound_port > 0);
+        if _blocker.is_some() {
+            assert_ne!(bound_port, UDP_AUDIO_PORT);
+        }
+    }
 }

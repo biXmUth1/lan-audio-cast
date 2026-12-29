@@ -918,4 +918,33 @@ mod tests {
         assert!((tel.hw_latency_ms - 176.4).abs() < 0.01);
         assert!(handle_client_telemetry_text(r#"{"type":"sync_ping","t1":1.0}"#).is_none());
     }
+
+    #[tokio::test]
+    async fn admin_qr_validates_host_and_rejects_malformed_input() {
+        let state = AppState::new(8080);
+        let token = state.desktop_token.clone();
+        let app = build_router(state);
+
+        let mut valid_req = HttpRequest::builder()
+            .uri("/api/admin/qr?ip=192.168.1.42")
+            .header("x-desktop-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        valid_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54325))));
+        let ok_resp = app.clone().oneshot(valid_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let mut invalid_req = HttpRequest::builder()
+            .uri("/api/admin/qr?ip=bad%20host%2Fevil")
+            .header("x-desktop-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        invalid_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54326))));
+        let bad_resp = app.oneshot(invalid_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

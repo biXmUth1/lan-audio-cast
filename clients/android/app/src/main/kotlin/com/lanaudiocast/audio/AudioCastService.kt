@@ -216,6 +216,11 @@ class AudioCastService : Service() {
         private const val NOTIFICATION_ID = 4829
         private const val WAKE_LOCK_LEASE_MS = 4 * 60 * 60 * 1000L
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 60 * 60 * 1000L
+
+        internal fun computeReconnectDelayMs(attempt: Int): Long {
+            val safeAttempt = attempt.coerceIn(0, 12)
+            return min(5_000L, (1_000.0 * 1.6.pow(safeAttempt.toDouble())).toLong())
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -747,7 +752,7 @@ class AudioCastService : Service() {
             return
         }
 
-        val delayMs = min(5_000L, (1_000.0 * 1.6.pow(reconnectAttempt.toDouble())).toLong())
+        val delayMs = computeReconnectDelayMs(reconnectAttempt)
         reconnectAttempt = min(reconnectAttempt + 1, 6)
 
         AudioCastController.updateState {

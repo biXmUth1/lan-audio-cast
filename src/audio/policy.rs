@@ -312,3 +312,26 @@ impl Drop for DefaultEndpointGuard {
         self.restore_inner();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_marker_persists_reads_and_clears_cleanly() {
+        let dir = std::env::temp_dir().join(format!("lac-policy-test-{}", uuid::Uuid::new_v4()));
+        let marker = dir.join("restore_endpoint.txt");
+
+        assert!(read_restore_marker(&marker).is_none());
+        persist_restore_marker(&marker, "{phys-speaker-id}", "{virtual-sink-id}")
+            .expect("persist marker");
+
+        let parsed = read_restore_marker(&marker).expect("read marker");
+        assert_eq!(parsed.0, "{phys-speaker-id}");
+        assert_eq!(parsed.1.as_deref(), Some("{virtual-sink-id}"));
+
+        clear_restore_marker(&marker);
+        assert!(read_restore_marker(&marker).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

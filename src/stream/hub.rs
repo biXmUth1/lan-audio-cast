@@ -1026,4 +1026,27 @@ mod tests {
         state.clear_mp3_kick(ip);
         assert!(!state.is_mp3_kicked(ip));
     }
+
+    #[tokio::test]
+    async fn udp_peer_refresh_rejects_mismatched_ip_and_accepts_owner_ip() {
+        let state = AppState::new(8080);
+        let owner_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let spoof_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        let (id, _kick) =
+            state.register_client(owner_ip, Some("LanAudioCast-Android/1.0"), ClientMode::LowLatencyWs);
+        let token = state.client_udp_token(id).expect("ws client gets udp token");
+
+        assert!(
+            !state.refresh_udp_peer(token, SocketAddr::new(spoof_ip, 55_555)),
+            "UDP heartbeat from mismatched LAN IP must be rejected"
+        );
+        assert!(!state.is_client_using_udp(id));
+
+        assert!(
+            state.refresh_udp_peer(token, SocketAddr::new(owner_ip, 55_555)),
+            "UDP heartbeat from registered WS IP should activate UDP fast-path"
+        );
+        assert!(state.is_client_using_udp(id));
+        assert_eq!(state.active_udp_peers(), vec![SocketAddr::new(owner_ip, 55_555)]);
+    }
 }

@@ -623,12 +623,14 @@ fn drain_wasapi_packets(
     Ok(())
 }
 
-/// Stateful streaming resampler preserving fractional phase and inter-packet boundary samples
-/// so non-48kHz WASAPI fallback devices (e.g. 44.1 / 88.2 / 96 kHz) never drift or click.
+/// Stateful streaming resampler with exact rational phase tracking (`phase_int + phase_num / dst_rate`)
+/// preserving inter-packet boundary samples so non-48kHz WASAPI fallback devices (e.g. 44.1 / 88.2 / 96 kHz)
+/// have zero long-term floating-point drift and zero packet-boundary clicks.
 pub struct StreamResampler {
     src_rate: u32,
     dst_rate: u32,
-    phase: f64,
+    phase_int: i64,
+    phase_num: u64,
     prev_frame: Option<[f32; 2]>,
     scratch: Vec<[f32; 2]>,
 }
@@ -638,14 +640,16 @@ impl StreamResampler {
         Self {
             src_rate: dst_rate,
             dst_rate: dst_rate.max(1),
-            phase: 0.0,
+            phase_int: 0,
+            phase_num: 0,
             prev_frame: None,
             scratch: Vec::with_capacity(1024),
         }
     }
 
     pub fn reset(&mut self) {
-        self.phase = 0.0;
+        self.phase_int = 0;
+        self.phase_num = 0;
         self.prev_frame = None;
         self.scratch.clear();
     }
@@ -658,6 +662,15 @@ impl StreamResampler {
         }
     }
 
+    #[inline]
+    fn advance_phase(&mut self) {
+        self.phase_num += self.src_rate as u64;
+        let dst = self.dst_rate as u64;
+        let carry = self.phase_num / dst;
+        self.phase_num %= dst;
+        self.phase_int += carry as i64;
+    }
+
     pub fn process_silence(&mut self, in_frames: usize, src_rate: u32, out: &mut Vec<i16>) {
         if in_frames == 0 {
             return;
@@ -666,7 +679,8 @@ impl StreamResampler {
         if self.src_rate == self.dst_rate {
             out.resize(out.len() + in_frames * 2, 0);
             self.prev_frame = Some([0.0, 0.0]);
-            self.phase = 0.0;
+            self.phase_int = 0;
+            self.phase_num = 0;
             return;
         }
         self.scratch.clear();
@@ -692,7 +706,8 @@ impl StreamResampler {
             let last_l = input[(in_frames - 1) * 2] as f32;
             let last_r = input[(in_frames - 1) * 2 + 1] as f32;
             self.prev_frame = Some([last_l, last_r]);
-            self.phase = 0.0;
+            self.phase_int = 0;
+            self.phase_num = 0;
             return;
         }
         self.scratch.clear();
@@ -710,7 +725,8 @@ impl StreamResampler {
                 out.push(r as i16);
             }
             self.prev_frame = self.scratch.last().copied();
-            self.phase = 0.0;
+            self.phase_int = 0;
+            self.phase_num = 0;
             return;
         }
         self.resample_scratch(out);
@@ -748,7 +764,8 @@ impl StreamResampler {
                 out.push(r.round().clamp(-32768.0, 32767.0) as i16);
             }
             self.prev_frame = self.scratch.last().copied();
-            self.phase = 0.0;
+            self.phase_int = 0;
+            self.phase_num = 0;
             return;
         }
         self.resample_scratch(out);
@@ -759,26 +776,26 @@ impl StreamResampler {
         if in_frames == 0 {
             return;
         }
-        let step = self.src_rate as f64 / self.dst_rate as f64;
-        if self.prev_frame.is_none() && self.phase < 0.0 {
-            self.phase = 0.0;
+        if self.prev_frame.is_none() && self.phase_int < 0 {
+            self.phase_int = 0;
+            self.phase_num = 0;
         }
-        let est_out = (((in_frames as f64) / step).ceil() as usize + 2) * 2;
+        let est_out = ((in_frames as u64 * self.dst_rate as u64) / self.src_rate.max(1) as u64
+            + 2) as usize
+            * 2;
         out.reserve(est_out);
 
-        let max_pos = (in_frames - 1) as f64;
-        while self.phase <= max_pos {
-            let (p0, p1, frac) = if self.phase < 0.0 {
+        let max_idx = (in_frames - 1) as i64;
+        let inv_dst = 1.0f32 / self.dst_rate as f32;
+        while self.phase_int < max_idx || (self.phase_int == max_idx && self.phase_num == 0) {
+            let frac = self.phase_num as f32 * inv_dst;
+            let (p0, p1) = if self.phase_int < 0 {
                 let prev = self.prev_frame.unwrap_or(self.scratch[0]);
-                (prev, self.scratch[0], (self.phase + 1.0) as f32)
+                (prev, self.scratch[0])
             } else {
-                let idx0 = self.phase.floor() as usize;
+                let idx0 = self.phase_int as usize;
                 let idx1 = (idx0 + 1).min(in_frames - 1);
-                (
-                    self.scratch[idx0],
-                    self.scratch[idx1],
-                    (self.phase - idx0 as f64) as f32,
-                )
+                (self.scratch[idx0], self.scratch[idx1])
             };
 
             let l = (p0[0] + (p1[0] - p0[0]) * frac)
@@ -789,11 +806,11 @@ impl StreamResampler {
                 .clamp(-32768.0, 32767.0) as i16;
             out.push(l);
             out.push(r);
-            self.phase += step;
+            self.advance_phase();
         }
 
         self.prev_frame = self.scratch.last().copied();
-        self.phase -= in_frames as f64;
+        self.phase_int -= in_frames as i64;
     }
 
     /// Flushes any held sub-sample tail at end-of-stream using the last input frame.
@@ -805,13 +822,12 @@ impl StreamResampler {
         let Some(prev) = self.prev_frame else {
             return;
         };
-        let step = self.src_rate as f64 / self.dst_rate as f64;
         let l = prev[0].round().clamp(-32768.0, 32767.0) as i16;
         let r = prev[1].round().clamp(-32768.0, 32767.0) as i16;
-        while self.phase < -1e-9 {
+        while self.phase_int < 0 {
             out.push(l);
             out.push(r);
-            self.phase += step;
+            self.advance_phase();
         }
     }
 }
@@ -914,5 +930,52 @@ mod tests {
         assert_eq!(out.len(), 960);
         assert!((out[0] - 16384).abs() <= 2);
         assert_eq!(out[0], out[1]);
+    }
+
+    #[test]
+    fn stateful_resampler_matches_contiguous_44100_to_48000_across_small_packets() {
+        let total_in_frames = 44_100usize;
+        let mut full_stereo = Vec::with_capacity(total_in_frames * 2);
+        for i in 0..total_in_frames {
+            let t = i as f32 / 44_100.0;
+            let l = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.6;
+            let r = (2.0 * std::f32::consts::PI * 660.0 * t).sin() * 0.6;
+            full_stereo.push(l);
+            full_stereo.push(r);
+        }
+
+        let mut single_shot = StreamResampler::new(TARGET_SAMPLE_RATE);
+        let mut expected = Vec::new();
+        single_shot.process_f32(&full_stereo, 2, 44_100, &mut expected);
+        single_shot.flush(&mut expected);
+
+        // Stream the exact same 1-second audio in realistic irregular 132-frame (~3ms) WASAPI packets
+        let mut streaming = StreamResampler::new(TARGET_SAMPLE_RATE);
+        let mut streamed = Vec::new();
+        for chunk in full_stereo.chunks(132 * 2) {
+            streaming.process_f32(chunk, 2, 44_100, &mut streamed);
+        }
+        streaming.flush(&mut streamed);
+
+        assert_eq!(
+            streamed.len(),
+            expected.len(),
+            "streaming 132-frame chunks must not lose fractional frames"
+        );
+        let out_frames = streamed.len() / 2;
+        assert!(
+            (out_frames as i64 - 48_000).abs() <= 1,
+            "expected ~48000 output frames, got {out_frames}"
+        );
+        let max_diff = streamed
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "streaming resampler diverged from contiguous reference by {max_diff} LSB"
+        );
     }
 }
