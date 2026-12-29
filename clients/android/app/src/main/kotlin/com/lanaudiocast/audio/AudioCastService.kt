@@ -429,7 +429,7 @@ class AudioCastService : Service() {
                         "Min-latency mode (raise PC Sync Buffer for 0ms lock)"
                     phase == PlaybackPhase.LIVE -> "Locked to ${host.hostName}"
                     phase == PlaybackPhase.BUFFERING -> "Filling sync buffer…"
-                    phase == PlaybackPhase.LOCKING_CLOCK -> "Locking clock (${st.telemetry.lockSamples.coerceAtMost(8)}/8)…"
+                    phase == PlaybackPhase.LOCKING_CLOCK -> "Locking clock (${st.telemetry.lockSamples.coerceAtMost(12)}/12)…"
                     else -> st.statusMessage
                 }
                 st.copy(

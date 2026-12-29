@@ -54,6 +54,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanaudiocast.model.HostEndpoint
@@ -122,10 +123,13 @@ fun DiscoverScreen(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (!searchExpanded) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Box(
                         modifier = Modifier
                             .size(10.dp)
@@ -136,9 +140,11 @@ fun DiscoverScreen(
                     Text(
                         text = "LAN Audio Cast",
                         color = ObsidianColors.Ink,
-                        fontSize = 20.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.3).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -150,13 +156,14 @@ fun DiscoverScreen(
                         .background(ObsidianColors.SignalGlow)
                         .border(1.dp, ObsidianColors.Signal, CircleShape)
                         .clickable(onClick = onOpenUpdates)
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
                 ) {
                     Text(
                         text = "Update ${updateState.release.tagName}",
                         color = ObsidianColors.Signal,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                     )
                 }
             }

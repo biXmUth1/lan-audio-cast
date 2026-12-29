@@ -108,7 +108,7 @@ struct LiquidSyncHeroControl: View {
         switch phase {
         case .live: return 1.0
         case .buffering: return 0.88
-        case .lockingClock: return CGFloat(min(max(lockSamples, 1), 8)) / 8.0 * 0.82
+        case .lockingClock: return CGFloat(min(max(lockSamples, 1), 12)) / 12.0 * 0.82
         case .connecting, .reconnecting: return 0.25
         default: return 0.0
         }
@@ -175,7 +175,7 @@ struct LiquidSyncHeroControl: View {
                         Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold)).foregroundColor(ObsidianColors.signal)
                         Text("Stop").font(.system(size: 15, weight: .bold))
                     case .lockingClock:
-                        Text("Lock \(min(lockSamples, 8))/8").font(.system(size: 14, weight: .semibold)).foregroundColor(ObsidianColors.tungsten)
+                        Text("Lock \(min(lockSamples, 12))/12").font(.system(size: 14, weight: .semibold)).foregroundColor(ObsidianColors.tungsten)
                     case .buffering:
                         Text("Buffering").font(.system(size: 14, weight: .semibold)).foregroundColor(ObsidianColors.tungsten)
                     case .reconnecting:

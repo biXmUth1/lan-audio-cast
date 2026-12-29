@@ -2,9 +2,9 @@ package com.lanaudiocast.ui.screens
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -599,7 +599,7 @@ private fun HardwareInspectorSheet(
                         .border(1.dp, ObsidianColors.Signal, RoundedCornerShape(12.dp))
                         .clickable {
                             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = Uri.parse("package:${context.packageName}")
+                                data = "package:${context.packageName}".toUri()
                             }
                             runCatching { batteryLauncher.launch(intent) }
                                 .onFailure { runCatching { context.startActivity(intent) } }
@@ -685,8 +685,8 @@ private fun HardwareInspectorSheet(
 private fun MetricCell(
     label: String,
     value: String,
-    highlight: Boolean = false,
     modifier: Modifier = Modifier,
+    highlight: Boolean = false,
 ) {
     Column(modifier = modifier) {
         Text(text = label, color = ObsidianColors.InkMuted, fontSize = 11.sp)
