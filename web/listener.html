@@ -337,6 +337,98 @@
     }
     .native-tip strong { color: var(--ink-secondary); font-weight: 600; }
     .hidden { display: none !important; }
+
+    /* Pairing PIN Modal */
+    .pin-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(4, 5, 7, 0.78);
+      backdrop-filter: blur(6px);
+      display: grid;
+      place-items: center;
+      padding: 18px;
+    }
+    .pin-modal {
+      width: 100%;
+      max-width: 360px;
+      background: var(--plate);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+    }
+    .pin-modal h2 {
+      margin: 0 0 6px;
+      font-size: 1.02rem;
+      font-weight: 700;
+    }
+    .pin-modal p {
+      margin: 0 0 14px;
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+    .pin-input {
+      width: 100%;
+      background: var(--well);
+      border: 1.5px solid var(--hairline-strong);
+      border-radius: 12px;
+      padding: 12px 14px;
+      color: var(--ink);
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: 0.28em;
+      text-align: center;
+      outline: none;
+    }
+    .pin-input:focus { border-color: var(--signal); }
+    .pin-error {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--signal-dim);
+      border: 1px solid var(--signal);
+      color: var(--ink);
+      font-size: 0.76rem;
+      line-height: 1.4;
+    }
+    .pin-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .pin-submit {
+      flex: 1;
+      height: 42px;
+      border-radius: 999px;
+      border: 1px solid var(--signal);
+      background: var(--signal);
+      color: var(--chassis);
+      font-weight: 700;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    .pin-submit:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pin-cancel {
+      height: 42px;
+      padding: 0 16px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--control);
+      color: var(--ink-secondary);
+      font-weight: 600;
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+    .pin-disclaimer {
+      margin-top: 12px;
+      font-size: 0.7rem;
+      color: var(--ink-muted);
+      text-align: center;
+      line-height: 1.4;
+    }
   </style>
 </head>
 <body>
@@ -429,7 +521,21 @@
     </div>
   </main>
 
-  <audio id="pocketAudio" playsinline preload="none"></audio>
+  <div id="pinModalBackdrop" class="pin-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+    <form id="pinForm" class="pin-modal">
+      <h2 id="pinModalTitle">Enter pairing PIN</h2>
+      <p>Enter the 6-digit PIN shown in LAN Audio Cast on your desktop to pair this browser.</p>
+      <input id="pinInput" class="pin-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" />
+      <div id="pinError" class="pin-error hidden"></div>
+      <div class="pin-actions">
+        <button id="pinCancelBtn" class="pin-cancel" type="button">Cancel</button>
+        <button id="pinSubmitBtn" class="pin-submit" type="submit">Pair &amp; Listen</button>
+      </div>
+      <div class="pin-disclaimer">Access control only — LAN audio traffic is not encrypted.</div>
+    </form>
+  </div>
+
+  <audio id="pocketAudio" crossorigin="use-credentials" playsinline preload="none"></audio>
   <audio id="keepaliveAudio" playsinline loop preload="auto"></audio>
 
   <script>
@@ -463,6 +569,33 @@
       const modeHint = document.getElementById("modeHint");
       const orbCanvas = document.getElementById("orbCanvas");
       const orbCtx = orbCanvas.getContext("2d");
+      const pinModalBackdrop = document.getElementById("pinModalBackdrop");
+      const pinForm = document.getElementById("pinForm");
+      const pinInput = document.getElementById("pinInput");
+      const pinError = document.getElementById("pinError");
+      const pinCancelBtn = document.getElementById("pinCancelBtn");
+      const pinSubmitBtn = document.getElementById("pinSubmitBtn");
+
+      // Persistent non-secret device identifier (auth token lives strictly in HttpOnly cookie).
+      let deviceId = localStorage.getItem("lac_device_id");
+      if (!deviceId) {
+        deviceId = (typeof crypto !== "undefined" && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `web-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+        localStorage.setItem("lac_device_id", deviceId);
+      }
+
+      // Extract QR #pin=XXXXXX fragment once and immediately strip it from the URL bar.
+      let pendingQrPin = null;
+      (function extractQrPinFromHash() {
+        const m = /^#pin=(\d{6})$/.exec(window.location.hash || "");
+        if (m) {
+          pendingQrPin = m[1];
+          try {
+            history.replaceState(null, "", window.location.pathname + window.location.search);
+          } catch (_) {}
+        }
+      })();
 
       // Tactile Fader binding (Velocity Tilt)
       function bindFader(inputEl, fillEl, thumbEl, centerZero = false) {
@@ -733,10 +866,95 @@
         }
       }
 
+      function showPinModal(errMsg = "") {
+        if (errMsg) {
+          pinError.textContent = errMsg;
+          pinError.classList.remove("hidden");
+        } else {
+          pinError.textContent = "";
+          pinError.classList.add("hidden");
+        }
+        pinModalBackdrop.classList.remove("hidden");
+        setTimeout(() => pinInput.focus(), 40);
+      }
+
+      function hidePinModal() {
+        pinModalBackdrop.classList.add("hidden");
+        pinError.classList.add("hidden");
+      }
+
+      async function submitPairingPin(pin) {
+        const cleanPin = String(pin || "").replace(/\D/g, "").slice(0, 6);
+        if (cleanPin.length !== 6) {
+          showPinModal("Please enter all 6 digits from the desktop app.");
+          return false;
+        }
+        pinSubmitBtn.disabled = true;
+        try {
+          const res = await fetch("/api/pair", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Device-Id": deviceId,
+            },
+            body: JSON.stringify({
+              pin: cleanPin,
+              device_id: deviceId,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            hidePinModal();
+            pinInput.value = "";
+            return true;
+          }
+          if (res.status === 403 && data.code === "blocked") {
+            hidePinModal();
+            wantsPlay = false;
+            stopTransports();
+            setBadge("err", "Blocked", data.error || "Blocked by host — allow this device on the desktop app");
+            return false;
+          }
+          showPinModal(data.error || "Incorrect pairing PIN.");
+          return false;
+        } catch (_) {
+          showPinModal("Could not reach desktop host to verify PIN.");
+          return false;
+        } finally {
+          pinSubmitBtn.disabled = false;
+        }
+      }
+
+      pinCancelBtn.addEventListener("click", () => {
+        hidePinModal();
+        wantsPlay = false;
+        stopTransports();
+        setBadge("", "Standby", "Pairing cancelled — tap Listen when ready");
+      });
+
+      pinForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const ok = await submitPairingPin(pinInput.value);
+        if (ok) {
+          wantsPlay = true;
+          reconnectAttempt = 0;
+          if (mode === "sync") {
+            ensureAudioContext();
+            keepaliveAudio.play().catch(() => {});
+          }
+          startActiveTransport();
+        }
+      });
+
       async function checkHostStatus(checkKick = false) {
         try {
           const url = checkKick ? "/api/status?check_kick=1" : "/api/status";
-          const res = await fetch(url, { cache: "no-store" });
+          const res = await fetch(url, {
+            cache: "no-store",
+            credentials: "same-origin",
+            headers: { "X-Device-Id": deviceId },
+          });
           if (!res.ok) return null;
           const data = await res.json();
           mp3Available = !!data.mp3_available;
@@ -758,11 +976,25 @@
         if (!wantsPlay) return;
 
         if (!status) { scheduleReconnect("Cannot reach laptop"); return; }
-        if (status.kicked) {
+        if (status.blocked || status.kicked) {
           wantsPlay = false;
           stopTransports();
-          setBadge("", "Disconnected", "Disconnected by host — tap Listen to reconnect");
+          setBadge("err", "Blocked", "Blocked by host — allow this device on the desktop app to reconnect");
           return;
+        }
+        if (status.pin_required && !status.paired) {
+          if (pendingQrPin) {
+            const qrPin = pendingQrPin;
+            pendingQrPin = null;
+            setBadge("wait", "Pairing", "Verifying QR pairing PIN…");
+            const ok = await submitPairingPin(qrPin);
+            if (!ok) return;
+          } else {
+            stopTransports();
+            setBadge("wait", "PIN required", "Enter the 6-digit PIN from the desktop app");
+            showPinModal("");
+            return;
+          }
         }
         if (!status.live) { scheduleReconnect("Host is paused"); return; }
 
@@ -978,7 +1210,12 @@
               } else if (msg.type === "kicked") {
                 wantsPlay = false;
                 stopTransports();
-                setBadge("", "Disconnected", `${msg.reason || "Disconnected by host"} — tap Listen to reconnect`);
+                setBadge("err", "Blocked", msg.reason || "Blocked by host — allow this device on the desktop app");
+              } else if (msg.type === "pairing_reset") {
+                wantsPlay = false;
+                stopTransports();
+                setBadge("wait", "PIN required", msg.reason || "Host forgot paired devices — enter the new PIN");
+                showPinModal(msg.reason || "Enter the new 6-digit pairing PIN.");
               }
             } catch (_) {}
             return;
@@ -1096,7 +1333,14 @@
           if (ev && (ev.code === 4000 || ev.reason === "kicked_by_host")) {
             wantsPlay = false;
             stopTransports();
-            setBadge("", "Disconnected", "Disconnected by host — tap Listen to reconnect");
+            setBadge("err", "Blocked", "Blocked by host — allow this device on the desktop app to reconnect");
+            return;
+          }
+          if (ev && (ev.code === 4001 || ev.reason === "pairing_reset")) {
+            wantsPlay = false;
+            stopTransports();
+            setBadge("wait", "PIN required", "Host forgot paired devices — enter the new PIN");
+            showPinModal("Enter the new 6-digit pairing PIN.");
             return;
           }
           if (wantsPlay) scheduleReconnect("Connection closed");
@@ -1241,9 +1485,23 @@
         syncModePill();
         requestAnimationFrame(drawOrb);
       });
-      checkHostStatus().then((st) => {
-        if (st && st.live) setBadge("live", "Host live", "Laptop is broadcasting — tap Listen to sync");
-        else if (st) setBadge("wait", "Host idle", "Waiting for laptop to start broadcasting");
+      checkHostStatus().then(async (st) => {
+        if (!st) return;
+        if (st.blocked) {
+          setBadge("err", "Blocked", "Blocked by host — allow this device on the desktop app");
+          return;
+        }
+        if (st.pin_required && !st.paired && pendingQrPin) {
+          const qrPin = pendingQrPin;
+          pendingQrPin = null;
+          const ok = await submitPairingPin(qrPin);
+          if (ok) {
+            setBadge("live", "Paired", st.live ? "Paired via QR — tap Listen to sync" : "Paired via QR — waiting for host");
+            return;
+          }
+        }
+        if (st.live) setBadge("live", "Host live", "Laptop is broadcasting — tap Listen to sync");
+        else setBadge("wait", "Host idle", "Waiting for laptop to start broadcasting");
       });
     })();
   </script>

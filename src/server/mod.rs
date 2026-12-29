@@ -170,6 +170,7 @@ struct PublicStatusResponse {
     protocol_version: u32,
     host_id: String,
     pin_required: bool,
+    paired: bool,
     blocked: bool,
     live: bool,
     sample_rate: u32,
@@ -190,12 +191,49 @@ async fn public_status(
 ) -> Json<PublicStatusResponse> {
     let snap = state.status_snapshot();
     let header_dev = extract_device_id_header(&headers);
-    let blocked = state.pairing.is_blocked(addr.ip(), header_dev.as_deref());
+    let mut blocked = state.pairing.is_blocked(addr.ip(), header_dev.as_deref());
+    let pin_required = state.pairing.pin_required();
+    let paired = if blocked {
+        false
+    } else if !pin_required {
+        true
+    } else if let Some(tok) = extract_header_token(&headers) {
+        match state
+            .pairing
+            .validate_token(&tok, addr.ip(), header_dev.as_deref())
+        {
+            TokenCheck::Valid { .. } => true,
+            TokenCheck::Blocked => {
+                blocked = true;
+                false
+            }
+            TokenCheck::InvalidOrRevoked => false,
+        }
+    } else if let Some(cookie_tok) = extract_session_cookie(&headers) {
+        if verify_pair_request_origin(&headers) {
+            match state
+                .pairing
+                .validate_token(&cookie_tok, addr.ip(), header_dev.as_deref())
+            {
+                TokenCheck::Valid { .. } => true,
+                TokenCheck::Blocked => {
+                    blocked = true;
+                    false
+                }
+                TokenCheck::InvalidOrRevoked => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     Json(PublicStatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         protocol_version: PROTOCOL_VERSION,
         host_id: state.pairing.host_id(),
-        pin_required: state.pairing.pin_required(),
+        pin_required,
+        paired,
         blocked,
         live: snap.live,
         sample_rate: snap.sample_rate,

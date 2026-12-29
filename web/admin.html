@@ -828,6 +828,75 @@
       overflow-x: auto;
       white-space: nowrap;
     }
+    .pin-card {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 12px;
+      background: var(--well);
+      border: 1px solid var(--hairline-strong);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .pin-card.active { border-color: rgba(245, 99, 34, 0.55); }
+    .pin-code {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 1.38rem;
+      font-weight: 750;
+      letter-spacing: 0.16em;
+      color: var(--signal);
+      font-variant-numeric: tabular-nums;
+    }
+    .pin-code.off { color: var(--ink-muted); font-size: 0.92rem; letter-spacing: 0.02em; }
+    .pin-pill-mini {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      font-family: ui-monospace, Consolas, monospace;
+      background: var(--signal-dim);
+      border: 1px solid rgba(245, 99, 34, 0.45);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .blocked-section {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--hairline);
+    }
+    .blocked-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.74rem;
+      font-weight: 650;
+      color: var(--tungsten);
+      margin-bottom: 8px;
+    }
+    .blocked-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--well);
+      border: 1px solid rgba(232, 166, 49, 0.32);
+      margin-bottom: 6px;
+    }
+    .blocked-card:last-child { margin-bottom: 0; }
+    .blocked-name { font-size: 0.78rem; font-weight: 600; color: var(--ink); }
+    .blocked-meta { font-size: 0.69rem; color: var(--ink-muted); font-family: ui-monospace, Consolas, monospace; }
+    .access-note {
+      margin-top: 8px;
+      font-size: 0.7rem;
+      line-height: 1.4;
+      color: var(--ink-muted);
+    }
     pre {
       background: var(--well);
       border: 1px solid var(--hairline);
@@ -1020,7 +1089,10 @@
         <!-- Connected Monitors -->
         <section class="plate">
           <div class="plate-head">
-            <div class="plate-title">Connected monitors</div>
+            <div class="plate-title">
+              Connected monitors
+              <button id="monitorPinPill" class="pin-pill-mini hidden" type="button" title="Open Pair phones &amp; PIN settings">PIN ------</button>
+            </div>
             <div class="monitor-badge">
               <span id="liquidDrop" class="liquid-drop"></span>
               <span id="clientCountText">0 active</span>
@@ -1030,6 +1102,14 @@
           <div id="phoneGrid" class="phone-list">
             <div class="skeleton-block"></div>
             <div class="skeleton-block"></div>
+          </div>
+
+          <div id="blockedRailSection" class="blocked-section hidden">
+            <div class="blocked-head">
+              <span>Blocked devices</span>
+              <span id="blockedRailCount">0</span>
+            </div>
+            <div id="blockedRailList"></div>
           </div>
         </section>
       </div>
@@ -1064,19 +1144,66 @@
       <span class="pop-title">Pair phones</span>
       <span class="plate-sub">UDP auto-discovery active</span>
     </div>
-    <div class="qr-wrap">
+
+    <div id="pinCard" class="pin-card active">
+      <div>
+        <div style="font-size:0.68rem;color:var(--ink-muted);font-weight:600;text-transform:uppercase;letter-spacing:0.06em;">Pairing PIN</div>
+        <div id="pairingPinDisplay" class="pin-code">------</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button id="copyPinBtn" class="keycap" type="button">Copy</button>
+        <button id="regenPinBtn" class="keycap" type="button">New PIN</button>
+      </div>
+    </div>
+
+    <div class="qr-wrap" style="margin-top:11px;">
       <div id="qrBox" class="qr-frame"></div>
       <div class="url-row">
         <div id="listenerUrl" class="url-box">http://...</div>
         <button id="copyUrlBtn" class="keycap" type="button">Copy</button>
       </div>
     </div>
+
+    <div class="setting-row" style="margin-top:12px;">
+      <div>
+        <strong>Require pairing PIN</strong>
+        <small id="pinToggleDesc">New phones must enter the PIN or scan the QR code once.</small>
+      </div>
+      <label class="squash-switch">
+        <input id="pinRequiredToggle" type="checkbox" checked />
+        <span class="squash-track"></span>
+        <span class="squash-thumb"></span>
+      </label>
+    </div>
+
+    <div class="setting-row" style="margin-top:8px;">
+      <div>
+        <strong id="pairedCountTitle">0 remembered devices</strong>
+        <small>Survives restarts &amp; IP changes. Forgetting disconnects active listeners and rotates the PIN.</small>
+      </div>
+      <button id="forgetAllBtn" class="hold-btn" type="button" title="Hold to revoke all paired devices">
+        <div class="hold-fill"></div>
+        <span>Forget all</span>
+      </button>
+    </div>
+
+    <div id="blockedPopSection" class="blocked-section hidden">
+      <div class="blocked-head">
+        <span>Blocked devices (kicked)</span>
+        <span id="blockedPopCount">0</span>
+      </div>
+      <div id="blockedPopList"></div>
+    </div>
+
     <div class="field">
       <label for="ipSelect">Router network adapter</label>
       <select id="ipSelect"></select>
     </div>
     <div class="status-note">
-      Open the native Android or iOS app on the same Wi-Fi to connect with one tap (zero QR needed), or scan this code for instant pairing or browser fallback.
+      Open the native Android or iOS app on the same Wi-Fi to connect, or scan this QR code to pair automatically.
+    </div>
+    <div id="accessControlNotice" class="access-note">
+      Access control only — LAN audio traffic stays unencrypted for low-latency Wi-Fi sync.
     </div>
   </div>
 
@@ -1226,6 +1353,24 @@
       const clientCountText = document.getElementById("clientCountText");
       const liquidDrop = document.getElementById("liquidDrop");
       const popoverBackdrop = document.getElementById("popoverBackdrop");
+      const btnPopPair = document.getElementById("btnPopPair");
+
+      const monitorPinPill = document.getElementById("monitorPinPill");
+      const pinCard = document.getElementById("pinCard");
+      const pairingPinDisplay = document.getElementById("pairingPinDisplay");
+      const copyPinBtn = document.getElementById("copyPinBtn");
+      const regenPinBtn = document.getElementById("regenPinBtn");
+      const pinRequiredToggle = document.getElementById("pinRequiredToggle");
+      const pinToggleDesc = document.getElementById("pinToggleDesc");
+      const pairedCountTitle = document.getElementById("pairedCountTitle");
+      const forgetAllBtn = document.getElementById("forgetAllBtn");
+      const blockedRailSection = document.getElementById("blockedRailSection");
+      const blockedRailCount = document.getElementById("blockedRailCount");
+      const blockedRailList = document.getElementById("blockedRailList");
+      const blockedPopSection = document.getElementById("blockedPopSection");
+      const blockedPopCount = document.getElementById("blockedPopCount");
+      const blockedPopList = document.getElementById("blockedPopList");
+      const accessControlNotice = document.getElementById("accessControlNotice");
 
       // ============================================================
       // MICRO-INTERACTION HELPERS
@@ -1333,6 +1478,18 @@
       }
 
       attachHoldToConfirm(quitAppBtn, () => sendIpc("quit"), "Hold to exit app", "Exiting…");
+      attachHoldToConfirm(
+        forgetAllBtn,
+        async () => {
+          try {
+            const res = await apiFetch("/api/admin/pairing/forget-all", { method: "POST" });
+            if (res.ok) applyPairing(await res.json(), true);
+          } catch (_) {}
+        },
+        "Forget all",
+        "Forgetting…"
+      );
+      monitorPinPill.addEventListener("click", () => togglePopover("popPair", btnPopPair));
 
       // 5. Origin-Aware Popover Controller
       let openPopId = null;
@@ -1395,6 +1552,7 @@
         close_to_tray: true,
       };
       let currentClients = [];
+      let currentPairing = null;
       let stateLoaded = false;
       let closeToTray = localStorage.getItem("lac_close_to_tray") !== "false";
       let vizMode = localStorage.getItem("lac_viz_mode") || "both";
@@ -1561,6 +1719,137 @@
           activeInfoBanner.classList.add("hidden");
         }
       }
+
+      function formatPinSpaced(pin) {
+        const s = String(pin || "");
+        return s.length === 6 ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
+      }
+
+      function renderBlockedList(container, blocked) {
+        container.innerHTML = "";
+        blocked.forEach((b) => {
+          const row = document.createElement("div");
+          row.className = "blocked-card";
+          const info = document.createElement("div");
+          info.style.minWidth = "0";
+          const nameEl = document.createElement("div");
+          nameEl.className = "blocked-name";
+          nameEl.textContent = b.device_label || "Device";
+          const metaEl = document.createElement("div");
+          metaEl.className = "blocked-meta";
+          metaEl.textContent = b.last_ip || "";
+          info.appendChild(nameEl);
+          info.appendChild(metaEl);
+
+          const allowBtn = document.createElement("button");
+          allowBtn.className = "keycap";
+          allowBtn.type = "button";
+          allowBtn.textContent = "Allow";
+          allowBtn.addEventListener("click", async () => {
+            allowBtn.disabled = true;
+            try {
+              const res = await apiFetch(`/api/admin/pairing/allow/${encodeURIComponent(b.id)}`, { method: "POST" });
+              if (res.ok) {
+                const data = await res.json();
+                if (data.pairing) applyPairing(data.pairing, false);
+              } else {
+                allowBtn.disabled = false;
+              }
+            } catch (_) {
+              allowBtn.disabled = false;
+            }
+          });
+          row.appendChild(info);
+          row.appendChild(allowBtn);
+          container.appendChild(row);
+        });
+      }
+
+      async function refreshQrForSelectedIp() {
+        const activeIp = ipSelect.value;
+        if (!activeIp) return;
+        try {
+          const res = await apiFetch(`/api/admin/qr?ip=${encodeURIComponent(activeIp)}`);
+          if (!res.ok) return;
+          const data = await res.json();
+          qrBox.innerHTML = data.qr_svg;
+          listenerUrlEl.textContent = data.listener_url;
+        } catch (_) {}
+      }
+
+      function applyPairing(pairing, refreshQr = false) {
+        if (!pairing) return;
+        const qrChanged =
+          !currentPairing ||
+          currentPairing.current_pin !== pairing.current_pin ||
+          currentPairing.pin_required !== pairing.pin_required;
+        currentPairing = pairing;
+
+        const required = !!pairing.pin_required;
+        pinRequiredToggle.checked = required;
+        pinCard.classList.toggle("active", required);
+        pairingPinDisplay.classList.toggle("off", !required);
+        pairingPinDisplay.textContent = required ? formatPinSpaced(pairing.current_pin) : "PIN OFF";
+        copyPinBtn.disabled = !required;
+        regenPinBtn.disabled = !required;
+        pinToggleDesc.textContent = required
+          ? "New devices must enter the PIN or scan the QR code once."
+          : "Open LAN mode — any device on your Wi-Fi (except blocked devices) can listen.";
+
+        monitorPinPill.classList.toggle("hidden", !required);
+        if (required) monitorPinPill.textContent = `PIN ${formatPinSpaced(pairing.current_pin)}`;
+
+        const count = Number(pairing.paired_count || 0);
+        pairedCountTitle.textContent = `${count} remembered ${count === 1 ? "device" : "devices"}`;
+        if (pairing.access_control_only_notice) {
+          accessControlNotice.textContent = pairing.access_control_only_notice;
+        }
+
+        const blocked = Array.isArray(pairing.blocked_devices) ? pairing.blocked_devices : [];
+        blockedRailSection.classList.toggle("hidden", blocked.length === 0);
+        blockedPopSection.classList.toggle("hidden", blocked.length === 0);
+        blockedRailCount.textContent = String(blocked.length);
+        blockedPopCount.textContent = String(blocked.length);
+        if (blocked.length > 0) {
+          renderBlockedList(blockedRailList, blocked);
+          renderBlockedList(blockedPopList, blocked);
+        } else {
+          blockedRailList.innerHTML = "";
+          blockedPopList.innerHTML = "";
+        }
+
+        if (refreshQr || qrChanged) {
+          refreshQrForSelectedIp();
+        }
+      }
+
+      pinRequiredToggle.addEventListener("change", async () => {
+        try {
+          const res = await apiFetch("/api/admin/pairing/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pin_required: pinRequiredToggle.checked }),
+          });
+          if (res.ok) applyPairing(await res.json(), true);
+        } catch (_) {}
+      });
+
+      regenPinBtn.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/admin/pairing/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ regenerate_pin: true }),
+          });
+          if (res.ok) applyPairing(await res.json(), true);
+        } catch (_) {}
+      });
+
+      copyPinBtn.addEventListener("click", () => {
+        if (currentPairing && currentPairing.current_pin) {
+          copyWithFeedback(currentPairing.current_pin, copyPinBtn, "Copy");
+        }
+      });
 
       function escapeHtml(s) {
         return String(s).replace(/[&<>"']/g, (ch) => ({
@@ -1846,6 +2135,7 @@
           const activeIp = keepPrev ? prevIp : data.selected_ip;
           ipSelect.value = activeIp;
           fwCmdEl.textContent = data.firewall_command;
+          if (data.pairing) applyPairing(data.pairing, false);
           if (activeIp === data.selected_ip) {
             qrBox.innerHTML = data.qr_svg;
             listenerUrlEl.textContent = data.listener_url;
@@ -1911,6 +2201,7 @@
           stateLoaded = true;
           updateSilentVisibility();
           applyStatus(data.status);
+          applyPairing(data.pairing, false);
           applyCloseModeUI(true);
           renderClients(data.clients || []);
         } catch (err) {
@@ -1966,6 +2257,8 @@
               applyStatus(msg);
             } else if (msg.type === "clients") {
               renderClients(msg.clients || []);
+            } else if (msg.type === "pairing") {
+              applyPairing(msg, true);
             }
           } catch (_) {}
         };
