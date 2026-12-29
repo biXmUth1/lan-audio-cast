@@ -145,10 +145,15 @@ class AppUpdateManager(private val context: Context) {
     private val opMutex = Mutex()
     @Volatile
     private var lastCheckedAtMs = 0L
+    @Volatile
+    private var forceSurfaceResult = false
 
     fun currentVersionName(): String = BuildConfig.VERSION_NAME
 
     suspend fun checkForUpdates(force: Boolean = false) {
+        if (force) {
+            forceSurfaceResult = true
+        }
         val now = System.currentTimeMillis()
         if (!force && now - lastCheckedAtMs < CHECK_COOLDOWN_MS && _state.value !is UpdateUiState.Error) {
             return
@@ -176,6 +181,8 @@ class AppUpdateManager(private val context: Context) {
                 }
             }
             lastCheckedAtMs = System.currentTimeMillis()
+            val surfaceError = force || forceSurfaceResult
+            forceSurfaceResult = false
             result.fold(
                 onSuccess = { release ->
                     _state.value = if (release != null) {
@@ -185,7 +192,7 @@ class AppUpdateManager(private val context: Context) {
                     }
                 },
                 onFailure = { err ->
-                    _state.value = if (force) {
+                    _state.value = if (surfaceError) {
                         UpdateUiState.Error(err.message ?: "Could not check GitHub Releases")
                     } else {
                         UpdateUiState.Idle
@@ -193,6 +200,7 @@ class AppUpdateManager(private val context: Context) {
                 },
             )
         } finally {
+            forceSurfaceResult = false
             opMutex.unlock()
         }
     }
