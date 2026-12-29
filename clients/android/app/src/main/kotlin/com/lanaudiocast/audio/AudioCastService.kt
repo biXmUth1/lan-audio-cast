@@ -214,6 +214,8 @@ class AudioCastService : Service() {
         const val EXTRA_NAME = "extra_name"
         private const val CHANNEL_ID = "lan_audio_cast_playback"
         private const val NOTIFICATION_ID = 4829
+        private const val WAKE_LOCK_LEASE_MS = 4 * 60 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 60 * 60 * 1000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -228,6 +230,7 @@ class AudioCastService : Service() {
     private var mediaSession: MediaSessionCompat? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastWakeLockRenewMs = 0L
     private var wifiLock: WifiManager.WifiLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var focusPaused = false
@@ -479,6 +482,7 @@ class AudioCastService : Service() {
             while (isActive && wantsPlayback) {
                 delay(1_500L)
                 val now = System.currentTimeMillis()
+                renewWakeLockIfNeeded(now)
                 val silentFor = now - lastPcmFrameMs.get()
                 val curPlayer = audioPlayer
                 val renderStalled = curPlayer != null &&
@@ -524,6 +528,13 @@ class AudioCastService : Service() {
                 }
                 updateNotification("MP3 Radio · ${host.hostName}")
                 updateMediaSessionState(isPlaying = true, hostName = host.hostName)
+                watchdogJob?.cancel()
+                watchdogJob = scope.launch {
+                    while (isActive && wantsPlayback) {
+                        delay(60_000L)
+                        renewWakeLockIfNeeded(System.currentTimeMillis())
+                    }
+                }
             }
             setOnErrorListener { _, _, _ ->
                 scheduleReconnect("MP3 stream interrupted")
@@ -849,7 +860,10 @@ class AudioCastService : Service() {
                 setReferenceCounted(false)
             }
         }
-        runCatching { if (wakeLock?.isHeld == false) wakeLock?.acquire() }
+        runCatching {
+            wakeLock?.acquire(WAKE_LOCK_LEASE_MS)
+            lastWakeLockRenewMs = System.currentTimeMillis()
+        }
 
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -864,6 +878,15 @@ class AudioCastService : Service() {
             }
         }
         runCatching { if (wifiLock?.isHeld == false) wifiLock?.acquire() }
+    }
+
+    private fun renewWakeLockIfNeeded(nowMs: Long) {
+        if (nowMs - lastWakeLockRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+            runCatching {
+                wakeLock?.acquire(WAKE_LOCK_LEASE_MS)
+                lastWakeLockRenewMs = nowMs
+            }
+        }
     }
 
     private fun releaseLocks() {
