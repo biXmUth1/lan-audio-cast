@@ -2,6 +2,15 @@
 
 All notable changes to **LAN Audio Cast** are documented in this file.
 
+## [0.4.2] — 2026-12-29
+
+> **Update Note:** **`v0.4.0` and `v0.4.1` Android users can 1-tap update in-place** via **Check for updates** inside the app (or install the APK directly — no uninstall needed). Users still on `v0.3.0` or older must uninstall the old debug-signed app once first.
+
+### Fixed
+- **Eliminated `soft_clip(x)` Peak Fold-Back Cliff (`src/audio/capture.rs`):** Replaced the discontinuous `x.tanh()` drop (`0.95 → 0.7398`, `-2.2 dB` rectangular notch on loud peaks above `-0.45 dBFS`) with a strictly monotonic, C¹-continuous soft-knee limiter (`0.95 + 0.05 * ((|x| - 0.95) / 0.05).tanh()`) across UDP, WebSocket, MP3, and local monitor outputs.
+- **Eliminated Host Capture Timestamp Wakeup Jitter & Idle-Resume Compression (`src/audio/capture.rs`):** Added a sample-clocked `SampleClockStamper` (`10,000 µs` step per 480-frame chunk with slow `alpha = 0.002` wall-clock discipline clamped to `±50 µs`/chunk and re-anchoring on `|drift| > 40 ms` or device/queue resets), captured a single `Instant::now()` per WASAPI drain pass, and kept idle silence keepalive chunks on the same contiguous timeline.
+- **Eliminated Continuous UDP Waveform Chopping on Android & iOS (`RingPcmBuffer.kt`, `AudioSyncEngine.swift`):** Gated packet overlap-trimming behind a sticky `transportHandoffActive` flag so deduplication runs only across actual WebSocket↔UDP transport handoffs (including multi-packet `10 ms → 2×5 ms` transitions) instead of slicing sequential 5 ms UDP packets under minor timestamp jitter.
+
 ## [0.4.1] — 2026-12-29
 
 > **Update Note:** **`v0.4.0` Android users can update directly in-place** (tap **Check for updates** inside the app, or install the APK directly — no uninstall needed). Users still on `v0.3.0` or older must uninstall the old debug-signed app once first.

@@ -261,6 +261,6 @@ final class AudioWebSocketClient {
     }
 
     static func userAgent() -> String {
-        "LanAudioCast-iOS/0.4.1 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
+        "LanAudioCast-iOS/0.4.2 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
     }
 }
