@@ -108,9 +108,11 @@ final class LanDiscoveryClient: ObservableObject {
                     } else {
                         resolvedIp = senderIp
                     }
+                    let port = dto.port ?? 8080
+                    guard (1...65535).contains(port) else { continue }
                     let host = HostEndpoint(
                         ip: resolvedIp,
-                        port: dto.port ?? 8080,
+                        port: port,
                         hostName: (dto.host_name?.isEmpty == false ? dto.host_name! : resolvedIp),
                         live: dto.live ?? false,
                         sampleRate: dto.sample_rate ?? 48_000,
