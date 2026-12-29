@@ -23,8 +23,10 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.lanaudiocast.MainActivity
 import com.lanaudiocast.R
+import com.lanaudiocast.data.SecureTokenStore
 import com.lanaudiocast.model.AudioRouteInfo
 import com.lanaudiocast.model.HostEndpoint
 import com.lanaudiocast.model.PlaybackPhase
@@ -32,6 +34,7 @@ import com.lanaudiocast.model.StreamMode
 import com.lanaudiocast.model.SyncTelemetry
 import com.lanaudiocast.net.AudioUdpClient
 import com.lanaudiocast.net.AudioWebSocketClient
+import com.lanaudiocast.net.PairResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +66,10 @@ data class CastSessionState(
     val autoReconnect: Boolean = true,
     val route: AudioRouteInfo = AudioRouteInfo(),
     val telemetry: SyncTelemetry = SyncTelemetry(),
+    val pinPromptRequired: Boolean = false,
+    val pinErrorMessage: String? = null,
+    val pairingInProgress: Boolean = false,
+    val blockedByHost: Boolean = false,
 )
 
 /**
@@ -85,16 +92,24 @@ object AudioCastController {
                 host = host,
                 phase = if (changed) PlaybackPhase.IDLE else it.phase,
                 statusMessage = if (host.live) "Host is live — tap listen to sync" else "Ready to connect",
+                pinPromptRequired = false,
+                pinErrorMessage = null,
+                pairingInProgress = false,
+                blockedByHost = false,
             )
         }
     }
 
-    fun startPlayback(context: Context, host: HostEndpoint) {
+    fun startPlayback(context: Context, host: HostEndpoint, keepPinPromptOpen: Boolean = false) {
         _state.update {
             it.copy(
-                host = host,
+                host = host.copy(pairingPin = null),
                 phase = PlaybackPhase.CONNECTING,
                 statusMessage = "Connecting to ${host.hostName}…",
+                pinPromptRequired = keepPinPromptOpen,
+                pinErrorMessage = null,
+                pairingInProgress = !host.pairingPin.isNullOrBlank(),
+                blockedByHost = false,
             )
         }
         val intent = Intent(context.applicationContext, AudioCastService::class.java).apply {
@@ -102,6 +117,8 @@ object AudioCastController {
             putExtra(AudioCastService.EXTRA_IP, host.ip)
             putExtra(AudioCastService.EXTRA_PORT, host.port)
             putExtra(AudioCastService.EXTRA_NAME, host.hostName)
+            host.hostId?.let { putExtra(AudioCastService.EXTRA_HOST_ID, it) }
+            host.pairingPin?.let { putExtra(AudioCastService.EXTRA_PAIRING_PIN, it) }
         }
         runCatching {
             ContextCompat.startForegroundService(context.applicationContext, intent)
@@ -109,9 +126,32 @@ object AudioCastController {
             _state.update {
                 it.copy(
                     phase = PlaybackPhase.ERROR,
+                    pairingInProgress = false,
                     statusMessage = "Open LAN Audio Cast to start playback (${err.javaClass.simpleName})",
                 )
             }
+        }
+    }
+
+    fun submitPairingPin(context: Context, pin: String) {
+        val cleanPin = pin.filter { it.isDigit() }.take(6)
+        if (cleanPin.length != 6) {
+            _state.update { it.copy(pinErrorMessage = "Enter all 6 digits from the desktop app.") }
+            return
+        }
+        val host = _state.value.host ?: return
+        startPlayback(context, host.copy(pairingPin = cleanPin), keepPinPromptOpen = true)
+    }
+
+    fun dismissPinPrompt(context: Context) {
+        stopPlayback(context)
+        _state.update {
+            it.copy(
+                pinPromptRequired = false,
+                pinErrorMessage = null,
+                pairingInProgress = false,
+                statusMessage = "Pairing cancelled — tap listen when ready",
+            )
         }
     }
 
@@ -125,6 +165,9 @@ object AudioCastController {
             it.copy(
                 phase = PlaybackPhase.IDLE,
                 statusMessage = "Stopped — tap listen to resume sync",
+                pinPromptRequired = false,
+                pinErrorMessage = null,
+                pairingInProgress = false,
                 telemetry = it.telemetry.copy(
                     clockLocked = false,
                     lockSamples = 0,
@@ -212,6 +255,8 @@ class AudioCastService : Service() {
         const val EXTRA_IP = "extra_ip"
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_NAME = "extra_name"
+        const val EXTRA_HOST_ID = "extra_host_id"
+        const val EXTRA_PAIRING_PIN = "extra_pairing_pin"
         private const val CHANNEL_ID = "lan_audio_cast_playback"
         private const val NOTIFICATION_ID = 4829
         private const val WAKE_LOCK_LEASE_MS = 4 * 60 * 60 * 1000L
@@ -289,10 +334,12 @@ class AudioCastService : Service() {
     private var wantsPlayback = false
     private var activeHost: HostEndpoint? = null
     private val calibrator = AcousticCalibrator()
+    private lateinit var tokenStore: SecureTokenStore
 
     override fun onCreate() {
         super.onCreate()
         AudioCastController.activeService = this
+        tokenStore = SecureTokenStore(applicationContext)
         ensureNotificationChannel()
         setupMediaSession()
 
@@ -323,12 +370,20 @@ class AudioCastService : Service() {
                 }
                 val port = intent.getIntExtra(EXTRA_PORT, 8080)
                 val name = intent.getStringExtra(EXTRA_NAME)?.takeIf { it.isNotBlank() } ?: ip
-                val host = HostEndpoint(ip = ip, port = port, hostName = name, live = true)
+                val hostId = intent.getStringExtra(EXTRA_HOST_ID)?.takeIf { it.isNotBlank() }
+                val pairingPin = intent.getStringExtra(EXTRA_PAIRING_PIN)?.takeIf { it.isNotBlank() }
+                val host = HostEndpoint(
+                    ip = ip,
+                    port = port,
+                    hostName = name,
+                    hostId = hostId,
+                    live = true,
+                )
                 if (!startForegroundSafe(buildNotification("Connecting to $name…"))) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startPlaybackInternal(host)
+                startPlaybackInternal(host, isRetry = false, scannedPin = pairingPin)
             }
             else -> {
                 if (!wantsPlayback) {
@@ -362,7 +417,11 @@ class AudioCastService : Service() {
         super.onDestroy()
     }
 
-    private fun startPlaybackInternal(host: HostEndpoint, isRetry: Boolean = false) {
+    private fun startPlaybackInternal(
+        host: HostEndpoint,
+        isRetry: Boolean = false,
+        scannedPin: String? = null,
+    ) {
         stopTransportsOnly()
         activeHost = host
         wantsPlayback = true
@@ -374,8 +433,17 @@ class AudioCastService : Service() {
 
         connectJob = scope.launch {
             val probeClient = ensureWsClient()
-            val status = withContext(Dispatchers.IO) {
-                probeClient.fetchHostStatus(host, checkKick = isRetry)
+            val deviceId = tokenStore.getOrCreateDeviceId()
+            var resolvedHostId = host.hostId?.takeIf { it.isNotBlank() }
+            var storedToken = resolvedHostId?.let { tokenStore.getToken(it) }
+
+            var status = withContext(Dispatchers.IO) {
+                probeClient.fetchHostStatus(
+                    host = host,
+                    checkKick = isRetry,
+                    listenerToken = storedToken,
+                    deviceId = deviceId,
+                )
             }
             if (!wantsPlayback) return@launch
 
@@ -383,36 +451,145 @@ class AudioCastService : Service() {
                 scheduleReconnect("Cannot reach ${host.hostName}")
                 return@launch
             }
-            if (status.kicked) {
-                handleKickedByHost("Disconnected by host")
+
+            resolvedHostId = status.hostId.ifBlank { resolvedHostId ?: host.addressKey }
+            val resolvedHost = host.copy(
+                hostId = resolvedHostId,
+                pinRequired = status.pinRequired,
+                pairingPin = null,
+            )
+            activeHost = resolvedHost
+            AudioCastController.updateState { it.copy(host = resolvedHost) }
+
+            if (status.blocked || status.kicked) {
+                tokenStore.removeToken(resolvedHostId)
+                handleBlockedByHost("Blocked by host — allow this device on the desktop app")
                 return@launch
+            }
+
+            // If hostId wasn't known before /api/status (e.g. manual IP or host IP changed), check Keystore now.
+            if (storedToken == null) {
+                storedToken = tokenStore.getToken(resolvedHostId)
+                if (storedToken != null && status.pinRequired && !status.paired) {
+                    val rechecked = withContext(Dispatchers.IO) {
+                        probeClient.fetchHostStatus(
+                            host = resolvedHost,
+                            checkKick = false,
+                            listenerToken = storedToken,
+                            deviceId = deviceId,
+                        )
+                    }
+                    if (!wantsPlayback) return@launch
+                    if (rechecked != null) {
+                        status = rechecked
+                        if (rechecked.blocked || rechecked.kicked) {
+                            tokenStore.removeToken(resolvedHostId)
+                            handleBlockedByHost("Blocked by host — allow this device on the desktop app")
+                            return@launch
+                        }
+                    }
+                }
+            }
+
+            if (status.pinRequired && !status.paired) {
+                if (!scannedPin.isNullOrBlank()) {
+                    AudioCastController.updateState {
+                        it.copy(
+                            pairingInProgress = true,
+                            pinErrorMessage = null,
+                            statusMessage = "Pairing with ${resolvedHost.hostName}…",
+                        )
+                    }
+                    val pairRes = withContext(Dispatchers.IO) {
+                        probeClient.pairWithPin(
+                            host = resolvedHost,
+                            pin = scannedPin,
+                            deviceId = deviceId,
+                            deviceName = Build.MODEL ?: "Android Phone",
+                        )
+                    }
+                    if (!wantsPlayback) return@launch
+                    when (pairRes) {
+                        is PairResult.Success -> {
+                            tokenStore.saveToken(pairRes.hostId, pairRes.token)
+                            storedToken = pairRes.token
+                            resolvedHostId = pairRes.hostId
+                            activeHost = resolvedHost.copy(hostId = pairRes.hostId)
+                            AudioCastController.updateState {
+                                it.copy(
+                                    host = activeHost,
+                                    pinPromptRequired = false,
+                                    pinErrorMessage = null,
+                                    pairingInProgress = false,
+                                    blockedByHost = false,
+                                )
+                            }
+                        }
+                        is PairResult.Blocked -> {
+                            tokenStore.removeToken(resolvedHostId)
+                            handleBlockedByHost(pairRes.message)
+                            return@launch
+                        }
+                        is PairResult.InvalidPin -> {
+                            promptForPin(pairRes.message)
+                            return@launch
+                        }
+                        is PairResult.RateLimited -> {
+                            promptForPin(pairRes.message)
+                            return@launch
+                        }
+                        is PairResult.NetworkError -> {
+                            promptForPin(pairRes.message)
+                            return@launch
+                        }
+                    }
+                } else {
+                    if (storedToken != null) {
+                        tokenStore.removeToken(resolvedHostId)
+                    }
+                    promptForPin(null)
+                    return@launch
+                }
             }
 
             AudioCastController.updateState {
                 it.copy(
+                    pinPromptRequired = false,
+                    pinErrorMessage = null,
+                    pairingInProgress = false,
                     telemetry = it.telemetry.copy(
                         syncDelayMs = status.syncDelayMs,
                         autoSyncDelay = status.autoSyncDelay,
                         mp3Available = status.mp3Available,
-                    )
+                    ),
                 )
             }
 
             if (!status.live) {
-                scheduleReconnect("${host.hostName} is idle")
+                scheduleReconnect("${resolvedHost.hostName} is idle")
                 return@launch
             }
 
             val currentMode = AudioCastController.state.value.mode
             if (currentMode == StreamMode.MP3_FALLBACK && status.mp3Available) {
-                startMp3Transport(host, isManual = !isRetry)
+                startMp3Transport(resolvedHost, listenerToken = storedToken, deviceId = deviceId)
             } else {
-                startSyncedNativeTransport(host, status.syncDelayMs)
+                startSyncedNativeTransport(
+                    host = resolvedHost,
+                    syncDelayMs = status.syncDelayMs,
+                    listenerToken = storedToken,
+                    deviceId = deviceId,
+                )
             }
         }
     }
 
-    private fun startSyncedNativeTransport(host: HostEndpoint, syncDelayMs: Int) {
+    private fun startSyncedNativeTransport(
+        host: HostEndpoint,
+        syncDelayMs: Int,
+        listenerToken: String?,
+        deviceId: String,
+    ) {
         ringBuffer.reset()
         clockSync.reset()
 
@@ -470,7 +647,12 @@ class AudioCastService : Service() {
         updateNotification("Syncing with ${host.hostName}…")
         updateMediaSessionState(isPlaying = true, hostName = host.hostName)
 
-        ensureWsClient().connect(host, scope) {
+        ensureWsClient().connect(
+            host = host,
+            scope = scope,
+            listenerToken = listenerToken,
+            deviceId = deviceId,
+        ) {
             val st = AudioCastController.state.value
             AudioWebSocketClient.TelemetrySnapshot(
                 route = st.route,
@@ -503,12 +685,23 @@ class AudioCastService : Service() {
         }
     }
 
-    private fun startMp3Transport(host: HostEndpoint, isManual: Boolean = false) {
+    private fun startMp3Transport(
+        host: HostEndpoint,
+        listenerToken: String?,
+        deviceId: String,
+    ) {
         AudioCastController.updateState {
             it.copy(
                 phase = PlaybackPhase.CONNECTING,
                 statusMessage = "Opening MP3 radio stream…",
             )
+        }
+        val headers = buildMap {
+            put("User-Agent", ensureWsClient().userAgent())
+            put("X-Device-Id", deviceId)
+            if (!listenerToken.isNullOrBlank()) {
+                put("X-Listener-Token", listenerToken)
+            }
         }
         val mp = MediaPlayer().apply {
             setAudioAttributes(
@@ -549,8 +742,8 @@ class AudioCastService : Service() {
                 scheduleReconnect("MP3 stream ended")
             }
             runCatching {
-                val manualSuffix = if (isManual) "&manual=1" else ""
-                setDataSource("${host.mp3StreamUrl}?t=${System.currentTimeMillis()}$manualSuffix")
+                val uri = "${host.mp3StreamUrl}?t=${System.currentTimeMillis()}".toUri()
+                setDataSource(this@AudioCastService, uri, headers)
                 prepareAsync()
             }.onFailure {
                 scheduleReconnect("Could not open MP3 stream")
@@ -643,7 +836,22 @@ class AudioCastService : Service() {
                 scope.launch { reconnectAttempt = 0 }
             },
             onKicked = { reason ->
-                scope.launch { handleKickedByHost(reason) }
+                scope.launch {
+                    activeHost?.hostId?.let { tokenStore.removeToken(it) }
+                    handleBlockedByHost(reason)
+                }
+            },
+            onAuthRequired = { reason ->
+                scope.launch {
+                    activeHost?.hostId?.let { tokenStore.removeToken(it) }
+                    promptForPin(reason)
+                }
+            },
+            onBlocked = { reason ->
+                scope.launch {
+                    activeHost?.hostId?.let { tokenStore.removeToken(it) }
+                    handleBlockedByHost(reason)
+                }
             },
             onDisconnected = { reason ->
                 scope.launch {
@@ -655,12 +863,44 @@ class AudioCastService : Service() {
         ).also { wsClient = it }
     }
 
-    private fun handleKickedByHost(reason: String) {
-        stopPlaybackInternal()
+    private fun promptForPin(errorMessage: String?) {
+        wantsPlayback = false
+        connectJob?.cancel()
+        reconnectJob?.cancel()
+        watchdogJob?.cancel()
+        stopTransportsOnly()
+        abandonAudioFocus()
+        releaseLocks()
+        updateMediaSessionState(isPlaying = false, hostName = "")
+        stopForeground(STOP_FOREGROUND_REMOVE)
         AudioCastController.updateState {
             it.copy(
                 phase = PlaybackPhase.IDLE,
-                statusMessage = "$reason — tap Listen to reconnect",
+                pinPromptRequired = true,
+                pinErrorMessage = errorMessage,
+                pairingInProgress = false,
+                statusMessage = errorMessage ?: "Enter the 6-digit pairing PIN from the desktop app",
+                telemetry = it.telemetry.copy(
+                    clockLocked = false,
+                    lockSamples = 0,
+                    syncErrorMs = null,
+                    audioRms = 0f,
+                    udpActive = false,
+                ),
+            )
+        }
+    }
+
+    private fun handleBlockedByHost(reason: String) {
+        stopPlaybackInternal()
+        AudioCastController.updateState {
+            it.copy(
+                phase = PlaybackPhase.ERROR,
+                pinPromptRequired = false,
+                pinErrorMessage = null,
+                pairingInProgress = false,
+                blockedByHost = true,
+                statusMessage = reason,
                 telemetry = it.telemetry.copy(
                     clockLocked = false,
                     lockSamples = 0,

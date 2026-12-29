@@ -181,8 +181,11 @@ class MainActivity : ComponentActivity() {
                     savedHostPort = host.port
                     savedHostName = host.hostName
                     AudioCastController.selectHost(host)
-                    scope.launch { hostRepository.rememberHost(host) }
+                    scope.launch { hostRepository.rememberHost(host.copy(pairingPin = null)) }
                     onReceiverScreen = true
+                    if (!host.pairingPin.isNullOrBlank()) {
+                        AudioCastController.startPlayback(this@MainActivity, host)
+                    }
                 }
 
                 fun triggerAcousticCalibration() {
@@ -271,6 +274,12 @@ class MainActivity : ComponentActivity() {
                             onResetAllCalibrations = {
                                 AudioCastController.setManualOffsetMs(0)
                                 scope.launch { hostRepository.clearAllOffsets() }
+                            },
+                            onSubmitPairingPin = { pin ->
+                                AudioCastController.submitPairingPin(this@MainActivity, pin)
+                            },
+                            onDismissPinPrompt = {
+                                AudioCastController.dismissPinPrompt(this@MainActivity)
                             },
                         )
                     }

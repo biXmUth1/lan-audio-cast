@@ -5,11 +5,19 @@ struct HostEndpoint: Identifiable, Codable, Equatable, Hashable {
     let ip: String
     let port: Int
     var hostName: String
+    var hostId: String? = nil
+    var pinRequired: Bool = true
     var live: Bool
     var sampleRate: Int
     var channels: Int
     var lastSeenEpoch: TimeInterval
     var isRecentOnly: Bool
+    /// Transient QR-scanned PIN — intentionally omitted from CodingKeys so it is never persisted.
+    var pairingPin: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case ip, port, hostName, hostId, pinRequired, live, sampleRate, channels, lastSeenEpoch, isRecentOnly
+    }
 
     var httpBaseURL: URL? { URL(string: "http://\(ip):\(port)") }
     var wsAudioURL: URL? { URL(string: "ws://\(ip):\(port)/ws/audio") }
@@ -19,6 +27,9 @@ struct HostEndpoint: Identifiable, Codable, Equatable, Hashable {
 struct DiscoveryBeaconDTO: Codable {
     let app: String
     let version: String?
+    let protocol_version: Int?
+    let host_id: String?
+    let pin_required: Bool?
     let host_name: String?
     let ip: String?
     let port: Int?
@@ -28,6 +39,12 @@ struct DiscoveryBeaconDTO: Codable {
 }
 
 struct PublicStatusDTO: Codable {
+    let version: String?
+    let protocol_version: Int?
+    let host_id: String?
+    let pin_required: Bool?
+    let paired: Bool?
+    let blocked: Bool?
     let live: Bool
     let sample_rate: Int
     let channels: Int
@@ -163,21 +180,37 @@ enum HostUrlParser {
     }
 
     static func parse(_ raw: String) -> HostEndpoint? {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extractedPin: String? = nil
+        if let hashIdx = trimmedRaw.firstIndex(of: "#") {
+            let fragment = String(trimmedRaw[trimmedRaw.index(after: hashIdx)...])
+            for pair in fragment.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2,
+                   kv[0].lowercased() == "pin",
+                   kv[1].count == 6,
+                   kv[1].allSatisfy({ $0.isNumber }) {
+                    extractedPin = String(kv[1])
+                    break
+                }
+            }
+        }
+
+        var cleaned = trimmedRaw
         for prefix in ["http://", "https://", "ws://", "wss://", "lan-audio-cast://"] {
             if cleaned.lowercased().hasPrefix(prefix) {
                 cleaned = String(cleaned.dropFirst(prefix.count))
                 break
             }
         }
-        if let slash = cleaned.firstIndex(of: "/") {
-            cleaned = String(cleaned[..<slash])
+        if let hash = cleaned.firstIndex(of: "#") {
+            cleaned = String(cleaned[..<hash])
         }
         if let query = cleaned.firstIndex(of: "?") {
             cleaned = String(cleaned[..<query])
         }
-        if let hash = cleaned.firstIndex(of: "#") {
-            cleaned = String(cleaned[..<hash])
+        if let slash = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slash])
         }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -207,11 +240,14 @@ enum HostUrlParser {
             ip: host,
             port: port,
             hostName: host,
+            hostId: nil,
+            pinRequired: true,
             live: false,
             sampleRate: 48_000,
             channels: 2,
             lastSeenEpoch: Date().timeIntervalSince1970,
-            isRecentOnly: false
+            isRecentOnly: false,
+            pairingPin: extractedPin
         )
     }
 }

@@ -2,6 +2,7 @@ package com.lanaudiocast.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -10,11 +11,14 @@ data class HostEndpoint(
     val ip: String,
     val port: Int = 8080,
     val hostName: String = ip,
+    val hostId: String? = null,
+    val pinRequired: Boolean = true,
     val live: Boolean = false,
     val sampleRate: Int = 48_000,
     val channels: Int = 2,
     val lastSeenMs: Long = 0L,
     val isRecentOnly: Boolean = false,
+    @Transient val pairingPin: String? = null,
 ) {
     val addressKey: String get() = "$ip:$port"
     val httpBaseUrl: String get() = "http://$ip:$port"
@@ -26,6 +30,9 @@ data class HostEndpoint(
 data class DiscoveryBeaconDto(
     val app: String = "",
     val version: String = "",
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    @SerialName("host_id") val hostId: String = "",
+    @SerialName("pin_required") val pinRequired: Boolean = false,
     @SerialName("host_name") val hostName: String = "",
     val ip: String = "",
     val port: Int = 8080,
@@ -36,6 +43,12 @@ data class DiscoveryBeaconDto(
 
 @Serializable
 data class PublicStatusDto(
+    val version: String = "",
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    @SerialName("host_id") val hostId: String = "",
+    @SerialName("pin_required") val pinRequired: Boolean = false,
+    val paired: Boolean = false,
+    val blocked: Boolean = false,
     val live: Boolean = false,
     @SerialName("sample_rate") val sampleRate: Int = 48_000,
     val channels: Int = 2,
@@ -142,6 +155,7 @@ object PcmFrameParser {
 object HostUrlParser {
     private val HOSTNAME_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
     private val IPV6_INNER_REGEX = Regex("^[0-9A-Fa-f:]+$")
+    private val QR_PIN_FRAGMENT_REGEX = Regex("(?:^|&)pin=(\\d{6})(?:$|&)", RegexOption.IGNORE_CASE)
     private val SCHEMES = listOf("http://", "https://", "ws://", "wss://", "lan-audio-cast://")
 
     private fun isValidIpv4(candidate: String): Boolean {
@@ -157,6 +171,7 @@ object HostUrlParser {
 
     /**
      * Accepts raw inputs from QR codes or manual entry:
+     * - "http://192.168.1.14:8080/#pin=123456" (QR pairing with embedded 6-digit PIN fragment)
      * - "http://192.168.1.14:8080" (case-insensitive scheme)
      * - "https://192.168.1.14:8080/"
      * - "lan-audio-cast://192.168.1.14:8080"
@@ -164,7 +179,15 @@ object HostUrlParser {
      * - "192.168.1.14" (defaults to port 8080)
      */
     fun parse(raw: String): HostEndpoint? {
-        var cleaned = raw.trim()
+        val trimmedRaw = raw.trim()
+        val fragment = trimmedRaw.substringAfter("#", "")
+        val extractedPin = if (fragment.isNotEmpty()) {
+            QR_PIN_FRAGMENT_REGEX.find(fragment)?.groupValues?.getOrNull(1)
+        } else {
+            null
+        }
+
+        var cleaned = trimmedRaw
         for (scheme in SCHEMES) {
             if (cleaned.startsWith(scheme, ignoreCase = true)) {
                 cleaned = cleaned.substring(scheme.length)
@@ -172,9 +195,9 @@ object HostUrlParser {
             }
         }
         cleaned = cleaned
-            .substringBefore("/")
-            .substringBefore("?")
             .substringBefore("#")
+            .substringBefore("?")
+            .substringBefore("/")
             .trim()
         if (cleaned.isEmpty()) return null
 
@@ -221,6 +244,7 @@ object HostUrlParser {
             hostName = host,
             live = false,
             lastSeenMs = System.currentTimeMillis(),
+            pairingPin = extractedPin,
         )
     }
 }

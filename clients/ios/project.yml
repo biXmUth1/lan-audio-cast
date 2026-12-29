@@ -18,8 +18,8 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: LAN Audio Cast
-        CFBundleShortVersionString: "0.3.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "0.4.0"
+        CFBundleVersion: "3"
         UILaunchScreen:
           UIColorName: ""
           UIImageName: ""

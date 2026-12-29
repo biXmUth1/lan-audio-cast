@@ -114,6 +114,8 @@ final class LanDiscoveryClient: ObservableObject {
                         ip: resolvedIp,
                         port: port,
                         hostName: (dto.host_name?.isEmpty == false ? dto.host_name! : resolvedIp),
+                        hostId: (dto.host_id?.isEmpty == false ? dto.host_id : nil),
+                        pinRequired: dto.pin_required ?? false,
                         live: dto.live ?? false,
                         sampleRate: dto.sample_rate ?? 48_000,
                         channels: dto.channels ?? 2,

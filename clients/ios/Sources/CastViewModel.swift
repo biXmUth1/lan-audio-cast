@@ -17,8 +17,13 @@ final class CastViewModel: ObservableObject {
     @Published var autoReconnect: Bool = true
     @Published var route: AudioRouteInfo = AudioRouteInfo()
     @Published var telemetry: SyncTelemetry = SyncTelemetry()
+    @Published var pinPromptRequired: Bool = false
+    @Published var pinErrorMessage: String? = nil
+    @Published var pairingInProgress: Bool = false
+    @Published var blockedByHost: Bool = false
 
     let discovery = LanDiscoveryClient()
+    private let tokenStore = KeychainTokenStore()
     private let clockSync = NtpClockSync()
     private let audioEngine: AudioSyncEngine
     private let wsClient: AudioWebSocketClient
@@ -122,8 +127,37 @@ final class CastViewModel: ObservableObject {
         wsClient.onKicked = { [weak self] reason in
             Task { @MainActor in
                 guard let self else { return }
+                if let hid = self.selectedHost?.hostId {
+                    self.tokenStore.removeToken(hostId: hid)
+                }
                 self.stopPlayback()
-                self.statusMessage = "\(reason) — tap Listen to reconnect"
+                self.blockedByHost = true
+                self.phase = .error
+                self.statusMessage = reason
+            }
+        }
+        wsClient.onAuthRequired = { [weak self] reason in
+            Task { @MainActor in
+                guard let self else { return }
+                if let hid = self.selectedHost?.hostId {
+                    self.tokenStore.removeToken(hostId: hid)
+                }
+                self.stopPlayback()
+                self.pinPromptRequired = true
+                self.pinErrorMessage = reason
+                self.statusMessage = reason
+            }
+        }
+        wsClient.onBlocked = { [weak self] reason in
+            Task { @MainActor in
+                guard let self else { return }
+                if let hid = self.selectedHost?.hostId {
+                    self.tokenStore.removeToken(hostId: hid)
+                }
+                self.stopPlayback()
+                self.blockedByHost = true
+                self.phase = .error
+                self.statusMessage = reason
             }
         }
         wsClient.onDisconnected = { [weak self] reason in
@@ -137,9 +171,18 @@ final class CastViewModel: ObservableObject {
         if selectedHost?.id != host.id && phase != .idle {
             stopPlayback()
         }
-        selectedHost = host
-        rememberHost(host)
+        let scannedPin = host.pairingPin
+        var cleanHost = host
+        cleanHost.pairingPin = nil
+        selectedHost = cleanHost
+        pinPromptRequired = false
+        pinErrorMessage = nil
+        blockedByHost = false
+        rememberHost(cleanHost)
         statusMessage = host.live ? "Host is live — tap listen to sync" : "Ready to connect"
+        if let scannedPin, !scannedPin.isEmpty {
+            startPlayback(host: cleanHost, isRetry: false, scannedPin: scannedPin)
+        }
     }
 
     func togglePlayback() {
@@ -151,9 +194,30 @@ final class CastViewModel: ObservableObject {
         }
     }
 
-    func startPlayback(host: HostEndpoint, isRetry: Bool = false) {
+    func submitPairingPin(_ rawPin: String) {
+        let clean = String(rawPin.filter { $0.isNumber }.prefix(6))
+        guard clean.count == 6 else {
+            pinErrorMessage = "Enter all 6 digits from the desktop app."
+            return
+        }
+        guard let host = selectedHost else { return }
+        pairingInProgress = true
+        pinErrorMessage = nil
+        startPlayback(host: host, isRetry: false, scannedPin: clean)
+    }
+
+    func dismissPinPrompt() {
+        pinPromptRequired = false
+        pinErrorMessage = nil
+        pairingInProgress = false
+        stopPlayback()
+        statusMessage = "Pairing cancelled — tap listen when ready"
+    }
+
+    func startPlayback(host: HostEndpoint, isRetry: Bool = false, scannedPin: String? = nil) {
         stopTransportsOnly()
         wantsPlayback = true
+        blockedByHost = false
         if !isRetry {
             reconnectAttempt = 0
         }
@@ -161,29 +225,130 @@ final class CastViewModel: ObservableObject {
         statusMessage = "Connecting to \(host.hostName)…"
 
         Task {
-            guard let status = await wsClient.fetchStatus(host: host, checkKick: isRetry) else {
+            let deviceId = tokenStore.getOrCreateDeviceId()
+            var resolvedHostId = host.hostId
+            var storedToken = resolvedHostId.flatMap { tokenStore.getToken(hostId: $0) }
+
+            guard var status = await wsClient.fetchStatus(
+                host: host,
+                checkKick: isRetry,
+                listenerToken: storedToken,
+                deviceId: deviceId
+            ) else {
                 handleDisconnect(reason: "Cannot reach \(host.hostName)")
                 return
             }
             guard wantsPlayback else { return }
-            if status.kicked == true {
+
+            if let hid = status.host_id, !hid.isEmpty {
+                resolvedHostId = hid
+            }
+            let effectiveHostId = resolvedHostId ?? host.id
+            var resolvedHost = host
+            resolvedHost.hostId = effectiveHostId
+            resolvedHost.pinRequired = status.pin_required ?? false
+            resolvedHost.pairingPin = nil
+            selectedHost = resolvedHost
+
+            if status.blocked == true || status.kicked == true {
+                tokenStore.removeToken(hostId: effectiveHostId)
                 stopPlayback()
-                statusMessage = "Disconnected by host — tap Listen to reconnect"
+                blockedByHost = true
+                phase = .error
+                statusMessage = "Blocked by host — allow this device on the desktop app to reconnect"
                 return
             }
+
+            if storedToken == nil {
+                storedToken = tokenStore.getToken(hostId: effectiveHostId)
+                if let tok = storedToken, status.pin_required == true, status.paired != true {
+                    if let rechecked = await wsClient.fetchStatus(
+                        host: resolvedHost,
+                        checkKick: false,
+                        listenerToken: tok,
+                        deviceId: deviceId
+                    ) {
+                        status = rechecked
+                        if rechecked.blocked == true || rechecked.kicked == true {
+                            tokenStore.removeToken(hostId: effectiveHostId)
+                            stopPlayback()
+                            blockedByHost = true
+                            phase = .error
+                            statusMessage = "Blocked by host — allow this device on the desktop app to reconnect"
+                            return
+                        }
+                    }
+                }
+            }
+
+            if status.pin_required == true && status.paired != true {
+                if let pin = scannedPin, !pin.isEmpty {
+                    pairingInProgress = true
+                    let res = await wsClient.pairWithPin(
+                        host: resolvedHost,
+                        pin: pin,
+                        deviceId: deviceId,
+                        deviceName: UIDevice.current.name
+                    )
+                    guard wantsPlayback else { return }
+                    pairingInProgress = false
+                    switch res {
+                    case .success(let token, let hid, _):
+                        tokenStore.saveToken(hostId: hid, rawToken: token)
+                        storedToken = token
+                        resolvedHost.hostId = hid
+                        selectedHost = resolvedHost
+                        pinPromptRequired = false
+                        pinErrorMessage = nil
+                    case .blocked(let msg):
+                        tokenStore.removeToken(hostId: effectiveHostId)
+                        stopPlayback()
+                        blockedByHost = true
+                        phase = .error
+                        statusMessage = msg
+                        return
+                    case .invalidPin(let msg), .rateLimited(_, let msg), .networkError(let msg):
+                        stopPlayback()
+                        pinPromptRequired = true
+                        pinErrorMessage = msg
+                        statusMessage = msg
+                        return
+                    }
+                } else {
+                    if storedToken != nil {
+                        tokenStore.removeToken(hostId: effectiveHostId)
+                    }
+                    stopPlayback()
+                    pinPromptRequired = true
+                    pinErrorMessage = nil
+                    statusMessage = "Enter the 6-digit pairing PIN from the desktop app"
+                    return
+                }
+            }
+
+            pinPromptRequired = false
+            pinErrorMessage = nil
+            pairingInProgress = false
             telemetry.syncDelayMs = status.sync_delay_ms
             telemetry.autoSyncDelay = status.auto_sync_delay ?? true
             telemetry.mp3Available = status.mp3_available
             audioEngine.syncDelayMs = status.sync_delay_ms
 
             if !status.live {
-                handleDisconnect(reason: "\(host.hostName) is idle")
+                handleDisconnect(reason: "\(resolvedHost.hostName) is idle")
                 return
             }
 
-            if mode == .mp3Fallback && status.mp3_available, let mp3Url = host.mp3StreamURL {
-                let finalUrl = isRetry ? mp3Url : (URL(string: "\(mp3Url.absoluteString)?manual=1") ?? mp3Url)
-                let item = AVPlayerItem(url: finalUrl)
+            if mode == .mp3Fallback && status.mp3_available, let mp3Url = resolvedHost.mp3StreamURL {
+                var headers: [String: String] = [
+                    "User-Agent": AudioWebSocketClient.userAgent(),
+                    "X-Device-Id": deviceId,
+                ]
+                if let tok = storedToken, !tok.isEmpty {
+                    headers["X-Listener-Token"] = tok
+                }
+                let asset = AVURLAsset(url: mp3Url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let item = AVPlayerItem(asset: asset)
                 let player = AVPlayer(playerItem: item)
                 player.volume = muted ? 0 : volume
                 player.play()
@@ -196,11 +361,15 @@ final class CastViewModel: ObservableObject {
                     audioEngine.manualOffsetMs = manualOffsetMs
                     audioEngine.autoHwComp = autoHwComp
                     audioEngine.gain = muted ? 0 : volume
-                    try audioEngine.start(hostName: host.hostName)
+                    try audioEngine.start(hostName: resolvedHost.hostName)
                     phase = .lockingClock
-                    statusMessage = "Locking clock to \(host.hostName)…"
+                    statusMessage = "Locking clock to \(resolvedHost.hostName)…"
                     lastPcmEpoch = Date().timeIntervalSince1970
-                    wsClient.connect(host: host) { [weak self] in
+                    wsClient.connect(
+                        host: resolvedHost,
+                        listenerToken: storedToken,
+                        deviceId: deviceId
+                    ) { [weak self] in
                         guard let self else { return (AudioRouteInfo(), 0, 0, 0) }
                         return (
                             self.route,

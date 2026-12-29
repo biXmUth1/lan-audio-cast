@@ -60,6 +60,8 @@ class LanDiscoveryClient(
                 ip = resolvedIp,
                 port = validPort,
                 hostName = dto.hostName.trim().ifEmpty { resolvedIp },
+                hostId = dto.hostId.trim().takeIf { it.isNotEmpty() },
+                pinRequired = dto.pinRequired,
                 live = dto.live,
                 sampleRate = dto.sampleRate,
                 channels = dto.channels,

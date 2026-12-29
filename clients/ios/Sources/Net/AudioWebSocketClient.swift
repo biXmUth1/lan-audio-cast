@@ -2,6 +2,14 @@ import Foundation
 import QuartzCore
 import UIKit
 
+enum PairResult {
+    case success(token: String, hostId: String, deviceId: String)
+    case invalidPin(String)
+    case blocked(String)
+    case rateLimited(retryAfterSecs: Int, message: String)
+    case networkError(String)
+}
+
 final class AudioWebSocketClient {
     private let clockSync: NtpClockSync
     private let session: URLSession
@@ -14,6 +22,8 @@ final class AudioWebSocketClient {
     var onSyncConfig: ((_ syncDelayMs: Int, _ autoSyncDelay: Bool?, _ udpPort: UInt16?, _ udpToken: String?) -> Void)?
     var onClockUpdated: ((NtpClockSync.Snapshot) -> Void)?
     var onKicked: ((String) -> Void)?
+    var onAuthRequired: ((String) -> Void)?
+    var onBlocked: ((String) -> Void)?
     var onDisconnected: ((String) -> Void)?
     private var kickedByHost = false
 
@@ -25,7 +35,12 @@ final class AudioWebSocketClient {
         self.session = URLSession(configuration: cfg)
     }
 
-    func fetchStatus(host: HostEndpoint, checkKick: Bool = false) async -> PublicStatusDTO? {
+    func fetchStatus(
+        host: HostEndpoint,
+        checkKick: Bool = false,
+        listenerToken: String? = nil,
+        deviceId: String? = nil
+    ) async -> PublicStatusDTO? {
         guard var components = URLComponents(string: "\(host.httpBaseURL?.absoluteString ?? "")/api/status") else {
             return nil
         }
@@ -36,6 +51,12 @@ final class AudioWebSocketClient {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue(Self.userAgent(), forHTTPHeaderField: "User-Agent")
+        if let listenerToken, !listenerToken.isEmpty {
+            req.setValue(listenerToken, forHTTPHeaderField: "X-Listener-Token")
+        }
+        if let deviceId, !deviceId.isEmpty {
+            req.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+        }
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             return nil
@@ -43,8 +64,62 @@ final class AudioWebSocketClient {
         return try? JSONDecoder().decode(PublicStatusDTO.self, from: data)
     }
 
+    func pairWithPin(host: HostEndpoint, pin: String, deviceId: String, deviceName: String) async -> PairResult {
+        guard let base = host.httpBaseURL,
+              let url = URL(string: "\(base.absoluteString)/api/pair") else {
+            return .networkError("Invalid host URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.userAgent(), forHTTPHeaderField: "User-Agent")
+        req.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+        let body: [String: String] = [
+            "pin": pin.trimmingCharacters(in: .whitespacesAndNewlines),
+            "device_id": deviceId,
+            "device_name": deviceName,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return .networkError("Unexpected response from host")
+            }
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let errText = obj?["error"] as? String
+            switch http.statusCode {
+            case 200:
+                if let tok = obj?["token"] as? String, !tok.isEmpty {
+                    let hostId = (obj?["host_id"] as? String) ?? host.hostId ?? host.id
+                    let devId = (obj?["device_id"] as? String) ?? deviceId
+                    return .success(token: tok, hostId: hostId, deviceId: devId)
+                }
+                return .networkError("Host returned an empty pairing token")
+            case 401:
+                return .invalidPin(errText ?? "Incorrect pairing PIN.")
+            case 403:
+                return .blocked(errText ?? "This device was blocked by the host. Allow it on the desktop app first.")
+            case 429:
+                let retry = Int(http.value(forHTTPHeaderField: "Retry-After") ?? "")
+                    ?? (obj?["retry_after_secs"] as? Int)
+                    ?? 60
+                return .rateLimited(
+                    retryAfterSecs: retry,
+                    message: errText ?? "Too many incorrect PIN attempts. Wait \(retry)s and try again."
+                )
+            default:
+                return .networkError(errText ?? "Pairing failed (HTTP \(http.statusCode))")
+            }
+        } catch {
+            return .networkError(error.localizedDescription)
+        }
+    }
+
     func connect(
         host: HostEndpoint,
+        listenerToken: String? = nil,
+        deviceId: String? = nil,
         telemetryProvider: @escaping () -> (route: AudioRouteInfo, hwLatencyMs: Float, syncErrorMs: Float, rttMs: Float)
     ) {
         disconnect()
@@ -54,6 +129,12 @@ final class AudioWebSocketClient {
 
         var req = URLRequest(url: url)
         req.setValue(Self.userAgent(), forHTTPHeaderField: "User-Agent")
+        if let listenerToken, !listenerToken.isEmpty {
+            req.setValue(listenerToken, forHTTPHeaderField: "X-Listener-Token")
+        }
+        if let deviceId, !deviceId.isEmpty {
+            req.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+        }
         let ws = session.webSocketTask(with: req)
         task = ws
         burstCount = 0
@@ -128,10 +209,17 @@ final class AudioWebSocketClient {
                 }
                 self.receiveLoop(ws: ws)
             case .failure(let err):
-                let wasKicked = self.kickedByHost || ws.closeCode.rawValue == 4000
+                let statusCode = (ws.response as? HTTPURLResponse)?.statusCode
+                let closeRaw = ws.closeCode.rawValue
+                let wasKicked = self.kickedByHost || closeRaw == 4000
+                let wasReset = closeRaw == 4001
                 self.disconnect()
-                if wasKicked {
-                    self.onKicked?("Disconnected by host")
+                if wasReset || statusCode == 401 {
+                    self.onAuthRequired?("Pairing PIN required.")
+                } else if statusCode == 403 {
+                    self.onBlocked?("Blocked by host — allow this device on the desktop app to reconnect.")
+                } else if wasKicked {
+                    self.onKicked?("Blocked by host — allow this device on the desktop app to reconnect.")
                 } else {
                     self.onDisconnected?(err.localizedDescription)
                 }
@@ -160,14 +248,19 @@ final class AudioWebSocketClient {
             let udpToken = obj["udp_token"] as? String
             onSyncConfig?(delayMs, autoSync, udpPort, udpToken)
         } else if type == "kicked" {
-            let reason = obj["reason"] as? String ?? "Disconnected by host"
+            let reason = obj["reason"] as? String ?? "Blocked by host"
             kickedByHost = true
             disconnect()
             onKicked?(reason)
+        } else if type == "pairing_reset" {
+            let reason = obj["reason"] as? String ?? "Host forgot all paired devices — enter the new pairing PIN."
+            kickedByHost = true
+            disconnect()
+            onAuthRequired?(reason)
         }
     }
 
-    private static func userAgent() -> String {
-        "LanAudioCast-iOS/0.3.0 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
+    static func userAgent() -> String {
+        "LanAudioCast-iOS/0.4.0 (\(UIDevice.current.model); iOS \(UIDevice.current.systemVersion))"
     }
 }
