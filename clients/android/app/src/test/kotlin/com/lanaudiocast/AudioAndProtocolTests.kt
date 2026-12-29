@@ -361,6 +361,87 @@ class AudioAndProtocolTests {
     }
 
     @Test
+    fun ringPcmBufferPreservesContinuousUdpWaveformUnderTimestampJitter() {
+        val sr = 48_000
+        val ring = RingPcmBuffer(sampleRate = sr)
+        val chunkFrames = 240 // 5ms UDP chunk
+        val pcm = ShortArray(chunkFrames * 2)
+        // Deterministic ±3.5ms host timestamp jitter including >5ms peak-to-peak negative swings
+        val jitterPatternUs = longArrayOf(0L, -3_500L, 3_500L, -2_800L, 2_100L, -3_400L, 3_200L, -1_500L)
+        val baseStartUs = 100_000L
+
+        fun pushJitteredUdpChunk(chunkIdx: Int) {
+            val seq = chunkIdx.toLong() + 1L
+            for (f in 0 until chunkFrames) {
+                val t = (chunkIdx.toLong() * chunkFrames + f) / sr.toDouble()
+                val s = (sin(2.0 * Math.PI * 440.0 * t) * 18_000.0).toInt().toShort()
+                pcm[f * 2] = s
+                pcm[f * 2 + 1] = s
+            }
+            val jitterUs = jitterPatternUs[chunkIdx % jitterPatternUs.size]
+            val captureTsUs = baseStartUs + chunkIdx.toLong() * 5_000L + jitterUs
+            val before = ring.availableFrames()
+            ring.pushChunk(
+                seq = seq,
+                captureTsUs = captureTsUs,
+                pcmStereo = pcm,
+                stereoFrames = chunkFrames,
+                fromUdp = true,
+            )
+            assertEquals(
+                "UDP chunk $chunkIdx must advance availableFrames by exact $chunkFrames despite ${jitterUs}us jitter",
+                before + chunkFrames,
+                ring.availableFrames(),
+            )
+        }
+
+        // Warm up with 20 chunks (100ms: nominal capture 100ms..200ms)
+        var nextChunk = 0
+        repeat(20) { pushJitteredUdpChunk(nextChunk++) }
+
+        val out = ShortArray(chunkFrames * 2)
+        val renderedLeft = ArrayList<Short>(60 * chunkFrames)
+        // Target capture time 150ms (syncDelay=80ms, clockOffset=0 => speakerOutputTimeMs=230ms)
+        var spkTimeMs = 230.0
+        var lastUnderruns = 0
+        for (block in 0 until 60) {
+            pushJitteredUdpChunk(nextChunk++)
+            val res = ring.renderBlock(
+                outBuf = out,
+                outFrames = chunkFrames,
+                speakerOutputTimeMs = spkTimeMs,
+                clockOffsetMs = 0.0,
+                clockLocked = true,
+                syncDelayMs = 80,
+                manualOffsetMs = 0,
+                gain = 1.0f,
+            )
+            assertTrue("Expected continuous sync lock at block $block", res.synced)
+            assertEquals("Expected zero underruns at block $block", 0, res.underruns)
+            if (block > 0) {
+                assertTrue("Expected audible 440Hz sine at block $block (rms=${res.rms})", res.rms > 0.3f)
+            }
+            lastUnderruns = res.underruns
+            for (i in 0 until chunkFrames) {
+                renderedLeft.add(out[i * 2])
+            }
+            spkTimeMs += 5.0
+        }
+
+        assertEquals(0, lastUnderruns)
+        // Skip initial 4ms fade-in (192 frames); normal 440Hz step at 48kHz is ~1,037/sample
+        var maxStep = 0
+        for (i in 220 until renderedLeft.size) {
+            val step = abs(renderedLeft[i].toInt() - renderedLeft[i - 1].toInt())
+            if (step > maxStep) maxStep = step
+        }
+        assertTrue(
+            "Expected continuous glitch-free 440Hz sine under ±3.5ms jitter (maxStep=$maxStep)",
+            maxStep < 2_200,
+        )
+    }
+
+    @Test
     fun pcmBinaryFrameParserRejectsMalformedAlignmentSampleRateAndNegativeTimestamp() {
         // Odd byte length (19 bytes) -> not 4-byte stereo frame aligned
         assertNull(PcmFrameParser.parseBinaryFrame(ByteArray(19)))

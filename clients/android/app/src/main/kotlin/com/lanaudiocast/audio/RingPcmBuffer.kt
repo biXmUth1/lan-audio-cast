@@ -34,6 +34,7 @@ class RingPcmBuffer(
     private var readPosFrames: Double = 0.0
     private var lastSeq: Long? = null
     private var lastSourceWasUdp: Boolean? = null
+    private var transportHandoffActive: Boolean = false
     private var hasAudio: Boolean = false
     private var syncedStarted: Boolean = false
 
@@ -71,6 +72,7 @@ class RingPcmBuffer(
         readPosFrames = 0.0
         lastSeq = null
         lastSourceWasUdp = null
+        transportHandoffActive = false
         hasAudio = false
         syncedStarted = false
         writeEndCaptureMs = 0.0
@@ -111,6 +113,7 @@ class RingPcmBuffer(
             if (transportSwitched) {
                 // Smoothly transition seq namespaces when switching between UDP 5ms and WS 10ms
                 lastSeq = null
+                transportHandoffActive = true
             }
             lastSourceWasUdp = fromUdp
 
@@ -151,6 +154,7 @@ class RingPcmBuffer(
                     integralErrTerm = 0.0
                     currentPllRate = 1.0
                     writeEndCaptureMs = 0.0
+                    transportHandoffActive = false
                 }
             } else if (transportSwitched && hasAudio && writeFrameTotal > 0L) {
                 val gapMs = captureTsMs - writeEndCaptureMs
@@ -167,12 +171,13 @@ class RingPcmBuffer(
                     integralErrTerm = 0.0
                     currentPllRate = 1.0
                     writeEndCaptureMs = 0.0
+                    transportHandoffActive = false
                 }
             }
 
             // Guard against WS-to-UDP or UDP-to-WS overlap so buffered frames are never appended twice
             var startFrameOffset = 0
-            if (hasAudio && writeFrameTotal > 0L && writeEndCaptureMs > 0.0) {
+            if (transportHandoffActive && hasAudio && writeFrameTotal > 0L && writeEndCaptureMs > 0.0) {
                 val overlapMs = writeEndCaptureMs - captureTsMs
                 if (overlapMs > 0.05 && overlapMs < 500.0) {
                     if (chunkEndCaptureMs <= writeEndCaptureMs + 0.05) {
@@ -200,6 +205,7 @@ class RingPcmBuffer(
             writeFrameTotal = w
             writeEndCaptureMs = chunkEndCaptureMs
             hasAudio = true
+            transportHandoffActive = false
 
             // Prevent write head from lapping read cursor
             val maxBacklog = (RING_FRAMES - stereoFrames * 4).toDouble()

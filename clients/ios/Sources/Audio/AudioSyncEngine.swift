@@ -18,6 +18,7 @@ final class AudioSyncEngine {
     private var readPosFrames: Double = 0
     private var lastSeq: UInt32?
     private var lastSourceWasUdp: Bool?
+    private var transportHandoffActive: Bool = false
     private var hasAudio: Bool = false
     private var syncedStarted: Bool = false
     private var writeEndCaptureMs: Double = 0
@@ -101,6 +102,7 @@ final class AudioSyncEngine {
         readPosFrames = 0
         lastSeq = nil
         lastSourceWasUdp = nil
+        transportHandoffActive = false
         hasAudio = false
         syncedStarted = false
         writeEndCaptureMs = 0
@@ -145,6 +147,7 @@ final class AudioSyncEngine {
         let transportSwitched = (lastSourceWasUdp != nil && lastSourceWasUdp != fromUdp)
         if transportSwitched {
             lastSeq = nil
+            transportHandoffActive = true
         }
         lastSourceWasUdp = fromUdp
 
@@ -185,6 +188,7 @@ final class AudioSyncEngine {
                 integralErrTerm = 0
                 currentPllRate = 1.0
                 writeEndCaptureMs = 0
+                transportHandoffActive = false
             }
         } else if transportSwitched && hasAudio && writeFrameTotal > 0 {
             let gapMs = captureTsMs - writeEndCaptureMs
@@ -206,11 +210,12 @@ final class AudioSyncEngine {
                 integralErrTerm = 0
                 currentPllRate = 1.0
                 writeEndCaptureMs = 0
+                transportHandoffActive = false
             }
         }
 
         var startFrameOffset = 0
-        if hasAudio && writeFrameTotal > 0 && writeEndCaptureMs > 0 {
+        if transportHandoffActive && hasAudio && writeFrameTotal > 0 && writeEndCaptureMs > 0 {
             let overlapMs = writeEndCaptureMs - captureTsMs
             if overlapMs > 0.05 && overlapMs < 500.0 {
                 if chunkEndCaptureMs <= writeEndCaptureMs + 0.05 {
@@ -238,6 +243,7 @@ final class AudioSyncEngine {
         }
         writeEndCaptureMs = chunkEndCaptureMs
         hasAudio = true
+        transportHandoffActive = false
     }
 
     func start(hostName: String) throws {

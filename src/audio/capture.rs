@@ -30,6 +30,70 @@ use super::{
 };
 
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+const CHUNK_DURATION_US_I64: i64 = (FRAME_DURATION_MS * 1_000) as i64;
+const CHUNK_DURATION_US: f64 = CHUNK_DURATION_US_I64 as f64;
+const CLOCK_DISCIPLINE_ALPHA: f64 = 0.002;
+const CLOCK_MAX_CORRECTION_US: f64 = 50.0;
+const CLOCK_REANCHOR_DRIFT_US: f64 = 40_000.0;
+
+/// Sample-clocked timestamp generator for 480-frame (10 ms) capture chunks.
+///
+/// Advances by an exact 10,000 µs step per chunk and gently disciplines toward the
+/// wall-clock estimate (`alpha = 0.002`, clamped to `±50 µs`/chunk) so polling wakeup
+/// jitter cannot deform inter-chunk deltas while long-term crystal drift (e.g. 50 ppm)
+/// is smoothly tracked. Re-anchors directly when `|drift| > 40,000 µs` or after `reset()`.
+#[derive(Debug, Clone)]
+struct SampleClockStamper {
+    cursor_us: Option<f64>,
+    last_emitted_us: Option<i64>,
+}
+
+impl SampleClockStamper {
+    fn new() -> Self {
+        Self {
+            cursor_us: None,
+            last_emitted_us: None,
+        }
+    }
+
+    /// Clears the sample-clock anchor so the next chunk re-anchors to `wall_est_us`
+    /// (called on device switch, WASAPI invalidation, or runaway queue trim) while
+    /// preserving strict monotonicity against previously emitted timestamps.
+    fn reset(&mut self) {
+        self.cursor_us = None;
+    }
+
+    fn next_ts_us(&mut self, wall_est_us: i64) -> i64 {
+        let candidate_us = match self.cursor_us {
+            None => wall_est_us as f64,
+            Some(prev_us) => {
+                let predicted = prev_us + CHUNK_DURATION_US;
+                let drift = wall_est_us as f64 - predicted;
+                if drift.abs() > CLOCK_REANCHOR_DRIFT_US {
+                    wall_est_us as f64
+                } else {
+                    let corr = (drift * CLOCK_DISCIPLINE_ALPHA)
+                        .clamp(-CLOCK_MAX_CORRECTION_US, CLOCK_MAX_CORRECTION_US);
+                    predicted + corr
+                }
+            }
+        };
+
+        let mut emitted = candidate_us.round() as i64;
+        if let Some(last) = self.last_emitted_us {
+            if emitted <= last {
+                emitted = last + 1;
+                self.cursor_us = Some(emitted as f64);
+                self.last_emitted_us = Some(emitted);
+                return emitted;
+            }
+        }
+
+        self.cursor_us = Some(candidate_us);
+        self.last_emitted_us = Some(emitted);
+        emitted
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PcmChunk {
@@ -363,7 +427,7 @@ fn capture_loop<F, V, D, C>(
     let tick = Duration::from_millis(FRAME_DURATION_MS);
     let mut last_wasapi_samples_at = Instant::now();
     let mut last_chunk_emitted_at = Instant::now();
-    let mut last_emitted_ts_us: i64 = 0;
+    let mut clock_stamper = SampleClockStamper::new();
     let mut last_sample_pair: [i16; 2] = [0, 0];
     let mut last_default_poll = Instant::now();
     let mut last_reopen_attempt = Instant::now() - Duration::from_secs(1);
@@ -446,6 +510,7 @@ fn capture_loop<F, V, D, C>(
                     }
                     queue.clear();
                     resampler.reset();
+                    clock_stamper.reset();
                     last_sample_pair = [0, 0];
                     last_reopen_attempt = now_loop - Duration::from_secs(1);
                 }
@@ -498,21 +563,28 @@ fn capture_loop<F, V, D, C>(
                 }
                 queue.clear();
                 resampler.reset();
+                clock_stamper.reset();
                 last_sample_pair = [0, 0];
                 last_reopen_attempt = Instant::now() - Duration::from_secs(1);
             }
         }
 
+        let drain_now = Instant::now();
         if !scratch_stereo.is_empty() {
-            last_wasapi_samples_at = Instant::now();
+            last_wasapi_samples_at = drain_now;
             queue.extend(scratch_stereo.drain(..));
         }
 
         // Runaway safety cap (120 ms) with click-free 64-frame crossfade if OS stalls
-        trim_capture_queue_smooth(&mut queue, SAMPLES_PER_CHUNK * 12, SAMPLES_PER_CHUNK * 3);
+        if trim_capture_queue_smooth(&mut queue, SAMPLES_PER_CHUNK * 12, SAMPLES_PER_CHUNK * 3) {
+            clock_stamper.reset();
+        }
 
         // 4. Sample-driven framing: emit contiguous 10ms chunks strictly when WASAPI delivers
         // >= SAMPLES_PER_CHUNK samples — never zero-padding partial chunks mid-stream!
+        let drain_now_us = drain_now
+            .saturating_duration_since(server_epoch())
+            .as_micros() as i64;
         let mut emitted_any = false;
         while queue.len() >= SAMPLES_PER_CHUNK && !stop_flag.load(Ordering::Relaxed) {
             let queued_frames_before = (queue.len() / 2) as u64;
@@ -529,13 +601,9 @@ fn capture_loop<F, V, D, C>(
                 frame_samples[SAMPLES_PER_CHUNK - 1],
             ];
 
-            let now = Instant::now();
-            let now_us = now
-                .saturating_duration_since(server_epoch())
-                .as_micros() as i64;
-            let capture_ts_us = (now_us - queued_age_us as i64).max(last_emitted_ts_us + 1);
-            last_emitted_ts_us = capture_ts_us;
-            last_chunk_emitted_at = now;
+            let wall_est_us = (drain_now_us - queued_age_us as i64).max(1);
+            let capture_ts_us = clock_stamper.next_ts_us(wall_est_us);
+            last_chunk_emitted_at = drain_now;
 
             emit_chunk(&mut frame_samples, capture_ts_us);
             emitted_any = true;
@@ -576,8 +644,8 @@ fn capture_loop<F, V, D, C>(
                 let now_us = now
                     .saturating_duration_since(server_epoch())
                     .as_micros() as i64;
-                let capture_ts_us = now_us.max(last_emitted_ts_us + 1);
-                last_emitted_ts_us = capture_ts_us;
+                let wall_est_us = (now_us - CHUNK_DURATION_US_I64).max(1);
+                let capture_ts_us = clock_stamper.next_ts_us(wall_est_us);
                 last_chunk_emitted_at = now;
 
                 emit_chunk(&mut frame_samples, capture_ts_us);
@@ -978,10 +1046,11 @@ pub fn apply_gain_and_measure(samples: &mut [i16], gain: f32, muted: bool) -> Au
 
 #[inline]
 fn soft_clip(x: f32) -> f32 {
-    if x.abs() <= 0.95 {
+    let a = x.abs();
+    if a <= 0.95 {
         x
     } else {
-        x.tanh()
+        x.signum() * (0.95 + 0.05 * ((a - 0.95) / 0.05).tanh())
     }
 }
 
@@ -1096,5 +1165,156 @@ mod tests {
         // After 64 crossfade frames, signal reaches the post-cut value
         assert_eq!(q[64 * 2], -20_000);
         assert_eq!(q[64 * 2 + 1], 20_000);
+    }
+
+    #[test]
+    fn soft_clip_is_monotonic_and_c1_continuous_across_knee() {
+        // Linear unity region for |x| <= 0.95
+        for &x in &[-0.95f32, -0.5, 0.0, 0.5, 0.95] {
+            assert_eq!(soft_clip(x), x);
+        }
+
+        // Strict monotonicity through both -0.95 and +0.95 knees (no foldback cliff),
+        // up to 4x knee-width past the knee where f32 tanh approaches 1.0 within ~1 ULP
+        let mut prev = f32::NEG_INFINITY;
+        for i in -2300..=2300 {
+            let x = i as f32 * 0.0005; // [-1.15, +1.15]
+            let y = soft_clip(x);
+            assert!(
+                y > prev,
+                "soft_clip must be strictly increasing at x={x}: prev={prev}, y={y}"
+            );
+            assert!(y.abs() <= 1.0, "soft_clip out of [-1, 1] at x={x}: {y}");
+            assert!(
+                (soft_clip(-x) + y).abs() < 1e-6,
+                "soft_clip must be odd-symmetric at x={x}"
+            );
+            prev = y;
+        }
+
+        // Non-decreasing saturation out to extreme overdrive
+        let mut prev_hi = soft_clip(-5.0);
+        for i in -499..=500 {
+            let x = i as f32 * 0.01;
+            let y = soft_clip(x);
+            assert!(y >= prev_hi && y.abs() <= 1.0);
+            prev_hi = y;
+        }
+
+        // C0 continuity and C1 derivative continuity (slope == 1.0) across ±0.95
+        let h = 1e-3f32;
+        for &knee in &[0.95f32, -0.95f32] {
+            let y_knee = soft_clip(knee);
+            let y_minus = soft_clip(knee - h);
+            let y_plus = soft_clip(knee + h);
+
+            assert!(
+                (y_plus - y_knee).abs() < 1.1 * h && (y_knee - y_minus).abs() < 1.1 * h,
+                "C0 discontinuity at knee={knee}: y_minus={y_minus}, y_knee={y_knee}, y_plus={y_plus}"
+            );
+
+            let d_left = (y_knee - y_minus) / h;
+            let d_right = (y_plus - y_knee) / h;
+            assert!(
+                (d_left - 1.0).abs() < 1e-3 && (d_right - 1.0).abs() < 1e-3,
+                "C1 derivative mismatch at knee={knee}: d_left={d_left}, d_right={d_right}"
+            );
+            assert!(
+                (d_right - d_left).abs() < 1e-3,
+                "slope jump at knee={knee}: d_left={d_left}, d_right={d_right}"
+            );
+        }
+    }
+
+    #[test]
+    fn sample_clock_stamper_handles_jitter_idle_resume_and_crystal_drift() {
+        // 1. +-3.5 ms polling jitter: delta_ts stays strictly within 10_000 +- 50 us
+        let mut stamper = SampleClockStamper::new();
+        let base_us: i64 = 1_000_000;
+        let mut prev_ts = stamper.next_ts_us(base_us + 3_500);
+        let jitter_pattern: [i64; 10] = [
+            -3_500, 3_500, -2_800, 3_100, -1_200, 2_900, -3_400, 1_800, -3_500, 3_500,
+        ];
+        for i in 1..=500i64 {
+            let jitter = jitter_pattern[(i as usize) % jitter_pattern.len()];
+            let wall_est = base_us + i * CHUNK_DURATION_US_I64 + jitter;
+            let ts = stamper.next_ts_us(wall_est);
+            let delta = ts - prev_ts;
+            assert!(
+                (9_950..=10_050).contains(&delta),
+                "jitter chunk {i}: delta_ts={delta} us outside 10_000 +- 50 us"
+            );
+            prev_ts = ts;
+        }
+        let ideal_end = base_us + 500 * CHUNK_DURATION_US_I64;
+        assert!(
+            (prev_ts - ideal_end).abs() < 5_000,
+            "stamper drifted too far under zero-mean jitter: prev_ts={prev_ts}, ideal={ideal_end}"
+        );
+
+        // 2. Idle silence keepalive -> active WASAPI resume stays contiguous (no +1 us clamp)
+        // Simulate 28 ms silence gap before idle keepalive kicks in (wall_est = now - 10 ms -> +18 ms ahead)
+        let mut wall_now = ideal_end + 28_000;
+        for i in 0..20 {
+            let idle_wall_est = wall_now - CHUNK_DURATION_US_I64;
+            let ts = stamper.next_ts_us(idle_wall_est);
+            let delta = ts - prev_ts;
+            assert!(
+                (9_950..=10_050).contains(&delta),
+                "idle chunk {i}: delta_ts={delta} us outside 10_000 +- 50 us"
+            );
+            prev_ts = ts;
+            wall_now += 10_500; // typical 2 ms sleep polling cadence during silence
+        }
+        // Active WASAPI resumes immediately (5 ms after last idle chunk, with queued_age = 10 ms)
+        wall_now += 5_000;
+        for i in 0..30i64 {
+            let active_wall_est = wall_now + i * CHUNK_DURATION_US_I64 - CHUNK_DURATION_US_I64;
+            let ts = stamper.next_ts_us(active_wall_est);
+            let delta = ts - prev_ts;
+            assert!(
+                (9_950..=10_050).contains(&delta),
+                "post-idle active chunk {i}: delta_ts={delta} us outside 10_000 +- 50 us"
+            );
+            prev_ts = ts;
+        }
+
+        // 3. +-50 ppm crystal drift tracking over 60 seconds (6,000 chunks)
+        for &ppm in &[50.0f64, -50.0f64] {
+            let mut drift_stamper = SampleClockStamper::new();
+            let step_us = CHUNK_DURATION_US * (1.0 + ppm * 1e-6); // 10_000.5 or 9_999.5 us
+            let mut last_ts = drift_stamper.next_ts_us(base_us);
+            let mut last_wall = base_us;
+            for i in 1..=6_000i64 {
+                last_wall = base_us + (i as f64 * step_us).round() as i64;
+                let ts = drift_stamper.next_ts_us(last_wall);
+                let delta = ts - last_ts;
+                assert!(
+                    (9_950..=10_050).contains(&delta),
+                    "{ppm} ppm chunk {i}: delta_ts={delta} us outside 10_000 +- 50 us"
+                );
+                last_ts = ts;
+            }
+            // Theoretical steady-state lag is (0.5 us) / 0.002 = 250 us
+            let final_err = (last_ts - last_wall).abs();
+            assert!(
+                final_err < 400,
+                "{ppm} ppm drift did not lock cleanly: final_err={final_err} us"
+            );
+        }
+
+        // 4. Re-anchor on |drift| > 40_000 us and on explicit reset()
+        let stall_wall = prev_ts + 120_000;
+        let reanchored = stamper.next_ts_us(stall_wall);
+        assert_eq!(reanchored, stall_wall);
+
+        stamper.reset();
+        let after_reset_ahead = stamper.next_ts_us(reanchored + 85_000);
+        assert_eq!(after_reset_ahead, reanchored + 85_000);
+
+        // Even if reset() is followed by an older wall estimate, output remains strictly monotonic
+        stamper.reset();
+        let after_reset_behind = stamper.next_ts_us(after_reset_ahead - 5_000);
+        assert_eq!(after_reset_behind, after_reset_ahead + 1);
     }
 }
