@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use crate::server::auth::PROTOCOL_VERSION;
 use crate::server::network::{list_lan_interfaces, primary_lan_ip};
 use crate::server::udp_audio::same_subnet_v4;
 use crate::stream::hub::AppState;
@@ -19,6 +20,12 @@ pub const DISCOVERY_PROBE_MAGIC: &str = "LAN_AUDIO_CAST_DISCOVER";
 pub struct DiscoveryBeacon {
     pub app: String,
     pub version: String,
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub pin_required: bool,
     pub host_name: String,
     pub ip: String,
     pub port: u16,
@@ -41,6 +48,9 @@ pub fn build_beacon_for_ip(state: &AppState, ip: String) -> DiscoveryBeacon {
     DiscoveryBeacon {
         app: "lan-audio-cast".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        host_id: state.pairing.host_id(),
+        pin_required: state.pairing.pin_required(),
         host_name: local_host_name(),
         ip,
         port: state.port,

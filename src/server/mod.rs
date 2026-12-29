@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod discovery;
 pub mod network;
 pub mod udp_audio;
@@ -5,10 +6,10 @@ pub mod udp_audio;
 use axum::{
     body::Body,
     extract::{
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        ws::{rejection::WebSocketUpgradeRejection, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, Request, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -28,11 +29,17 @@ use uuid::Uuid;
 use crate::audio::delay::GlideSpeed;
 use crate::audio::devices::list_audio_devices;
 use crate::audio::{preferred_virtual_sink, server_now_us, AudioDeviceInfo};
+use crate::server::auth::{
+    extract_device_id_header, extract_header_token, extract_session_cookie,
+    is_legacy_mobile_user_agent, verify_cookie_http_origin, verify_cookie_ws_origin,
+    verify_pair_request_origin, PairOutcome, PairingSnapshot, TokenCheck,
+    ACCESS_CONTROL_ONLY_NOTICE, MIN_CLIENT_VERSION, PROTOCOL_VERSION, SESSION_COOKIE_NAME,
+};
 use crate::server::discovery::DISCOVERY_PORT;
 use crate::server::network::{generate_qr_svg, list_lan_interfaces, NetworkInterfaceInfo};
 use crate::server::udp_audio::UDP_AUDIO_PORT;
 use crate::stream::hub::{
-    AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, ClientTelemetry,
+    AppState, BroadcastStatusSnapshot, ClientInfo, ClientMode, ClientTelemetry, KickReason,
     StartBroadcastRequest,
 };
 
@@ -65,6 +72,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/sync-delay", post(admin_set_sync_delay))
         .route("/api/admin/window-prefs", post(admin_set_window_prefs))
         .route("/api/admin/kick/{id}", post(admin_kick_client))
+        .route("/api/admin/pairing/config", post(admin_pairing_config))
+        .route("/api/admin/pairing/forget-all", post(admin_pairing_forget_all))
+        .route("/api/admin/pairing/allow/{id}", post(admin_pairing_allow))
         .route("/api/admin/qr", get(admin_get_qr))
         .route("/ws/admin", get(admin_ws_handler))
         .route_layer(middleware::from_fn_with_state(
@@ -75,6 +85,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_listener_html))
         .route("/api/status", get(public_status))
+        .route("/api/pair", post(pair_handler))
         .route("/stream.mp3", get(stream_mp3_handler))
         .route("/ws/audio", get(ws_audio_handler))
         .merge(admin_routes)
@@ -149,11 +160,17 @@ async fn serve_admin_html() -> Response {
 
 #[derive(Deserialize, Default)]
 struct StatusQuery {
+    #[allow(dead_code)]
     check_kick: Option<u8>,
 }
 
 #[derive(Serialize)]
 struct PublicStatusResponse {
+    version: &'static str,
+    protocol_version: u32,
+    host_id: String,
+    pin_required: bool,
+    blocked: bool,
     live: bool,
     sample_rate: u32,
     channels: u16,
@@ -168,11 +185,18 @@ struct PublicStatusResponse {
 async fn public_status(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Query(query): Query<StatusQuery>,
+    Query(_query): Query<StatusQuery>,
+    headers: HeaderMap,
 ) -> Json<PublicStatusResponse> {
     let snap = state.status_snapshot();
-    let kicked = query.check_kick == Some(1) && state.is_mp3_kicked(addr.ip());
+    let header_dev = extract_device_id_header(&headers);
+    let blocked = state.pairing.is_blocked(addr.ip(), header_dev.as_deref());
     Json(PublicStatusResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        protocol_version: PROTOCOL_VERSION,
+        host_id: state.pairing.host_id(),
+        pin_required: state.pairing.pin_required(),
+        blocked,
         live: snap.live,
         sample_rate: snap.sample_rate,
         channels: snap.channels,
@@ -181,31 +205,277 @@ async fn public_status(
         master_delay_ms: snap.master_delay_ms,
         mp3_available: snap.mp3_available,
         client_count: snap.client_count,
-        kicked,
+        kicked: blocked,
     })
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    pin: String,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
+}
+
+async fn pair_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PairRequest>,
+) -> Response {
+    if !verify_pair_request_origin(&headers) {
+        warn!("Blocked cross-origin /api/pair attempt from {addr}");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Cross-origin pairing request rejected.",
+                "code": "origin_forbidden"
+            })),
+        )
+            .into_response();
+    }
+
+    let dev_id_from_header = extract_device_id_header(&headers);
+    let effective_dev_id = req.device_id.as_deref().or(dev_id_from_header.as_deref());
+    let ua_fallback = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(crate::stream::hub::parse_user_agent);
+    let effective_name = req.device_name.as_deref().or(ua_fallback.as_deref());
+
+    match state
+        .pairing
+        .try_pair(addr.ip(), &req.pin, effective_dev_id, effective_name)
+    {
+        PairOutcome::Paired {
+            token,
+            host_id,
+            device_id,
+            snapshot,
+        } => {
+            state.notify_pairing_updated(snapshot);
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+            );
+            let mut resp = (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "paired": true,
+                    "token": token,
+                    "host_id": host_id,
+                    "device_id": device_id,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "notice": ACCESS_CONTROL_ONLY_NOTICE
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        PairOutcome::Blocked => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "This device was blocked by the host. Allow it on the desktop app first.",
+                "code": "blocked",
+                "kicked": true
+            })),
+        )
+            .into_response(),
+        PairOutcome::RateLimited {
+            retry_after_secs,
+            scope,
+        } => {
+            let msg = if scope == "global" {
+                format!(
+                    "Too many failed pairing attempts across the network. Wait {retry_after_secs}s and try again."
+                )
+            } else {
+                format!(
+                    "Too many incorrect PIN attempts from this device. Wait {retry_after_secs}s and try again."
+                )
+            };
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": msg,
+                    "code": "rate_limited",
+                    "scope": scope,
+                    "retry_after_secs": retry_after_secs
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        PairOutcome::InvalidPin => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "Incorrect pairing PIN.",
+                "code": "invalid_pin"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+enum ListenerAuthResult {
+    Allowed { device_id: Option<String> },
+    Blocked,
+    OriginForbidden,
+    LegacyUpdateRequired,
+    Unauthorized,
+}
+
+fn authenticate_listener_request(
+    state: &AppState,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    is_ws: bool,
+) -> ListenerAuthResult {
+    let header_dev_id = extract_device_id_header(headers);
+    if state
+        .pairing
+        .is_blocked(addr.ip(), header_dev_id.as_deref())
+    {
+        return ListenerAuthResult::Blocked;
+    }
+
+    if !state.pairing.pin_required() {
+        return ListenerAuthResult::Allowed {
+            device_id: header_dev_id,
+        };
+    }
+
+    if let Some(tok) = extract_header_token(headers) {
+        return match state
+            .pairing
+            .validate_token(&tok, addr.ip(), header_dev_id.as_deref())
+        {
+            TokenCheck::Valid { device_id, .. } => ListenerAuthResult::Allowed {
+                device_id: Some(device_id),
+            },
+            TokenCheck::Blocked => ListenerAuthResult::Blocked,
+            TokenCheck::InvalidOrRevoked => ListenerAuthResult::Unauthorized,
+        };
+    }
+
+    if let Some(cookie_tok) = extract_session_cookie(headers) {
+        let origin_ok = if is_ws {
+            verify_cookie_ws_origin(headers)
+        } else {
+            verify_cookie_http_origin(headers)
+        };
+        if !origin_ok {
+            warn!(
+                "Rejected cookie-authenticated listener request from {addr} due to invalid/missing Origin"
+            );
+            return ListenerAuthResult::OriginForbidden;
+        }
+        return match state
+            .pairing
+            .validate_token(&cookie_tok, addr.ip(), header_dev_id.as_deref())
+        {
+            TokenCheck::Valid { device_id, .. } => ListenerAuthResult::Allowed {
+                device_id: Some(device_id),
+            },
+            TokenCheck::Blocked => ListenerAuthResult::Blocked,
+            TokenCheck::InvalidOrRevoked => ListenerAuthResult::Unauthorized,
+        };
+    }
+
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    if is_ws && is_legacy_mobile_user_agent(ua) {
+        return ListenerAuthResult::LegacyUpdateRequired;
+    }
+
+    ListenerAuthResult::Unauthorized
+}
+
+fn auth_error_response(result: ListenerAuthResult, ua: Option<&str>) -> Response {
+    match result {
+        ListenerAuthResult::Blocked => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "kicked": true,
+                "blocked": true,
+                "code": "blocked",
+                "error": "This device was blocked by the host. Allow it on the desktop app to reconnect."
+            })),
+        )
+            .into_response(),
+        ListenerAuthResult::OriginForbidden => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "origin_forbidden",
+                "error": "Cross-origin cookie request rejected."
+            })),
+        )
+            .into_response(),
+        ListenerAuthResult::Unauthorized | ListenerAuthResult::LegacyUpdateRequired => {
+            let legacy = is_legacy_mobile_user_agent(ua);
+            let msg = if legacy {
+                format!(
+                    "This host requires a pairing PIN. Please update LAN Audio Cast to v{MIN_CLIENT_VERSION}+."
+                )
+            } else {
+                format!(
+                    "Pairing PIN required. Pair with the desktop PIN or update LAN Audio Cast to v{MIN_CLIENT_VERSION}+."
+                )
+            };
+            let code = if legacy {
+                "update_required"
+            } else {
+                "auth_required"
+            };
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "code": code,
+                    "error": msg,
+                    "min_client_version": MIN_CLIENT_VERSION,
+                    "protocol_version": PROTOCOL_VERSION
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                "x-lanaudiocast-min-version",
+                HeaderValue::from_static(MIN_CLIENT_VERSION),
+            );
+            resp
+        }
+        ListenerAuthResult::Allowed { .. } => StatusCode::OK.into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]
 struct StreamMp3Query {
+    #[allow(dead_code)]
     manual: Option<u8>,
 }
 
 async fn stream_mp3_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Query(query): Query<StreamMp3Query>,
+    Query(_query): Query<StreamMp3Query>,
     headers: HeaderMap,
 ) -> Response {
-    if query.manual == Some(1) {
-        state.clear_mp3_kick(addr.ip());
-    } else if state.is_mp3_kicked(addr.ip()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "kicked": true, "error": "Disconnected by host" })),
-        )
-            .into_response();
-    }
-    if !state.ffmpeg_available {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+
+    let device_id = match authenticate_listener_request(&state, addr, &headers, false) {
+        ListenerAuthResult::Allowed { device_id } => device_id,
+        err => return auth_error_response(err, ua),
+    };
+
+    if !state.is_mp3_available() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "MP3 Radio Mode unavailable: ffmpeg not found on host PATH.",
@@ -220,10 +490,8 @@ async fn stream_mp3_handler(
             .into_response();
     }
 
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok());
-    let (client_id, mut kick_rx) = state.register_client(addr.ip(), ua, ClientMode::PocketMp3);
+    let (client_id, mut kick_rx) =
+        state.register_client(addr.ip(), ua, ClientMode::PocketMp3, device_id);
     let mut mp3_rx = state.mp3_tx.subscribe();
     let mut shutdown_rx = state.subscribe_shutdown();
 
@@ -236,7 +504,7 @@ async fn stream_mp3_handler(
                 biased;
 
                 _ = &mut kick_rx => {
-                    debug!("MP3 client {client_id} kicked");
+                    debug!("MP3 client {client_id} disconnected by host");
                     break;
                 }
                 _ = shutdown_rx.changed() => {
@@ -284,7 +552,7 @@ async fn stream_mp3_handler(
 }
 
 async fn ws_audio_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -294,7 +562,43 @@ async fn ws_audio_handler(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    ws.on_upgrade(move |socket| handle_ws_audio(socket, state, addr, ua))
+    match authenticate_listener_request(&state, addr, &headers, true) {
+        ListenerAuthResult::Allowed { device_id } => match ws {
+            Ok(upgrade) => {
+                upgrade.on_upgrade(move |socket| handle_ws_audio(socket, state, addr, ua, device_id))
+            }
+            Err(rejection) => rejection.into_response(),
+        },
+        ListenerAuthResult::LegacyUpdateRequired => match ws {
+            Ok(upgrade) => upgrade.on_upgrade(handle_legacy_ws_update_notice),
+            Err(_) => auth_error_response(ListenerAuthResult::LegacyUpdateRequired, ua.as_deref()),
+        },
+        err => auth_error_response(err, ua.as_deref()),
+    }
+}
+
+/// Legacy pre-0.4.0 mobile apps do not understand HTTP 401 PIN flows, but do display `kicked`
+/// reasons cleanly and stop auto-reconnecting. Send a single update notice and close immediately
+/// without registering the client or exposing any audio/UDP tokens.
+async fn handle_legacy_ws_update_notice(mut socket: WebSocket) {
+    let notice = serde_json::json!({
+        "type": "kicked",
+        "code": "update_required",
+        "min_client_version": MIN_CLIENT_VERSION,
+        "reason": format!(
+            "This host requires a pairing PIN. Please update LAN Audio Cast to v{MIN_CLIENT_VERSION}+."
+        ),
+    })
+    .to_string();
+    let _ = ws_send_timeout(&mut socket, Message::Text(notice.into())).await;
+    let _ = ws_send_timeout(
+        &mut socket,
+        Message::Close(Some(CloseFrame {
+            code: 4000,
+            reason: "update_required".into(),
+        })),
+    )
+    .await;
 }
 
 #[derive(Deserialize)]
@@ -387,9 +691,14 @@ async fn handle_ws_audio(
     state: Arc<AppState>,
     addr: SocketAddr,
     ua: Option<String>,
+    device_id: Option<String>,
 ) {
-    let (client_id, mut kick_rx) =
-        state.register_client(addr.ip(), ua.as_deref(), ClientMode::LowLatencyWs);
+    let (client_id, mut kick_rx) = state.register_client(
+        addr.ip(),
+        ua.as_deref(),
+        ClientMode::LowLatencyWs,
+        device_id,
+    );
     let mut pcm_rx = state.pcm_tx.subscribe();
     let mut shutdown_rx = state.subscribe_shutdown();
     let mut sync_delay_rx = state.subscribe_sync_delay();
@@ -427,18 +736,32 @@ async fn handle_ws_audio(
         tokio::select! {
             biased;
 
-            _ = &mut kick_rx => {
+            reason = &mut kick_rx => {
+                let (msg_type, text_reason, close_code, close_reason) = match reason {
+                    Ok(KickReason::PairingReset) => (
+                        "pairing_reset",
+                        "Host forgot all paired devices — enter the new pairing PIN.",
+                        4001u16,
+                        "pairing_reset",
+                    ),
+                    _ => (
+                        "kicked",
+                        "Blocked by host — allow this device on the desktop app to reconnect.",
+                        4000u16,
+                        "kicked_by_host",
+                    ),
+                };
                 let kick_msg = serde_json::json!({
-                    "type": "kicked",
-                    "reason": "Disconnected by host",
+                    "type": msg_type,
+                    "reason": text_reason,
                 })
                 .to_string();
                 let _ = ws_send_timeout(&mut socket, Message::Text(kick_msg.into())).await;
                 let _ = ws_send_timeout(
                     &mut socket,
                     Message::Close(Some(CloseFrame {
-                        code: 4000,
-                        reason: "kicked_by_host".into(),
+                        code: close_code,
+                        reason: close_reason.into(),
                     })),
                 )
                 .await;
@@ -558,14 +881,24 @@ async fn handle_ws_audio(
 #[derive(Serialize)]
 struct AdminStateResponse {
     status: BroadcastStatusSnapshot,
+    pairing: PairingSnapshot,
     devices: Vec<AudioDeviceInfo>,
     preferred_virtual_sink_id: Option<String>,
     interfaces: Vec<NetworkInterfaceInfo>,
     selected_ip: String,
     listener_url: String,
+    qr_url: String,
     qr_svg: String,
     clients: Vec<ClientInfo>,
     firewall_command: String,
+}
+
+fn build_qr_url(base_url: &str, pairing: &PairingSnapshot) -> String {
+    if pairing.pin_required {
+        format!("{base_url}/#pin={}", pairing.current_pin)
+    } else {
+        base_url.to_string()
+    }
 }
 
 async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
@@ -585,7 +918,9 @@ async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
         .map(|i| i.ip.clone())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let listener_url = format!("http://{}:{}", selected_ip, state.port);
-    let qr_svg = generate_qr_svg(&listener_url);
+    let pairing = state.pairing.snapshot();
+    let qr_url = build_qr_url(&listener_url, &pairing);
+    let qr_svg = generate_qr_svg(&qr_url);
 
     let effective_udp_port = state.udp_audio_port().unwrap_or(UDP_AUDIO_PORT);
     let firewall_command = format!(
@@ -595,11 +930,13 @@ async fn admin_get_state(State(state): State<Arc<AppState>>) -> Response {
 
     Json(AdminStateResponse {
         status: state.status_snapshot(),
+        pairing,
         devices,
         preferred_virtual_sink_id,
         interfaces,
         selected_ip,
         listener_url,
+        qr_url,
         qr_svg,
         clients: state.list_clients(),
         firewall_command,
@@ -695,11 +1032,56 @@ async fn admin_kick_client(
     Path(id): Path<Uuid>,
 ) -> Response {
     if state.kick_client(id) {
-        Json(serde_json::json!({ "kicked": true, "id": id })).into_response()
+        Json(serde_json::json!({
+            "kicked": true,
+            "id": id,
+            "pairing": state.pairing.snapshot()
+        }))
+        .into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "kicked": false, "error": "Client not found" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct PairingConfigRequest {
+    #[serde(default)]
+    pin_required: Option<bool>,
+    #[serde(default)]
+    regenerate_pin: Option<bool>,
+}
+
+async fn admin_pairing_config(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PairingConfigRequest>,
+) -> Json<PairingSnapshot> {
+    if let Some(required) = req.pin_required {
+        state.set_pin_required(required);
+    }
+    if req.regenerate_pin == Some(true) {
+        state.regenerate_pin();
+    }
+    Json(state.pairing.snapshot())
+}
+
+async fn admin_pairing_forget_all(State(state): State<Arc<AppState>>) -> Json<PairingSnapshot> {
+    Json(state.forget_all_devices())
+}
+
+async fn admin_pairing_allow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Some(snap) = state.allow_blocked_device(id) {
+        Json(serde_json::json!({ "allowed": true, "pairing": snap })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "allowed": false, "error": "Blocked device not found" })),
         )
             .into_response()
     }
@@ -740,16 +1122,19 @@ async fn admin_get_qr(
     State(state): State<Arc<AppState>>,
     Query(query): Query<QrQuery>,
 ) -> Response {
-    let Some(url) = format_validated_qr_listener_url(&query.ip, state.port) else {
+    let Some(listener_url) = format_validated_qr_listener_url(&query.ip, state.port) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Invalid IP address or hostname" })),
         )
             .into_response();
     };
-    let qr_svg = generate_qr_svg(&url);
+    let pairing = state.pairing.snapshot();
+    let qr_url = build_qr_url(&listener_url, &pairing);
+    let qr_svg = generate_qr_svg(&qr_url);
     Json(serde_json::json!({
-        "listener_url": url,
+        "listener_url": listener_url,
+        "qr_url": qr_url,
         "qr_svg": qr_svg,
     }))
     .into_response()
@@ -957,33 +1342,200 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp3_stream_enforces_kick_cooldown_until_manual_reconnect() {
+    async fn mp3_stream_auth_and_kick_block_lifecycle() {
         let state = AppState::new(8080);
+        state.enable_test_mp3_stream(true);
+        let pin = state.pairing.current_pin();
+        let desktop_token = state.desktop_token.clone();
         let client_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 88));
-        let (id, _kick) = state.register_client(client_ip, Some("Android"), ClientMode::PocketMp3);
-        assert!(state.kick_client(id));
-
         let app = build_router(Arc::clone(&state));
-        let mut auto_retry = HttpRequest::builder()
+
+        // 1. Missing token -> 401
+        let mut missing_req = HttpRequest::builder()
             .uri("/stream.mp3")
             .body(Body::empty())
             .unwrap();
-        auto_retry
+        missing_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55000)));
+        assert_eq!(
+            app.clone().oneshot(missing_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Wrong token -> 401
+        let mut wrong_req = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("x-listener-token", "not-a-valid-token")
+            .body(Body::empty())
+            .unwrap();
+        wrong_req
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(client_ip, 55001)));
-        let blocked = app.clone().oneshot(auto_retry).await.unwrap();
-        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            app.clone().oneshot(wrong_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 3. Pair with PIN -> receives token + HttpOnly SameSite=Strict cookie
+        let mut pair_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://192.168.1.10:8080")
+            .body(Body::from(format!(
+                r#"{{"pin":"{pin}","device_id":"phone-88","device_name":"Phone 88"}}"#
+            )))
+            .unwrap();
+        pair_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55002)));
+        let pair_resp = app.clone().oneshot(pair_req).await.unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+        let set_cookie = pair_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("Set-Cookie present")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let pair_bytes = pair_resp.into_body().collect().await.unwrap().to_bytes();
+        let pair_json: serde_json::Value = serde_json::from_slice(&pair_bytes).unwrap();
+        let listener_token = pair_json["token"].as_str().unwrap().to_string();
+
+        // 4. Valid header token -> 200 OK audio/mpeg
+        let mut valid_hdr_req = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("x-listener-token", &listener_token)
+            .header("x-device-id", "phone-88")
+            .body(Body::empty())
+            .unwrap();
+        valid_hdr_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55003)));
+        let ok_resp = app.clone().oneshot(valid_hdr_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "audio/mpeg"
+        );
+        drop(ok_resp);
+
+        // 5. Cookie auth with mismatched Origin -> 403 Forbidden
+        let mut bad_origin_cookie = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://evil.example")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={listener_token}"))
+            .body(Body::empty())
+            .unwrap();
+        bad_origin_cookie
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55004)));
+        assert_eq!(
+            app.clone().oneshot(bad_origin_cookie).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 6. Cookie auth with matching Origin -> 200 OK
+        let mut good_origin_cookie = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://192.168.1.10:8080")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={listener_token}"))
+            .body(Body::empty())
+            .unwrap();
+        good_origin_cookie
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55005)));
+        let cookie_ok = app.clone().oneshot(good_origin_cookie).await.unwrap();
+        assert_eq!(cookie_ok.status(), StatusCode::OK);
+
+        // 7. Kick active MP3 client -> blocked even with ?manual=1 AND cannot re-pair until allowed!
+        let active_id = state.list_clients()[0].id;
+        assert!(state.kick_client(active_id));
+        drop(cookie_ok);
 
         let mut manual_retry = HttpRequest::builder()
             .uri("/stream.mp3?manual=1")
+            .header("x-listener-token", &listener_token)
+            .header("x-device-id", "phone-88")
             .body(Body::empty())
             .unwrap();
         manual_retry
             .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::new(client_ip, 55002)));
-        let cleared = app.oneshot(manual_retry).await.unwrap();
-        // Kick cleared -> now fails only with 503 because host broadcast is idle in unit test
-        assert_eq!(cleared.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!state.is_mp3_kicked(client_ip));
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55006)));
+        assert_eq!(
+            app.clone().oneshot(manual_retry).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Re-pair attempt while blocked -> 403 Forbidden
+        let mut blocked_pair = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"pin":"{pin}","device_id":"phone-88"}}"#
+            )))
+            .unwrap();
+        blocked_pair
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55007)));
+        assert_eq!(
+            app.clone().oneshot(blocked_pair).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Desktop explicitly allows the blocked device -> old token stays revoked (401), new pair succeeds (200)
+        let block_id = state.pairing.snapshot().blocked_devices[0].id;
+        let mut allow_req = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/api/admin/pairing/allow/{block_id}"))
+            .header("x-desktop-token", &desktop_token)
+            .body(Body::empty())
+            .unwrap();
+        allow_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55008))));
+        assert_eq!(
+            app.clone().oneshot(allow_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Old token was revoked on kick -> 401
+        let mut revoked_req = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("x-listener-token", &listener_token)
+            .header("x-device-id", "phone-88")
+            .body(Body::empty())
+            .unwrap();
+        revoked_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55009)));
+        assert_eq!(
+            app.clone().oneshot(revoked_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Re-pairing now succeeds -> 200
+        let mut repair_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"pin":"{pin}","device_id":"phone-88"}}"#
+            )))
+            .unwrap();
+        repair_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(client_ip, 55010)));
+        assert_eq!(
+            app.oneshot(repair_req).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 }

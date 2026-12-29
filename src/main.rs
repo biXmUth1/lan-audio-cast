@@ -139,7 +139,7 @@ fn main() -> Result<()> {
 }
 
 fn run_app(opts: CliOptions) -> Result<()> {
-    let state = AppState::new(opts.port);
+    let state = AppState::new_persistent(opts.port);
 
     // Ctrl+C handler: stop broadcast & restore Windows speakers cleanly.
     {

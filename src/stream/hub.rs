@@ -23,7 +23,14 @@ use crate::audio::{
     SharedAudioControls, DEFAULT_SYNC_DELAY_MS, MAX_SYNC_DELAY_MS, MIN_SYNC_DELAY_MS,
     TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
+use crate::server::auth::{PairingManager, PairingSnapshot};
 use crate::stream::mp3_encoder::{is_ffmpeg_available, spawn_mp3_encoder, Mp3EncoderHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KickReason {
+    KickedByHost,
+    PairingReset,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +65,8 @@ pub struct ClientInfo {
 
 struct ClientEntry {
     info: ClientInfo,
-    kick_tx: Option<oneshot::Sender<()>>,
+    device_id: Option<String>,
+    kick_tx: Option<oneshot::Sender<KickReason>>,
     last_telemetry_broadcast: Option<Instant>,
     udp_token: Option<u64>,
     udp_addr: Option<SocketAddr>,
@@ -114,6 +122,7 @@ pub enum AdminEvent {
     Viz(AudioVizFrame),
     Status(BroadcastStatusSnapshot),
     Clients { clients: Vec<ClientInfo> },
+    Pairing(PairingSnapshot),
 }
 
 struct ActiveSession {
@@ -132,6 +141,7 @@ struct ActiveSession {
 pub struct AppState {
     pub port: u16,
     pub desktop_token: String,
+    pub pairing: PairingManager,
     pub pcm_tx: broadcast::Sender<PcmChunk>,
     pub mp3_tx: broadcast::Sender<Bytes>,
     pub admin_tx: broadcast::Sender<AdminEvent>,
@@ -148,12 +158,24 @@ pub struct AppState {
     seq_counter: Arc<AtomicU32>,
     session: Mutex<Option<ActiveSession>>,
     clients: RwLock<HashMap<Uuid, ClientEntry>>,
-    kicked_mp3_ips: RwLock<HashMap<IpAddr, Instant>>,
     shutdown_tx: watch::Sender<bool>,
+    #[cfg(test)]
+    test_live: AtomicBool,
+    #[cfg(test)]
+    test_ffmpeg_override: AtomicBool,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(port: u16) -> Arc<Self> {
+        Self::build(port, PairingManager::new_in_memory())
+    }
+
+    pub fn new_persistent(port: u16) -> Arc<Self> {
+        Self::build(port, PairingManager::load_default())
+    }
+
+    fn build(port: u16, pairing: PairingManager) -> Arc<Self> {
         let (pcm_tx, _) = broadcast::channel(128);
         let (mp3_tx, _) = broadcast::channel(128);
         let (admin_tx, _) = broadcast::channel(96);
@@ -171,6 +193,7 @@ impl AppState {
         Arc::new(Self {
             port,
             desktop_token: Uuid::new_v4().to_string(),
+            pairing,
             pcm_tx,
             mp3_tx,
             admin_tx,
@@ -187,9 +210,26 @@ impl AppState {
             seq_counter: Arc::new(AtomicU32::new(1)),
             session: Mutex::new(None),
             clients: RwLock::new(HashMap::new()),
-            kicked_mp3_ips: RwLock::new(HashMap::new()),
             shutdown_tx,
+            #[cfg(test)]
+            test_live: AtomicBool::new(false),
+            #[cfg(test)]
+            test_ffmpeg_override: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub fn enable_test_mp3_stream(&self, enabled: bool) {
+        self.test_live.store(enabled, Ordering::Relaxed);
+        self.test_ffmpeg_override.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_mp3_available(&self) -> bool {
+        #[cfg(test)]
+        if self.test_ffmpeg_override.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.ffmpeg_available
     }
 
     pub fn set_udp_audio_port(&self, port: u16) {
@@ -359,6 +399,10 @@ impl AppState {
     }
 
     pub fn is_live(&self) -> bool {
+        #[cfg(test)]
+        if self.test_live.load(Ordering::Relaxed) {
+            return true;
+        }
         self.session.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
@@ -674,7 +718,8 @@ impl AppState {
         ip: IpAddr,
         user_agent: Option<&str>,
         mode: ClientMode,
-    ) -> (Uuid, oneshot::Receiver<()>) {
+        device_id: Option<String>,
+    ) -> (Uuid, oneshot::Receiver<KickReason>) {
         let id = Uuid::new_v4();
         let (kick_tx, kick_rx) = oneshot::channel();
         let now = SystemTime::now()
@@ -689,7 +734,7 @@ impl AppState {
 
         let info = ClientInfo {
             id,
-            ip: ip.to_string(),
+            ip: ip.to_canonical().to_string(),
             device_label: parse_user_agent(user_agent.unwrap_or("")),
             mode,
             connected_at_unix: now,
@@ -702,6 +747,7 @@ impl AppState {
                 id,
                 ClientEntry {
                     info,
+                    device_id,
                     kick_tx: Some(kick_tx),
                     last_telemetry_broadcast: None,
                     udp_token,
@@ -728,6 +774,9 @@ impl AppState {
         if let Ok(mut map) = self.clients.write() {
             for entry in map.values_mut() {
                 if entry.udp_token == Some(token) && !entry.udp_fallback {
+                    if self.pairing.is_blocked(peer_ip, entry.device_id.as_deref()) {
+                        return false;
+                    }
                     let ip_matches = entry
                         .info
                         .ip
@@ -845,47 +894,106 @@ impl AppState {
     }
 
     pub fn kick_client(&self, id: Uuid) -> bool {
-        let entry = {
+        let mut to_disconnect: Vec<ClientEntry> = Vec::new();
+        let target_meta = {
             let mut map = self.clients.write().unwrap();
-            map.remove(&id)
+            let Some(primary) = map.remove(&id) else {
+                return false;
+            };
+            let target_ip = primary
+                .info
+                .ip
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical());
+            let target_dev = primary.device_id.clone();
+            let target_label = primary.info.device_label.clone();
+            to_disconnect.push(primary);
+
+            // Also disconnect any sibling sessions from the same device_id or IP.
+            let sibling_ids: Vec<Uuid> = map
+                .iter()
+                .filter_map(|(&cid, e)| {
+                    let same_dev = target_dev
+                        .as_deref()
+                        .map(|d| e.device_id.as_deref() == Some(d))
+                        .unwrap_or(false);
+                    let same_ip = target_ip
+                        .zip(
+                            e.info
+                                .ip
+                                .parse::<IpAddr>()
+                                .ok()
+                                .map(|ip| ip.to_canonical()),
+                        )
+                        .map(|(a, b)| a == b)
+                        .unwrap_or(false);
+                    (same_dev || same_ip).then_some(cid)
+                })
+                .collect();
+            for sid in sibling_ids {
+                if let Some(sib) = map.remove(&sid) {
+                    to_disconnect.push(sib);
+                }
+            }
+
+            (target_ip, target_dev, target_label)
         };
-        if let Some(mut entry) = entry {
-            if entry.info.mode == ClientMode::PocketMp3 {
-                if let Ok(ip) = entry.info.ip.parse::<IpAddr>() {
-                    if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
-                        kicks.retain(|_, ts| ts.elapsed() <= Duration::from_secs(12));
-                        kicks.insert(ip.to_canonical(), Instant::now());
-                    }
-                }
-            }
+
+        if let Some(ip) = target_meta.0 {
+            let snap = self
+                .pairing
+                .block_device(target_meta.1.as_deref(), ip, &target_meta.2);
+            let _ = self.admin_tx.send(AdminEvent::Pairing(snap));
+        }
+
+        for mut entry in to_disconnect {
             if let Some(tx) = entry.kick_tx.take() {
-                let _ = tx.send(());
-            }
-            self.recompute_fleet_sync_delay();
-            self.broadcast_clients();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn is_mp3_kicked(&self, ip: IpAddr) -> bool {
-        let canonical = ip.to_canonical();
-        if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
-            if let Some(at) = kicks.get(&canonical).copied() {
-                if at.elapsed() <= Duration::from_secs(12) {
-                    return true;
-                }
-                kicks.remove(&canonical);
+                let _ = tx.send(KickReason::KickedByHost);
             }
         }
-        false
+        self.recompute_fleet_sync_delay();
+        self.broadcast_clients();
+        true
     }
 
-    pub fn clear_mp3_kick(&self, ip: IpAddr) {
-        if let Ok(mut kicks) = self.kicked_mp3_ips.write() {
-            kicks.remove(&ip.to_canonical());
+    pub fn set_pin_required(&self, required: bool) -> PairingSnapshot {
+        let snap = self.pairing.set_pin_required(required);
+        let _ = self.admin_tx.send(AdminEvent::Pairing(snap.clone()));
+        snap
+    }
+
+    pub fn regenerate_pin(&self) -> PairingSnapshot {
+        let snap = self.pairing.regenerate_pin();
+        let _ = self.admin_tx.send(AdminEvent::Pairing(snap.clone()));
+        snap
+    }
+
+    pub fn allow_blocked_device(&self, block_id: Uuid) -> Option<PairingSnapshot> {
+        let snap = self.pairing.allow_blocked_device(block_id)?;
+        let _ = self.admin_tx.send(AdminEvent::Pairing(snap.clone()));
+        Some(snap)
+    }
+
+    pub fn forget_all_devices(&self) -> PairingSnapshot {
+        let snap = self.pairing.forget_all_devices();
+        let drained: Vec<ClientEntry> = {
+            let mut map = self.clients.write().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for mut entry in drained {
+            if let Some(tx) = entry.kick_tx.take() {
+                let _ = tx.send(KickReason::PairingReset);
+            }
         }
+        self.recompute_fleet_sync_delay();
+        self.broadcast_clients();
+        let _ = self.admin_tx.send(AdminEvent::Pairing(snap.clone()));
+        snap
+    }
+
+    pub fn notify_pairing_updated(&self, snap: PairingSnapshot) {
+        let _ = self.admin_tx.send(AdminEvent::Pairing(snap));
     }
 
     pub fn list_clients(&self) -> Vec<ClientInfo> {
@@ -956,11 +1064,13 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
             Some("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1"),
             ClientMode::PocketMp3,
+            Some("iphone-dev-1".into()),
         );
         let (id2, _kick2) = state.register_client(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)),
             Some("Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/120.0.0.0 Mobile Safari/537.36"),
             ClientMode::LowLatencyWs,
+            Some("android-dev-2".into()),
         );
 
         let clients = state.list_clients();
@@ -973,8 +1083,11 @@ mod tests {
             .any(|c| c.id == id2 && c.device_label == "Android · Chrome"));
 
         assert!(state.kick_client(id1));
-        assert!(kick1.try_recv().is_ok(), "Kick signal should fire immediately");
+        assert_eq!(kick1.try_recv(), Ok(KickReason::KickedByHost));
         assert_eq!(state.list_clients().len(), 1);
+        assert!(state
+            .pairing
+            .is_blocked(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), Some("iphone-dev-1")));
 
         state.unregister_client(id2);
         assert_eq!(state.list_clients().len(), 0);
@@ -985,8 +1098,9 @@ mod tests {
         let state = AppState::new(8080);
         let (id, _kick) = state.register_client(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
-            Some("LanAudioCast-Android/1.0"),
+            Some("LanAudioCast-Android/0.4.0"),
             ClientMode::LowLatencyWs,
+            Some("pixel-8-pro".into()),
         );
         assert_eq!(state.list_clients()[0].device_label, "Android App");
 
@@ -1017,14 +1131,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mp3_kick_enforces_cooldown_until_manual_retry() {
+    async fn kick_blocks_client_until_explicitly_allowed_on_desktop() {
         let state = AppState::new(8080);
         let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
-        let (id, _kick) = state.register_client(ip, Some("Android"), ClientMode::PocketMp3);
+        let (id, _kick) = state.register_client(
+            ip,
+            Some("Android"),
+            ClientMode::PocketMp3,
+            Some("dev-77".into()),
+        );
         assert!(state.kick_client(id));
-        assert!(state.is_mp3_kicked(ip));
-        state.clear_mp3_kick(ip);
-        assert!(!state.is_mp3_kicked(ip));
+        assert!(state.pairing.is_blocked(ip, Some("dev-77")));
+
+        let block_id = state.pairing.snapshot().blocked_devices[0].id;
+        assert!(state.allow_blocked_device(block_id).is_some());
+        assert!(!state.pairing.is_blocked(ip, Some("dev-77")));
     }
 
     #[tokio::test]
@@ -1032,8 +1153,12 @@ mod tests {
         let state = AppState::new(8080);
         let owner_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
         let spoof_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
-        let (id, _kick) =
-            state.register_client(owner_ip, Some("LanAudioCast-Android/1.0"), ClientMode::LowLatencyWs);
+        let (id, _kick) = state.register_client(
+            owner_ip,
+            Some("LanAudioCast-Android/0.4.0"),
+            ClientMode::LowLatencyWs,
+            Some("owner-dev".into()),
+        );
         let token = state.client_udp_token(id).expect("ws client gets udp token");
 
         assert!(
@@ -1048,5 +1173,10 @@ mod tests {
         );
         assert!(state.is_client_using_udp(id));
         assert_eq!(state.active_udp_peers(), vec![SocketAddr::new(owner_ip, 55_555)]);
+
+        // Kicking the client immediately revokes its UDP token and drops it from active_udp_peers.
+        assert!(state.kick_client(id));
+        assert!(!state.refresh_udp_peer(token, SocketAddr::new(owner_ip, 55_555)));
+        assert!(state.active_udp_peers().is_empty());
     }
 }
