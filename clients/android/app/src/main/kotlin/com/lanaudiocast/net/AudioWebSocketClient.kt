@@ -17,12 +17,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -59,6 +61,19 @@ class AudioWebSocketClient(
 ) {
     companion object {
         const val CLOSE_CODE_KICKED = 4000
+
+        internal fun encodeTelemetryJson(deviceName: String, snap: TelemetrySnapshot): String {
+            return buildJsonObject {
+                put("type", "client_telemetry")
+                put("client_kind", "android_native")
+                put("device_name", deviceName)
+                put("output_route", snap.route.type.protocolKey)
+                put("output_name", snap.route.name)
+                put("hw_latency_ms", if (snap.hwLatencyMs.isFinite()) (snap.hwLatencyMs * 10.0).toInt() / 10.0 else 0.0)
+                put("sync_error_ms", if (snap.syncErrorMs.isFinite()) (snap.syncErrorMs * 100.0).toInt() / 100.0 else 0.0)
+                put("rtt_ms", if (snap.rttMs.isFinite()) (snap.rttMs * 10.0).toInt() / 10.0 else 0.0)
+            }.toString()
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -218,19 +233,8 @@ class AudioWebSocketClient(
             delay(500L)
             while (isActive && activeSocket.get() === ws) {
                 val snap = provider()
-                val deviceName = escapeJson(Build.MODEL ?: "Android Phone")
-                val outName = escapeJson(snap.route.name)
-                val payload = buildString {
-                    append("""{"type":"client_telemetry",""")
-                    append(""""client_kind":"android_native",""")
-                    append(""""device_name":"$deviceName",""")
-                    append(""""output_route":"${snap.route.type.protocolKey}",""")
-                    append(""""output_name":"$outName",""")
-                    append(""""hw_latency_ms":${"%.1f".format(java.util.Locale.US, snap.hwLatencyMs)},""")
-                    append(""""sync_error_ms":${"%.2f".format(java.util.Locale.US, snap.syncErrorMs)},""")
-                    append(""""rtt_ms":${"%.1f".format(java.util.Locale.US, snap.rttMs)}}""")
-                }
-                ws.send(payload)
+                val deviceName = Build.MODEL ?: "Android Phone"
+                ws.send(encodeTelemetryJson(deviceName, snap))
                 delay(1_000L)
             }
         }
@@ -304,7 +308,4 @@ class AudioWebSocketClient(
 
     private fun userAgent(): String =
         "LanAudioCast-Android/${BuildConfig.VERSION_NAME} (${Build.MODEL}; Android ${Build.VERSION.RELEASE})"
-
-    private fun escapeJson(raw: String): String =
-        raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }
