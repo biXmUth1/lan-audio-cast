@@ -72,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -618,6 +620,11 @@ fun SearchExpandBar(
             enter = expandHorizontally(spring(dampingRatio = 0.78f, stiffness = 420f)) + fadeIn(),
             exit = shrinkHorizontally(spring(dampingRatio = 0.82f, stiffness = 460f)) + fadeOut(),
         ) {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                delay(120)
+                runCatching { focusRequester.requestFocus() }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.width(210.dp),
@@ -645,7 +652,9 @@ fun SearchExpandBar(
                             imeAction = ImeAction.Go,
                         ),
                         keyboardActions = KeyboardActions(onGo = { onSubmit() }),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
                     )
                 }
                 if (query.isNotBlank()) {
