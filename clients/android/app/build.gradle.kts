@@ -19,11 +19,19 @@ android {
   signingConfigs {
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     if (!keystorePath.isNullOrBlank()) {
+      val ksPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+      val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
+      val keyPass = System.getenv("ANDROID_KEY_PASSWORD")
+      if (ksPassword.isNullOrBlank() || ksAlias.isNullOrBlank() || keyPass.isNullOrBlank()) {
+        throw org.gradle.api.GradleException(
+          "ANDROID_KEYSTORE_PATH is set, but ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD is missing."
+        )
+      }
       create("release") {
         storeFile = file(keystorePath)
-        storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-        keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
-        keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+        storePassword = ksPassword
+        keyAlias = ksAlias
+        keyPassword = keyPass
       }
     }
   }

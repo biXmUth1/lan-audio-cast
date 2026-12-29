@@ -62,3 +62,111 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+  android-signed-release-check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Validate required Android signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -z "${ANDROID_KEYSTORE_BASE64}" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${ANDROID_KEY_ALIAS}" ] && missing+=("ANDROID_KEY_ALIAS")
+          [ -z "${ANDROID_KEY_PASSWORD}" ] && missing+=("ANDROID_KEY_PASSWORD")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing required Android release signing secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android SDK 36 & licenses
+        shell: bash
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          fi
+
+      - name: Decode Android release signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > "${RUNNER_TEMP}/release.jks"
+          if [ ! -s "${RUNNER_TEMP}/release.jks" ]; then
+            echo "::error::Decoded Android keystore is empty."
+            exit 1
+          fi
+          chmod 600 "${RUNNER_TEMP}/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed Android release APK (no publish)
+        working-directory: clients/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify APK signature and compare certificate SHA-256 fingerprint
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          APK="clients/android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Signed release APK missing at $APK"
+            exit 1
+          fi
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          CERTS="$("${APKSIGNER}" verify --verbose --print-certs "$APK")"
+          echo "${CERTS}" | grep -E "^(Verifies|Verified using|Signer #1 certificate DN:|Signer #1 certificate SHA-256 digest:|Signer #1 certificate SHA-1 digest:)"
+          if echo "${CERTS}" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK was signed with an Android Debug certificate!"
+            exit 1
+          fi
+          APK_SHA256="$(echo "${CERTS}" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}')"
+          KS_SHA256="$(keytool -list -v -keystore "${ANDROID_KEYSTORE_PATH}" -alias "${ANDROID_KEY_ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD | awk '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')"
+          if [ -z "${APK_SHA256}" ] || [ -z "${KS_SHA256}" ]; then
+            echo "::error::Could not extract SHA-256 certificate fingerprints."
+            exit 1
+          fi
+          echo "APK_CERT_SHA256=${APK_SHA256}"
+          echo "KEYSTORE_CERT_SHA256=${KS_SHA256}"
+          if [ "${APK_SHA256}" != "${KS_SHA256}" ]; then
+            echo "::error::APK certificate SHA-256 does not match keystore certificate SHA-256!"
+            exit 1
+          fi
+          echo "Certificate SHA-256 fingerprint verified: APK matches release keystore."
+
+      - name: Remove temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release.jks"

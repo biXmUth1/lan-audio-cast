@@ -119,6 +119,8 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 Open **LAN Audio Cast** on your phone while connected to the same Wi-Fi network — your Windows host appears automatically under **Nearby on Wi-Fi** (or tap **IP / QR** to scan the desktop **Pair phones** QR code).
 
+> **Upgrading from `v0.3.0` on Android:** `v0.3.0` users must uninstall the old app once before installing `v0.4.0`, because `v0.4.0` switches to a permanent release signing key. Future updates from `v0.4.0` onward install in-place via the in-app updater.
+
 ### iOS App (Native CoreAudio)
 
 **Prerequisites:** macOS with Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).

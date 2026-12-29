@@ -4,6 +4,9 @@ All notable changes to **LAN Audio Cast** are documented in this file.
 
 ## [0.4.0] — 2026-12-29
 
+### Important Upgrade Note (Android)
+- **`v0.3.0` users must uninstall the old Android app once before installing `v0.4.0`.** Starting with `v0.4.0`, release APKs are signed with a permanent release key (previous `v0.3.0` builds used an ephemeral debug key, so Android blocks in-place signature changes). All future updates after `v0.4.0` will install in-place via the in-app updater.
+
 ### Added
 - **Pairing PIN Access Control Across Every Listener Path (`src/server/auth.rs`, `src/server/mod.rs`, `web/`, Android, iOS):**
   - **Require pairing PIN (ON by default):** Protects `/ws/audio`, UDP `:48292`, `/stream.mp3`, and the browser receiver. Note: access control only — LAN audio traffic remains unencrypted for sub-millisecond Wi-Fi sync.

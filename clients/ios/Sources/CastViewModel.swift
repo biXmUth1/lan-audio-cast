@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import SwiftUI
+import UIKit
 
 @MainActor
 final class CastViewModel: ObservableObject {
