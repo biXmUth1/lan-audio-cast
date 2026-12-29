@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -170,7 +170,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let byte_len = utf16.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        OpenClipboard(HWND::default()).context("OpenClipboard failed")?;
+        OpenClipboard(None).context("OpenClipboard failed")?;
         let res = (|| -> Result<()> {
             EmptyClipboard().context("EmptyClipboard failed")?;
             let hmem: HGLOBAL =
@@ -181,7 +181,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
             }
             std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0))
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)))
                 .context("SetClipboardData failed")?;
             Ok(())
         })();

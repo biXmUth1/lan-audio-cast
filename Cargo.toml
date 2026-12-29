@@ -6,7 +6,7 @@ description = "Native Windows desktop app streaming laptop audio over Wi-Fi to m
 
 [dependencies]
 anyhow = "1.0"
-axum = { version = "0.8", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws"] }
 bytes = "1.10"
 ctrlc = "3.4"
 futures-util = "0.3"
@@ -24,7 +24,7 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 wry = "0.58"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Media_Audio",
@@ -40,7 +40,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "0.58"
+windows-core = "0.62"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
