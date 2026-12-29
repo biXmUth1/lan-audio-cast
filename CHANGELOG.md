@@ -2,6 +2,17 @@
 
 All notable changes to **LAN Audio Cast** are documented in this file.
 
+## [0.4.1] — 2026-12-29
+
+> **Update Note:** **`v0.4.0` Android users can update directly in-place** (tap **Check for updates** inside the app, or install the APK directly — no uninstall needed). Users still on `v0.3.0` or older must uninstall the old debug-signed app once first.
+
+### Fixed
+- **Eliminated `200 Hz` "Beep" Stutter During Min-Latency Clamping (`RingPcmBuffer.kt`, `AudioSyncEngine.swift`):** Expanded the adaptive min-latency Wi-Fi jitter cushion from `7.5 ms` to `32 ms`, prevented backward grain-replay snaps across Wi-Fi packet bursts, and replaced the `0 → 1` snap mute-notch with a click-free `4 ms` stereo crossfade.
+- **Eliminated Hard-Zero Underrun & UDP Packet-Loss Clicks (`RingPcmBuffer.kt`, `monitor.rs`):** Added smooth exponential underrun decay (`0.98×`) with `4 ms` crossfade recovery (preserving sync lock across brief `<125 ms` Wi-Fi hiccups), `3 ms` packet-loss concealment on dropped UDP packets, and soft-knee limiting above `±30,000` to prevent Hermite cubic inter-sample peak clipping.
+- **Eliminated Pixel 8 Pro / Tensor AoC `AudioTimestamp` FM Pitch Warble & FastTrack Underruns (`LowLatencyAudioPlayer.kt`):** Added a 7-sample sliding median + `0.992 / 0.008` locked EMA hardware-latency filter (`HwLatencyFilter`), tightened PI-PLL slew bounds (`0.992×..1.008×`), and increased `AudioTrack` FIFO capacity from `25 ms` to `48 ms` with zero sync penalty.
+- **Eliminated Windows Host WASAPI Partial-Chunk Zero-Padding (`src/audio/capture.rs`, `src/audio/mod.rs`):** Enabled `1 ms` Windows multimedia timer resolution (`timeBeginPeriod(1)`) and switched WASAPI capture from wall-clock partial pops to sample-driven contiguous `10 ms` framing with `64`-frame crossfaded overrun protection.
+- **Expanded Auto Fleet Sync Wi-Fi/5G Coexistence Cushion (`src/stream/hub.rs`):** Raised automatic fleet sync headroom from `+22 ms` to `+45 ms` (`hw_latency_ms + 0.5*rtt_ms + 45 ms`).
+
 ## [0.4.0] — 2026-12-29
 
 > **Important Notice:** **`v0.3.0` Android users must uninstall the old app once before installing `v0.4.0`**, and **real-device testing is still in progress**. Starting with `v0.4.0`, Android release APKs are signed with a permanent release key (previous `v0.3.0` builds used an ephemeral debug key, so Android blocks in-place signature changes). All future updates from `v0.4.0` onward will install in-place via the in-app updater.

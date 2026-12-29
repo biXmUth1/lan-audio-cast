@@ -42,6 +42,45 @@ pub fn server_now_us() -> i64 {
         .as_micros() as i64
 }
 
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+/// RAII guard that requests 1 ms Windows multimedia timer resolution so audio
+/// threads wake accurately instead of stalling on the default 15.6 ms OS tick.
+pub struct MmTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl MmTimerGuard {
+    pub fn new_1ms() -> Self {
+        #[cfg(windows)]
+        {
+            let active = unsafe { timeBeginPeriod(1) == 0 };
+            Self { active }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for MmTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {

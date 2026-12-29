@@ -352,19 +352,79 @@ fn capture_loop<F, V, D, C>(
     D: FnMut(String, String),
     C: FnMut(ChirpScheduleEvent),
 {
+    let _timer_guard = super::MmTimerGuard::new_1ms();
     let mut active: Option<ActiveWasapi> = Some(initial);
-    let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 6);
+    let mut queue: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_CHUNK * 16);
     let mut scratch_stereo = Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4);
     let mut resampler = StreamResampler::new(TARGET_SAMPLE_RATE);
     let mut delay_line = TapeDelayLine::new();
     let mut analyzer = AudioAnalyzer::new();
 
     let tick = Duration::from_millis(FRAME_DURATION_MS);
-    let mut next_deadline = Instant::now() + tick;
+    let mut last_wasapi_samples_at = Instant::now();
+    let mut last_chunk_emitted_at = Instant::now();
+    let mut last_emitted_ts_us: i64 = 0;
+    let mut last_sample_pair: [i16; 2] = [0, 0];
     let mut last_default_poll = Instant::now();
     let mut last_reopen_attempt = Instant::now() - Duration::from_secs(1);
     let mut consecutive_reopen_failures: u32 = 0;
     let mut viz_decimator: u32 = 0;
+
+    let mut emit_chunk = |frame_samples: &mut [i16], capture_ts_us: i64| {
+        // 1. Tap pre-delay laptop input energy
+        let input_rms = compute_mono_rms(frame_samples);
+
+        // 2. Run Analog Tape-Glide Master Delay (0..=5000 ms, Hermite cubic varispeed)
+        let target_delay_ms = controls.target_delay_ms();
+        let glide_speed = controls.glide_speed();
+        let delay_tel =
+            delay_line.process_interleaved_i16(frame_samples, target_delay_ms, glide_speed);
+        controls.store_delay_telemetry(delay_tel.current_delay_ms, delay_tel.tape_rate);
+
+        // 3. Apply Master Gain / Mute & measure post-delay stereo VU levels
+        let gain = controls.gain();
+        let muted = controls.is_muted();
+        let levels = apply_gain_and_measure(frame_samples, gain, muted);
+
+        if let Some(chirp_ev) = controls
+            .chirp
+            .mix_into_chunk(frame_samples, capture_ts_us)
+        {
+            on_chirp(chirp_ev);
+        }
+
+        let mut buf = BytesMut::with_capacity(SAMPLES_PER_CHUNK * 2);
+        for &sample in frame_samples.iter() {
+            buf.put_i16_le(sample);
+        }
+
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+
+        on_chunk(PcmChunk {
+            seq,
+            sample_rate: TARGET_SAMPLE_RATE,
+            capture_ts_us,
+            pcm_bytes: buf.freeze(),
+        });
+
+        // 4. Smart Idle: compute 32-band FFT + 64-pt waveform at ~50 Hz (every 2nd 10ms frame)
+        viz_decimator = viz_decimator.wrapping_add(1);
+        if controls.is_window_visible() && (viz_decimator & 1 == 0) {
+            let (spectrum, waveform) = analyzer.analyze_interleaved_i16(frame_samples);
+            on_viz(AudioVizFrame {
+                left_rms: levels.left_rms,
+                right_rms: levels.right_rms,
+                left_peak: levels.left_peak,
+                right_peak: levels.right_peak,
+                input_rms: if muted { 0.0 } else { input_rms },
+                spectrum,
+                waveform,
+                current_delay_ms: delay_tel.current_delay_ms,
+                target_delay_ms,
+                tape_rate: delay_tel.tape_rate,
+            });
+        }
+    };
 
     while !stop_flag.load(Ordering::Relaxed) {
         let now_loop = Instant::now();
@@ -386,6 +446,7 @@ fn capture_loop<F, V, D, C>(
                     }
                     queue.clear();
                     resampler.reset();
+                    last_sample_pair = [0, 0];
                     last_reopen_attempt = now_loop - Duration::from_secs(1);
                 }
             }
@@ -437,102 +498,92 @@ fn capture_loop<F, V, D, C>(
                 }
                 queue.clear();
                 resampler.reset();
+                last_sample_pair = [0, 0];
                 last_reopen_attempt = Instant::now() - Duration::from_secs(1);
             }
         }
 
         if !scratch_stereo.is_empty() {
+            last_wasapi_samples_at = Instant::now();
             queue.extend(scratch_stereo.drain(..));
         }
 
-        // Tight latency cap: keep <= 30ms (3 x 10ms chunks) queued so laptop & mobile stay tightly aligned.
-        let max_buffered = SAMPLES_PER_CHUNK * 3;
-        if queue.len() > max_buffered {
-            let excess = queue.len() - SAMPLES_PER_CHUNK;
-            let drop_count = excess & !1;
-            queue.drain(..drop_count);
-        }
+        // Runaway safety cap (120 ms) with click-free 64-frame crossfade if OS stalls
+        trim_capture_queue_smooth(&mut queue, SAMPLES_PER_CHUNK * 12, SAMPLES_PER_CHUNK * 3);
 
-        let now = Instant::now();
-        if now >= next_deadline {
-            // Account for audio age already sitting in queue so capture_ts_us matches real acoustic capture instant
+        // 4. Sample-driven framing: emit contiguous 10ms chunks strictly when WASAPI delivers
+        // >= SAMPLES_PER_CHUNK samples — never zero-padding partial chunks mid-stream!
+        let mut emitted_any = false;
+        while queue.len() >= SAMPLES_PER_CHUNK && !stop_flag.load(Ordering::Relaxed) {
             let queued_frames_before = (queue.len() / 2) as u64;
             let queued_age_us = (queued_frames_before * 1_000_000) / TARGET_SAMPLE_RATE as u64;
 
             let mut frame_samples = vec![0i16; SAMPLES_PER_CHUNK];
-            let available = queue.len().min(SAMPLES_PER_CHUNK);
-            for slot in frame_samples.iter_mut().take(available) {
+            for slot in frame_samples.iter_mut() {
                 if let Some(s) = queue.pop_front() {
                     *slot = s;
                 }
             }
+            last_sample_pair = [
+                frame_samples[SAMPLES_PER_CHUNK - 2],
+                frame_samples[SAMPLES_PER_CHUNK - 1],
+            ];
 
-            // 1. Tap pre-delay laptop input energy
-            let input_rms = compute_mono_rms(&frame_samples);
-
-            // 2. Run Analog Tape-Glide Master Delay (0..=5000 ms, Hermite cubic varispeed)
-            let target_delay_ms = controls.target_delay_ms();
-            let glide_speed = controls.glide_speed();
-            let delay_tel =
-                delay_line.process_interleaved_i16(&mut frame_samples, target_delay_ms, glide_speed);
-            controls.store_delay_telemetry(delay_tel.current_delay_ms, delay_tel.tape_rate);
-
-            // 3. Apply Master Gain / Mute & measure post-delay stereo VU levels
-            let gain = controls.gain();
-            let muted = controls.is_muted();
-            let levels = apply_gain_and_measure(&mut frame_samples, gain, muted);
-
+            let now = Instant::now();
             let now_us = now
                 .saturating_duration_since(server_epoch())
                 .as_micros() as i64;
-            let capture_ts_us = (now_us - queued_age_us as i64).max(0);
+            let capture_ts_us = (now_us - queued_age_us as i64).max(last_emitted_ts_us + 1);
+            last_emitted_ts_us = capture_ts_us;
+            last_chunk_emitted_at = now;
 
-            if let Some(chirp_ev) = controls
-                .chirp
-                .mix_into_chunk(&mut frame_samples, capture_ts_us)
+            emit_chunk(&mut frame_samples, capture_ts_us);
+            emitted_any = true;
+        }
+
+        // 5. Idle / silent WASAPI loopback keepalive: only synthesize 10ms silence after
+        // >= 28ms of genuine WASAPI inactivity (e.g. nothing playing on Windows or device swap).
+        if !emitted_any {
+            let now = Instant::now();
+            if now.duration_since(last_wasapi_samples_at) >= Duration::from_millis(28)
+                && now.duration_since(last_chunk_emitted_at) >= tick
             {
-                on_chirp(chirp_ev);
+                let mut frame_samples = vec![0i16; SAMPLES_PER_CHUNK];
+                let available = queue.len().min(SAMPLES_PER_CHUNK) & !1;
+                for slot in frame_samples.iter_mut().take(available) {
+                    if let Some(s) = queue.pop_front() {
+                        *slot = s;
+                    }
+                }
+                let fade_start = if available >= 2 {
+                    [frame_samples[available - 2], frame_samples[available - 1]]
+                } else {
+                    last_sample_pair
+                };
+                if fade_start[0] != 0 || fade_start[1] != 0 {
+                    let start_frame = available / 2;
+                    let rem_frames = (SAMPLES_PER_CHUNK / 2).saturating_sub(start_frame);
+                    let fade_frames = rem_frames.min(64);
+                    for f in 0..fade_frames {
+                        let env = 1.0f32 - ((f + 1) as f32 / (fade_frames + 1) as f32);
+                        let idx = (start_frame + f) * 2;
+                        frame_samples[idx] = (fade_start[0] as f32 * env).round() as i16;
+                        frame_samples[idx + 1] = (fade_start[1] as f32 * env).round() as i16;
+                    }
+                }
+                last_sample_pair = [0, 0];
+
+                let now_us = now
+                    .saturating_duration_since(server_epoch())
+                    .as_micros() as i64;
+                let capture_ts_us = now_us.max(last_emitted_ts_us + 1);
+                last_emitted_ts_us = capture_ts_us;
+                last_chunk_emitted_at = now;
+
+                emit_chunk(&mut frame_samples, capture_ts_us);
+            } else {
+                thread::sleep(Duration::from_millis(2));
             }
-
-            let mut buf = BytesMut::with_capacity(SAMPLES_PER_CHUNK * 2);
-            for &sample in &frame_samples {
-                buf.put_i16_le(sample);
-            }
-
-            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-
-            on_chunk(PcmChunk {
-                seq,
-                sample_rate: TARGET_SAMPLE_RATE,
-                capture_ts_us,
-                pcm_bytes: buf.freeze(),
-            });
-
-            // 4. Smart Idle: compute 32-band FFT + 64-pt waveform at ~50 Hz (every 2nd 10ms frame)
-            viz_decimator = viz_decimator.wrapping_add(1);
-            if controls.is_window_visible() && (viz_decimator & 1 == 0) {
-                let (spectrum, waveform) = analyzer.analyze_interleaved_i16(&frame_samples);
-                on_viz(AudioVizFrame {
-                    left_rms: levels.left_rms,
-                    right_rms: levels.right_rms,
-                    left_peak: levels.left_peak,
-                    right_peak: levels.right_peak,
-                    input_rms: if muted { 0.0 } else { input_rms },
-                    spectrum,
-                    waveform,
-                    current_delay_ms: delay_tel.current_delay_ms,
-                    target_delay_ms,
-                    tape_rate: delay_tel.tape_rate,
-                });
-            }
-
-            next_deadline += tick;
-            if next_deadline + tick * 3 < Instant::now() {
-                next_deadline = Instant::now() + tick;
-            }
-        } else {
-            let remaining = next_deadline.saturating_duration_since(now);
-            thread::sleep(remaining.min(Duration::from_millis(2)));
         }
     }
 
@@ -541,6 +592,42 @@ fn capture_loop<F, V, D, C>(
         old.stop_quietly();
     }
     info!("WASAPI capture loop stopped cleanly");
+}
+
+/// Drops runaway stereo sample backlog on an even stereo frame boundary while crossfading
+/// the first 64 stereo frames after the cut from the pre-cut boundary sample (zero clicks).
+fn trim_capture_queue_smooth(
+    queue: &mut VecDeque<i16>,
+    max_buffered: usize,
+    target_keep: usize,
+) -> bool {
+    if queue.len() <= max_buffered {
+        return false;
+    }
+    let keep = target_keep & !1;
+    let drop_count = queue.len().saturating_sub(keep) & !1;
+    if drop_count < 2 {
+        return false;
+    }
+    let prev_l = queue[drop_count - 2] as f32;
+    let prev_r = queue[drop_count - 1] as f32;
+    queue.drain(..drop_count);
+
+    let fade_frames = (queue.len() / 2).min(64);
+    for f in 0..fade_frames {
+        let env = (f + 1) as f32 / (fade_frames + 1) as f32;
+        let l_idx = f * 2;
+        let r_idx = l_idx + 1;
+        let new_l = queue[l_idx] as f32;
+        let new_r = queue[r_idx] as f32;
+        queue[l_idx] = (prev_l * (1.0 - env) + new_l * env)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        queue[r_idx] = (prev_r * (1.0 - env) + new_r * env)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+    }
+    true
 }
 
 fn compute_mono_rms(samples: &[i16]) -> f32 {
@@ -977,5 +1064,37 @@ mod tests {
             max_diff <= 1,
             "streaming resampler diverged from contiguous reference by {max_diff} LSB"
         );
+    }
+
+    #[test]
+    fn trim_capture_queue_smooth_preserves_stereo_alignment_and_crossfades() {
+        let mut q: VecDeque<i16> = VecDeque::new();
+        // Fill 14 chunks: first 11 chunks at +20_000 / -20_000, last 3 chunks at -20_000 / +20_000
+        for _ in 0..(SAMPLES_PER_CHUNK * 11 / 2) {
+            q.push_back(20_000);
+            q.push_back(-20_000);
+        }
+        for _ in 0..(SAMPLES_PER_CHUNK * 3 / 2) {
+            q.push_back(-20_000);
+            q.push_back(20_000);
+        }
+
+        assert!(trim_capture_queue_smooth(
+            &mut q,
+            SAMPLES_PER_CHUNK * 12,
+            SAMPLES_PER_CHUNK * 3
+        ));
+        assert_eq!(q.len(), SAMPLES_PER_CHUNK * 3);
+        assert_eq!(q.len() % 2, 0);
+
+        // First post-cut sample must crossfade smoothly from +20_000 toward -20_000 (not jump 40_000 in 1 sample)
+        let first_step = (q[0] as i32 - 20_000).abs();
+        assert!(
+            first_step < 1_000,
+            "expected smooth crossfade at splice boundary, got step {first_step}"
+        );
+        // After 64 crossfade frames, signal reaches the post-cut value
+        assert_eq!(q[64 * 2], -20_000);
+        assert_eq!(q[64 * 2 + 1], 20_000);
     }
 }

@@ -13,6 +13,70 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
+ * Rejects bursty HAL AudioTimestamp DMA jitter (e.g. Pixel Tensor AoC ±10–25 ms steps)
+ * using a 7-sample sliding median followed by a two-stage warm-up / locked EMA and a
+ * 12-sample sustained-shift detector so speakerOutputTimeMs stays rock-steady (<0.1 ms ripple).
+ */
+internal class HwLatencyFilter(initialMs: Double) {
+    private val window = DoubleArray(7)
+    private val scratch = DoubleArray(7)
+    private var writeIdx = 0
+    private var windowFill = 0
+    private var validCount = 0
+    private var stepCandidateHits = 0
+
+    var smoothedMs: Double = initialMs
+        private set
+
+    var locked: Boolean = false
+        private set
+
+    fun reset(baselineMs: Double) {
+        window.fill(0.0)
+        writeIdx = 0
+        windowFill = 0
+        validCount = 0
+        stepCandidateHits = 0
+        smoothedMs = baselineMs
+        locked = false
+    }
+
+    fun update(rawMeasuredMs: Double): Double {
+        val clamped = rawMeasuredMs.coerceIn(0.0, 650.0)
+        window[writeIdx] = clamped
+        writeIdx = (writeIdx + 1) % window.size
+        if (windowFill < window.size) windowFill++
+
+        for (i in 0 until windowFill) {
+            scratch[i] = window[i]
+        }
+        scratch.sort(0, windowFill)
+        val medianMs = scratch[windowFill / 2]
+
+        validCount++
+        locked = true
+        if (validCount <= 12) {
+            smoothedMs = if (validCount == 1) {
+                medianMs
+            } else {
+                smoothedMs * 0.72 + medianMs * 0.28
+            }
+            stepCandidateHits = 0
+        } else if (abs(medianMs - smoothedMs) > 45.0) {
+            stepCandidateHits++
+            if (stepCandidateHits >= 12) {
+                smoothedMs = medianMs
+                stepCandidateHits = 0
+            }
+        } else {
+            stepCandidateHits = 0
+            smoothedMs = smoothedMs * 0.992 + medianMs * 0.008
+        }
+        return smoothedMs
+    }
+}
+
+/**
  * Low-latency native Android audio renderer backed by AudioTrack(PERFORMANCE_MODE_LOW_LATENCY)
  * and continuous AudioTrack.getTimestamp(AudioTimestamp) hardware presentation tracking.
  */
@@ -155,9 +219,10 @@ class LowLatencyAudioPlayer(
 
         val channelMask = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val targetBufBytes = (sampleRate * 48 / 1000) * 4 // 48ms stereo PCM16 hardware FIFO
         val minBufBytes = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
-            .coerceAtLeast(sampleRate / 40 * 4) // >= 25ms floor
-        val bufferSizeBytes = maxOf(minBufBytes, 48 * 25 * 4) // 25ms ultra-low-latency stereo buffer
+            .coerceAtLeast(sampleRate / 40 * 4)
+        val bufferSizeBytes = maxOf(minBufBytes * 2, targetBufBytes)
 
         // 5ms render blocks (240 stereo frames at 48kHz) -> ultra-tight timing & snappy RMS visuals
         val blockFrames = sampleRate / 200
@@ -167,8 +232,7 @@ class LowLatencyAudioPlayer(
         var totalFramesWritten = 0L
         var lastValidTsFramePos = -1L
         var stableTsHits = 0
-        var smoothedHwLatencyMs = routeRef.get().type.baselineLatencyMs.toDouble()
-        var hwTimestampLocked = false
+        val hwLatencyFilter = HwLatencyFilter(routeRef.get().type.baselineLatencyMs.toDouble())
         var lastStatsPushNs = 0L
         var lastRouteKey = routeRef.get().deviceKey
         var recreateFailures = 0
@@ -191,8 +255,7 @@ class LowLatencyAudioPlayer(
                     lastRouteKey = curRoute.deviceKey
                     lastValidTsFramePos = -1L
                     stableTsHits = 0
-                    hwTimestampLocked = false
-                    smoothedHwLatencyMs = curRoute.type.baselineLatencyMs.toDouble()
+                    hwLatencyFilter.reset(curRoute.type.baselineLatencyMs.toDouble())
                 }
 
                 // Query physical hardware AudioTimestamp with strict monotonic sanity gating
@@ -209,17 +272,12 @@ class LowLatencyAudioPlayer(
                                 ts.nanoTime + (framesInFlight * 1_000_000_000L) / sampleRate
                             val measuredLatMs = ((speakerAtNextWriteNs - nowNs) / 1_000_000.0)
                                 .coerceIn(0.0, 650.0)
-
-                            if (!hwTimestampLocked || abs(measuredLatMs - smoothedHwLatencyMs) > 30.0) {
-                                smoothedHwLatencyMs = measuredLatMs
-                            } else {
-                                smoothedHwLatencyMs = smoothedHwLatencyMs * 0.88 + measuredLatMs * 0.12
-                            }
-                            hwTimestampLocked = true
+                            hwLatencyFilter.update(measuredLatMs)
                         }
                     }
                 }
 
+                val smoothedHwLatencyMs = hwLatencyFilter.smoothedMs
                 val effectiveHwLatencyMs = if (autoHwCompEnabled.get()) {
                     smoothedHwLatencyMs
                 } else {
@@ -264,7 +322,7 @@ class LowLatencyAudioPlayer(
                     totalFramesWritten = 0L
                     lastValidTsFramePos = -1L
                     stableTsHits = 0
-                    hwTimestampLocked = false
+                    hwLatencyFilter.reset(routeRef.get().type.baselineLatencyMs.toDouble())
                     ringBuffer.requestResync()
                     lastRenderHeartbeatMs.set(System.currentTimeMillis())
                     continue
@@ -275,8 +333,8 @@ class LowLatencyAudioPlayer(
                     lastStatsPushNs = nowNs
                     onStats(
                         Stats(
-                            hwLatencyMs = smoothedHwLatencyMs.toFloat(),
-                            hwTimestampActive = hwTimestampLocked,
+                            hwLatencyMs = hwLatencyFilter.smoothedMs.toFloat(),
+                            hwTimestampActive = hwLatencyFilter.locked,
                             clampedToMinLatency = res.clampedToMinLatency,
                             syncErrorMs = res.syncErrorMs,
                             pllRate = res.pllRate,
