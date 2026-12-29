@@ -73,7 +73,12 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
         .build(&window)
         .context("Failed to initialize WebView2 desktop surface")?;
 
-    let tray_bundle = match create_tray() {
+    let has_virtual_sink = list_audio_devices()
+        .ok()
+        .and_then(|devs| preferred_virtual_sink(&devs))
+        .is_some();
+
+    let tray_bundle = match create_tray(has_virtual_sink) {
         Ok(b) => Some(b),
         Err(err) => {
             warn!("System Tray unavailable ({err:#}); continuing with desktop window only");
@@ -126,7 +131,9 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
 
     let mut is_visible = true;
     let mut last_live = false;
+    let mut last_silent = false;
     let mut last_clients = 0usize;
+    let mut last_tray_visible = true;
     state.set_window_visible(true);
 
     info!("Native desktop window launched");
@@ -236,16 +243,31 @@ pub fn run_desktop_app(state: Arc<AppState>, rt_handle: tokio::runtime::Handle) 
                 let effectively_visible = is_visible && !minimized;
                 state.set_window_visible(effectively_visible);
 
-                if snap.live != last_live || snap.client_count != last_clients {
+                if snap.live != last_live
+                    || snap.silent_mode != last_silent
+                    || snap.client_count != last_clients
+                    || is_visible != last_tray_visible
+                {
+                    let live_changed = snap.live != last_live;
                     last_live = snap.live;
+                    last_silent = snap.silent_mode;
                     last_clients = snap.client_count;
+                    last_tray_visible = is_visible;
                     if let Some(ref tb) = tray_bundle {
-                        tb.sync_status(snap.live, snap.client_count, is_visible);
+                        tb.sync_status(
+                            snap.live,
+                            snap.silent_mode,
+                            has_virtual_sink,
+                            snap.client_count,
+                            is_visible,
+                        );
                     }
-                    if let Ok(icon) =
-                        WindowIcon::from_rgba(build_icon_rgba(snap.live), ICON_SIZE, ICON_SIZE)
-                    {
-                        window.set_window_icon(Some(icon));
+                    if live_changed {
+                        if let Ok(icon) =
+                            WindowIcon::from_rgba(build_icon_rgba(snap.live), ICON_SIZE, ICON_SIZE)
+                        {
+                            window.set_window_icon(Some(icon));
+                        }
                     }
                 }
             }

@@ -37,7 +37,14 @@ impl TrayBundle {
         self.item_quit.id()
     }
 
-    pub fn sync_status(&self, live: bool, client_count: usize, window_visible: bool) {
+    pub fn sync_status(
+        &self,
+        live: bool,
+        silent_mode: bool,
+        has_virtual_sink: bool,
+        client_count: usize,
+        window_visible: bool,
+    ) {
         let _ = self.tray.set_icon(Some(if live {
             self.icon_live.clone()
         } else {
@@ -61,17 +68,28 @@ impl TrayBundle {
             "Show LAN Audio Cast"
         });
         self.item_toggle.set_text(if live {
-            "Stop Broadcast (Restore Speakers)"
-        } else {
+            if silent_mode {
+                "Stop Broadcast (Restore Speakers)"
+            } else {
+                "Stop Broadcast"
+            }
+        } else if has_virtual_sink {
             "Start Broadcast (Silent Mode)"
+        } else {
+            "Start Broadcast"
         });
     }
 }
 
-pub fn create_tray() -> Result<TrayBundle> {
+pub fn create_tray(has_virtual_sink: bool) -> Result<TrayBundle> {
     let menu = Menu::new();
-    let item_show = MenuItem::new("Show LAN Audio Cast", true, None);
-    let item_toggle = MenuItem::new("Start Broadcast (Silent Mode)", true, None);
+    let item_show = MenuItem::new("Focus LAN Audio Cast", true, None);
+    let initial_toggle_label = if has_virtual_sink {
+        "Start Broadcast (Silent Mode)"
+    } else {
+        "Start Broadcast"
+    };
+    let item_toggle = MenuItem::new(initial_toggle_label, true, None);
     let item_copy = MenuItem::new("Copy Phone Listener URL", true, None);
     let item_quit = MenuItem::new("Quit LAN Audio Cast", true, None);
 

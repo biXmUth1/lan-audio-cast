@@ -755,6 +755,9 @@
       top: 56px;
       width: 360px;
       max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 68px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
       background: var(--plate);
       border: 1px solid var(--hairline-strong);
       border-radius: 16px;
@@ -1356,6 +1359,9 @@
         sheet.classList.add("open");
         triggerEl.classList.add("open");
         openPopId = popId;
+        if (popId === "popPair") {
+          refreshNetworkAdapters();
+        }
       }
 
       document.querySelectorAll("[data-pop]").forEach((btn) => {
@@ -1641,7 +1647,12 @@
               kickBtn,
               async () => {
                 kickBtn.disabled = true;
-                await apiFetch(`/api/admin/kick/${encodeURIComponent(c.id)}`, { method: "POST" });
+                try {
+                  const res = await apiFetch(`/api/admin/kick/${encodeURIComponent(c.id)}`, { method: "POST" });
+                  if (!res.ok) kickBtn.disabled = false;
+                } catch (_) {
+                  kickBtn.disabled = false;
+                }
               },
               "Hold kick",
               "Kicking…"
@@ -1809,11 +1820,45 @@
       silentToggle.addEventListener("change", updateSilentVisibility);
 
       ipSelect.addEventListener("change", async () => {
-        const res = await apiFetch(`/api/admin/qr?ip=${encodeURIComponent(ipSelect.value)}`);
-        const data = await res.json();
-        qrBox.innerHTML = data.qr_svg;
-        listenerUrlEl.textContent = data.listener_url;
+        try {
+          const res = await apiFetch(`/api/admin/qr?ip=${encodeURIComponent(ipSelect.value)}`);
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Could not generate QR code");
+          qrBox.innerHTML = data.qr_svg;
+          listenerUrlEl.textContent = data.listener_url;
+        } catch (err) {
+          showError(err.message);
+        }
       });
+
+      async function refreshNetworkAdapters() {
+        try {
+          const prevIp = ipSelect.value;
+          const res = await apiFetch("/api/admin/state");
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!Array.isArray(data.interfaces) || !data.interfaces.length) return;
+          ipSelect.innerHTML = data.interfaces.map((iface) => {
+            const rec = iface.recommended ? " (Recommended)" : "";
+            return `<option value="${escapeHtml(iface.ip)}">${escapeHtml(iface.ip)} — ${escapeHtml(iface.name)}${rec}</option>`;
+          }).join("");
+          const keepPrev = prevIp && data.interfaces.some((i) => i.ip === prevIp);
+          const activeIp = keepPrev ? prevIp : data.selected_ip;
+          ipSelect.value = activeIp;
+          fwCmdEl.textContent = data.firewall_command;
+          if (activeIp === data.selected_ip) {
+            qrBox.innerHTML = data.qr_svg;
+            listenerUrlEl.textContent = data.listener_url;
+          } else {
+            const qrRes = await apiFetch(`/api/admin/qr?ip=${encodeURIComponent(activeIp)}`);
+            if (qrRes.ok) {
+              const qrData = await qrRes.json();
+              qrBox.innerHTML = qrData.qr_svg;
+              listenerUrlEl.textContent = qrData.listener_url;
+            }
+          }
+        } catch (_) {}
+      }
 
       function copyWithFeedback(text, btn, defaultLabel) {
         sendIpc(`copy:${text}`);
