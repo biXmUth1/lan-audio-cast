@@ -30,6 +30,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 class AudioAndProtocolTests {
+    private val testJson = Json { ignoreUnknownKeys = true }
 
     @Test
     fun ntpClockSyncLocksWithin3PingsAndRejectsWifiSpikes() {
@@ -486,5 +487,48 @@ class AudioAndProtocolTests {
         assertEquals("Pixel \"8\"\nLine2\tTab", parsed["device_name"]?.jsonPrimitive?.content)
         assertEquals("BT\r\nHeadset\\Pro", parsed["output_name"]?.jsonPrimitive?.content)
         assertEquals("0.0", parsed["rtt_ms"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun hostUrlParserExtractsQrPinFragmentWithoutLeakingIntoUrlsOrSerialization() {
+        val parsed = HostUrlParser.parse("http://192.168.1.44:8080/#pin=482910")
+        assertNotNull(parsed)
+        assertEquals("192.168.1.44", parsed!!.ip)
+        assertEquals(8080, parsed.port)
+        assertEquals("482910", parsed.pairingPin)
+        assertEquals("http://192.168.1.44:8080", parsed.httpBaseUrl)
+        assertEquals("ws://192.168.1.44:8080/ws/audio", parsed.wsAudioUrl)
+        assertEquals("http://192.168.1.44:8080/stream.mp3", parsed.mp3StreamUrl)
+
+        // @Transient guarantees pairingPin is NEVER serialized into persistent recent_hosts storage.
+        val encoded = Json.encodeToString(com.lanaudiocast.model.HostEndpoint.serializer(), parsed)
+        assertFalse("pairingPin must never be serialized to disk", encoded.contains("482910"))
+
+        // Non-6-digit or missing PIN fragment returns null pairingPin.
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080/#pin=12345")!!.pairingPin)
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080/#pin=abcdef")!!.pairingPin)
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080")!!.pairingPin)
+    }
+
+    @Test
+    fun discoveryBeaconAndPublicStatusDecodeV040PairingFields() {
+        val beacon = LanDiscoveryClient.parseBeacon(
+            """{"app":"lan-audio-cast","version":"0.4.0","protocol_version":2,"host_id":"host-uuid-42","pin_required":true,"host_name":"STUDIO-PC","ip":"192.168.1.14","port":8080,"live":true,"sample_rate":48000,"channels":2}""",
+            senderIp = "192.168.1.14",
+        )
+        assertNotNull(beacon)
+        assertEquals("host-uuid-42", beacon!!.hostId)
+        assertTrue(beacon.pinRequired)
+
+        val status = testJson.decodeFromString(
+            com.lanaudiocast.model.PublicStatusDto.serializer(),
+            """{"version":"0.4.0","protocol_version":2,"host_id":"host-uuid-42","pin_required":true,"paired":true,"blocked":false,"live":true,"sample_rate":48000,"channels":2,"sync_delay_ms":80,"auto_sync_delay":true,"master_delay_ms":0,"mp3_available":true,"client_count":1,"kicked":false}""",
+        )
+        assertEquals("0.4.0", status.version)
+        assertEquals(2, status.protocolVersion)
+        assertEquals("host-uuid-42", status.hostId)
+        assertTrue(status.pinRequired)
+        assertTrue(status.paired)
+        assertFalse(status.blocked)
     }
 }

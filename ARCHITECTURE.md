@@ -1,6 +1,6 @@
 # LAN Audio Cast — System Architecture
 
-This document describes the complete architecture of **LAN Audio Cast (`v0.3.0+`)**, covering the **Windows Desktop Host**, the **Native Android Receiver App**, the **Embedded Mobile Browser Fallback**, and the **Native iOS Receiver**, including technology stacks, data flow, wire protocols, audio codecs, threading models, and all user-facing features.
+This document describes the complete architecture of **LAN Audio Cast (`v0.4.0`)**, covering the **Windows Desktop Host**, the **Native Android Receiver App**, the **Embedded Mobile Browser Fallback**, and the **Native iOS Receiver**, including technology stacks, data flow, wire protocols, pairing access control, audio codecs, threading models, and all user-facing features.
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
 
 ### 2.1 Windows Desktop Host (`C:\dev\lan-audio-cast\`)
 - **Language & Runtime:** Rust (Edition 2021), `tokio` `1.x` multi-threaded async runtime.
-- **Audio & Windows OS Integration:** `windows` & `windows-core` `0.58` (`IMMDeviceEnumerator`, `IAudioClient`, `IAudioCaptureClient`, `IAudioRenderClient`, COM `IPolicyConfig` vtable for default endpoint switching, Win32 Clipboard & Console attach), `ctrlc` `3.x` signal handling.
+- **Audio & Windows OS Integration:** `windows` & `windows-core` `0.62` (`IMMDeviceEnumerator`, `IAudioClient`, `IAudioCaptureClient`, `IAudioRenderClient`, COM `IPolicyConfig` vtable for default endpoint switching, Win32 Clipboard & Console attach), `ctrlc` `3.x` signal handling.
 - **Desktop Window & System Tray:** `tao` `0.38` native Win32 windowing (frameless custom titlebar with native shadow), `wry` `0.58` Edge WebView2 surface (`%LOCALAPPDATA%\lan-audio-cast\webview`), `tray-icon` `0.28` (`muda` context menu + procedurally rendered `32×32` RGBA status icons).
 - **Networking & Serialization:** `axum` `0.8` (HTTP + WebSockets), `tokio::net::UdpSocket`, `local-ip-address` `0.6`, `qrcode` `0.14` (inline SVG generation), `serde` / `serde_json` `1.0`, `bytes` `1.10`, `uuid` `1.16`.
 - **Frontend UI (`web/admin.html`, `web/listener.html`):** Zero-dependency single-file HTML5, CSS3 custom properties, 60fps HiDPI Canvas 2D oscilloscope/tape-reel/orb renderers, and Web Audio API (`listener.html`), compiled directly into the Rust binary via `include_str!`.
@@ -86,7 +86,10 @@ flowchart LR
      ```json
      {
        "app": "lan-audio-cast",
-       "version": "0.3.0",
+       "version": "0.4.0",
+       "protocol_version": 2,
+       "host_id": "<persistent-uuid>",
+       "pin_required": true,
        "host_name": "STUDIO-PC",
        "ip": "192.168.1.14",
        "port": 8080,
@@ -96,9 +99,14 @@ flowchart LR
      }
      ```
    - **Active Mobile Probe (`LanDiscoveryClient.kt`):** On the Discover screen, Android acquires `WifiManager.MulticastLock`, binds UDP `48291` (falling back to an ephemeral port), and sends `"LAN_AUDIO_CAST_DISCOVER"` every `1,800 ms` to `255.255.255.255:48291` and interface broadcast addresses. The host immediately replies via unicast with the host interface IP matching the phone's `/24` subnet. If `dto.ip` and UDP `senderIp` are on different `/24` subnets (multi-homed PC), the client prefers the directly routable `senderIp`. Hosts not seen for `> 6.5 s` are pruned.
-2. **QR Code & Manual IP Pairing:**
-   - Desktop **Pair phones** popover renders an offline SVG QR code encoding `http://<selected_lan_ip>:<port>` with an adapter selector dropdown.
-   - Android's **IP / QR** expandable search bar accepts raw IPs (`192.168.1.14`), `ip:port`, `http://`, `ws://`, or `lan-audio-cast://` URIs, or scans the desktop QR code offline via `QrScannerSheet.kt` (`YuvLuminanceExtractor` compacts padded Camera2 `rowStride`/`pixelStride` planes). Selected hosts are persisted in DataStore (up to 8 recent hosts).
+2. **Pairing PIN, QR Code & Manual IP Pairing:**
+   - **Require pairing PIN (ON by default):** Controlled by `PairingManager` (`src/server/auth.rs`) and persisted in `%LOCALAPPDATA%\lan-audio-cast\pairing_state.json`. Generates a fresh 6-digit PIN per session (or on regenerate / Forget All) and stores only SHA-256 `token_hash` digests of issued 256-bit tokens (never plaintext).
+   - **QR Code `#pin=` Fragment:** Desktop **Pair phones** popover renders an offline SVG QR code encoding `http://<selected_lan_ip>:<port>/#pin=<6digits>` when PIN mode is ON (or `http://<selected_lan_ip>:<port>` when OFF). The `#pin=` fragment is parsed client-side by `HostUrlParser` / `listener.html` and immediately stripped/kept transient so it never appears in HTTP request lines or saved recent-host lists.
+   - **Rate Limits & Persistent Kick-Block:** `POST /api/pair` enforces both a **per-IP failed-attempt limit (`5 / 60s`)** and a **global failed-attempt limit (`20 / 60s`)** across all IPs (`429 Too Many Requests` + `Retry-After`). Kicking a connected monitor revokes its token and adds its `device_id` and canonical IP to the persisted `blocked_devices` list so it cannot reconnect or re-pair until explicitly **Allowed** on the desktop app.
+   - **Secure Client Token Storage:** Android encrypts per-`host_id` tokens with `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit key, excluded from cloud/device backup); iOS stores tokens in Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`); Web listener relies exclusively on an `HttpOnly; SameSite=Strict` cookie (`lac_session`). Because tokens are indexed by persistent `host_id` and validated on the host by `token_hash` (updating `last_ip`), paired devices stay remembered across restarts and DHCP/LAN IP changes until **Forget all devices** is triggered.
+   - **Cookie `Origin` Validation:** Cookie-authenticated `/ws/audio` requires `Origin` present and matching `Host`; cookie-authenticated `/stream.mp3` validates `Origin`, `Sec-Fetch-Site`, and `Referer` against `Host`; cross-origin `POST /api/pair` requests are rejected (`403 Forbidden`).
+   - **Legacy Client Handling (`v0.3.0` and older):** Unauthenticated `/ws/audio` requests from `LanAudioCast-Android/0.[1-3]` or `LanAudioCast-iOS/0.[1-3]` receive a single `{"type":"kicked","code":"update_required","reason":"This host requires a pairing PIN. Please update LAN Audio Cast to v0.4.0+."}` frame + Close `4000` and disconnect immediately with zero audio or UDP access; all other unauthorized requests receive HTTP `401 Unauthorized` before upgrade.
+   - **Important Security Boundary — Access Control Only, NOT Encryption:** Pairing PIN prevents unauthorized LAN devices from connecting, listening, or hijacking streams, **but audio and control payloads remain unencrypted (`HTTP`/`WS`/`UDP`)** to preserve sub-millisecond latency and zero TLS certificate friction on home/studio Wi-Fi networks.
 3. **Pre-Flight Check, Streaming & Reconnection:**
    - Tapping **Listen** starts `AudioCastService` as a `mediaPlayback` Foreground Service and calls `GET /api/status` (or `/api/status?check_kick=1` on retries).
    - If the host is unreachable or `live == false`, the service enters `PlaybackPhase.RECONNECTING` with exponential backoff (`1.0 s × 1.6^attempt`, capped at `5.0 s`), unless `autoReconnect` is disabled or the host explicitly kicked the client.

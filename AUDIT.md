@@ -1,22 +1,29 @@
 # LAN Audio Cast — Full System Audit (`AUDIT.md`)
 
-## Verification Summary (Final Post-Fix State on `ui-upgrade`)
+## Verification Summary (Final Post-Fix State on `ui-upgrade`, `v0.4.0`)
 
-- **Rust Desktop Host (`v0.3.0`, Windows x64):**
+- **Rust Desktop Host (`v0.4.0`, Windows x64):**
   - `cargo clippy --all-targets --locked -- -D warnings`: **Passed (`0` errors, `0` warnings)**
-  - `cargo test --locked`: **Passed (`32/32` unit & integration tests)**
+  - `cargo test --locked`: **Passed (`40/40` unit & integration tests)** — covers WebSocket `/ws/audio`, UDP `:48292`, HTTP `/stream.mp3`, and Web pairing (`POST /api/pair`, `GET /api/status`) across missing, wrong, valid, and revoked tokens, per-IP (`5/60s`) + global (`20/60s`) rate limits, cookie `Origin`/`Sec-Fetch-Site`/`Referer` validation, persistent kicked-device blocking & Allow, restart/IP-change persistence, Forget All, and legacy `v0.3.0` `"please update"` WebSocket close notice.
   - `cargo build --locked` & `cargo build --release --locked`: **Passed**
   - `cargo tree -d`: Duplicate `windows 0.58` / `windows-core 0.58` trees **eliminated** (unified on `windows v0.62.2` / `windows-core v0.62.2`; `Cargo.lock` shrank by `157` lines)
-- **Android Native App (`v0.3.0`, `minSdk 26`, `compileSdk 36`, `targetSdk 36`):**
-  - `.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease lintDebug -PsignReleaseWithDebug=true --no-daemon`: **Passed (`17/17` unit tests)**
-  - **R8 Release Shrinker (`isMinifyEnabled = true`, `isShrinkResources = true`):** Produced signed `2.26 MB` (`2,375,602` bytes) `app-release.apk` with zero R8 errors.
-  - **Android Lint (`clients/android/app/build/reports/lint-results-debug.txt`):** Reduced from **`37` warnings → `21` warnings (`0` errors)**. Every code, Compose, WakeLock, KTX, SDK, and resource warning is `0`. Remaining `21` are: `1` intentional `BatteryLife`, `1` intentional `InsecureBaseConfiguration` (LAN HTTP/WS base config; GitHub domains strictly HTTPS-only with no TLS certificate pinning), and `19` informational `GradleDependency`/`NewerVersionAvailable` notices pinned to `compileSdk 36`.
-- **Live End-to-End Run on R8-Shrunk `app-release.apk` (`2.26 MB`) + Windows Release Host + `adb logcat`:**
-  - Host UDP `:48291` probe responder replied live (`{"app":"lan-audio-cast","version":"0.3.0","host_name":"STJAMI","ip":"192.168.1.251","port":18080,"live":true,"sample_rate":48000,"channels":2}`).
-  - Fresh clean install of R8-shrunk `app-release.apk` on Android 16 (SDK 36) emulator `medium_phone`:
-    - **Auto-Discovery (`UDP :48291`):** Rendered `STJAMI | 10.0.2.2:18080 | Live` live under `Nearby on Wi-Fi`.
-    - **In-App Updater (`https://api.github.com`):** Completed live under R8 full mode and displayed `You are on the latest version · LAN Audio Cast v0.3.0 is up to date.`.
-    - **Connect, Synced Playback & UDP `:48292` Fast-Path:** Paired via `SearchExpandBar` one-tap auto-focus + `Connect to IP`, locked live (`Transport · drops: UDP · 0`, `Wi-Fi min RTT: 1.2 ms`, Auto Fleet Sync expanded `Fleet sync buffer` to `191 ms`), held `Manual sync buffer: 180 ms` across 3s of `sync_pong` ticks (`AUD-25`), returned cleanly via `BackHandler`, and disconnected cleanly to `0` clients on host kick (`PID 2100` unchanged, `0` crashes/R8/ANR errors in `adb logcat`).
+- **Android Native App (`v0.4.0`, `versionCode = 3`, `minSdk 26`, `compileSdk 36`, `targetSdk 36`):**
+  - `.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease lintDebug -PsignReleaseWithDebug=true --no-daemon`: **Passed (`19/19` unit tests)**
+  - **R8 Release Shrinker (`isMinifyEnabled = true`, `isShrinkResources = true`):** Produced debug-signed `2.30 MB` (`2,416,286` bytes) `app-release.apk` with zero R8 errors.
+  - **Android Lint (`clients/android/app/build/reports/lint-results-debug.txt`):** **`0` errors, `21` warnings** (`0` code, Compose, WakeLock, KTX, SDK, or resource warnings; remaining `21` are `1` intentional `BatteryLife`, `1` intentional `InsecureBaseConfiguration` for local LAN HTTP/WS while GitHub domains are strictly HTTPS-only with no cert pinning, and `19` pinned `GradleDependency`/`NewerVersionAvailable` notices).
+- **CI Release Signing Audit (`gh secret list` & `gh release view v0.3.0`):**
+  - **Repository signing secrets configured:** `0` (no `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, or `ANDROID_KEY_PASSWORD`).
+  - **Published `v0.3.0` asset:** `lan-audio-cast-android-v0.3.0.apk` is `21,594,902` bytes (`20.6 MB`), confirming `.github/workflows/release.yml` built a debug-signed APK using an ephemeral GitHub runner `~/.android/debug.keystore`.
+  - **Upgrade impact:** Existing `v0.3.0` installs **cannot** in-place update to future CI releases (ephemeral keys differ every run) or to a future permanently-signed release (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). Once permanent `ANDROID_KEYSTORE_*` secrets are added in GitHub repository settings, users must perform a one-time uninstall + clean install of the first permanently-signed APK; all subsequent releases signed with that keystore will update in-place via the in-app updater.
+- **Live End-to-End Run on R8-Shrunk `v0.4.0` `app-release.apk` (`2.30 MB`) + Windows Release Host + `adb logcat`:**
+  - **Default Pairing PIN ON & Unauthenticated Rejection:** Host started with `pin_required = true`, generated `qr_url = http://192.168.1.251:18080/#pin=<PIN>`, and rejected unauthenticated `GET /stream.mp3` with `401 Unauthorized`.
+  - **Manual PIN Dialog & Wrong PIN Rejection:** Connecting without a PIN opened `Enter pairing PIN` displaying `"Access control only — LAN audio traffic is not encrypted."`; entering a wrong PIN displayed `"Incorrect pairing PIN."`.
+  - **QR Scanner Sheet & QR `#pin=` Auto-Pairing + UDP `:48292`:** `QrScannerSheet` (`Pair via QR code`, CameraX + ZXing under R8) opened and closed cleanly; feeding `http://10.0.2.2:18080/#pin=<PIN>` through `HostUrlParser` auto-paired without prompting for PIN, stored the encrypted token in `AndroidKeyStore`, locked live (`mode = low_latency_ws`), and activated `UDP` transport (`Hardware Latency Inspector` showed `UDP`).
+  - **Acoustic Auto-Calibration (2s):** With `RECORD_AUDIO` granted, tapping `Acoustic auto-calibrate (2s)` while live executed the authenticated chirp schedule + 1.55s `AudioRecord` + `ChirpMatchedFilter` cleanly under R8 (displaying `"Chirp not detected clearly — turn up speaker volume slightly and retry"` on the silent virtual emulator mic). With `RECORD_AUDIO` revoked and denied in the Android 16 system permission prompt, displayed `"Microphone permission is required for acoustic auto-calibration"`. Physical speaker-to-mic offset convergence remains `NEEDS-MANUAL-TEST`.
+  - **Authenticated MP3 Radio Mode:** Switching to `MP3 radio` authenticated `/stream.mp3` via `X-Listener-Token` + `X-Device-Id` headers on `MediaPlayer.setDataSource`, registered `mode = pocket_mp3` on the host, and reached `Live MP3` on Android UI.
+  - **Remembered Device Across Host Restart & App Cold Restart:** Restarting the host preserved `host_id` and `paired_count = 1` while rotating the PIN; cold-restarting the Android app reconnected and locked live using the `AndroidKeyStore`-encrypted token with zero PIN prompt.
+  - **Kick-Block, Desktop Allow & Forget All:** Kicking the emulator client set `clients = 0`, `blocked = 1`, `paired = 0`, displayed `Blocked by host`, and blocked retry attempts (`clients = 0`). Calling `POST /api/admin/pairing/allow/{id}` unblocked the device while keeping its old token revoked (prompting `Enter pairing PIN`); re-pairing with the new PIN succeeded (`clients = 1`, `paired = 1`). Calling `POST /api/admin/pairing/forget-all` rotated the PIN, disconnected the client (`paired = 0`), and prompted `Enter pairing PIN` cleanly.
+  - **Logcat Audit:** `0` crashes, `0` ANRs, `0` R8/KeyStore/Serialization exceptions.
 
 ---
 
@@ -101,7 +108,7 @@ Status legend:
 #### `AUD-13` — `AcousticCalibrator` Fallback Anchor Skew & Silent Failure on Denied Microphone Permission
 - **Commit:** `157b544` (`AcousticCalibrator.kt`, `AudioCastService.kt`, `MainActivity.kt`)
 - **Fix:** Non-blocking pre-schedule mic drain aligning `fallbackStartMs` and `ts.framePosition - drainedPreFrames`, O(N) prefix-sum matched filter, and denied-mic status message.
-- **Status:** Matched-filter math: `VERIFIED` (`acousticMatchedFilterRecoversKnownDelaySubMillisecond`) · Live mic calibration & denied-permission UI: `NEEDS-MANUAL-TEST`.
+- **Status:** Matched-filter math (`acousticMatchedFilterRecoversKnownDelaySubMillisecond`), live authenticated chirp sweep + `AudioRecord` execution under R8, and denied-`RECORD_AUDIO` permission UX (`Microphone permission is required for acoustic auto-calibration`): `VERIFIED` · Real speaker-to-phone-mic acoustic offset convergence: `NEEDS-MANUAL-TEST`.
 
 #### `AUD-14` — `setup-firewall.ps1` Opens TCP `8080` Only, Leaving UDP Discovery (`48291`) and UDP Audio (`48292`) Blocked
 - **Commit:** `64f0fc7` (`setup-firewall.ps1`)
@@ -191,6 +198,7 @@ Status legend:
 
 ### Architectural / Protocol Security Review (Design-Gated)
 
-#### `SEC-01` — Open Zero-Config LAN Listener Access & Unencrypted Local Audio Transport
-- **File & Line:** `src/main.rs:112`, `src/server/mod.rs:71-78`, `src/server/udp_audio.rs:36`
-- **Status:** `BY-DESIGN` — Pairing PIN design covering WebSocket, UDP, MP3 stream, and web listener has been proposed and awaits user approval before altering wire protocol or pairing UI.
+#### `SEC-01` — LAN Listener Access Control (`Pairing PIN`) & Unencrypted Local Audio Boundary
+- **Files:** `src/server/auth.rs`, `src/server/mod.rs`, `src/stream/hub.rs`, `src/server/discovery.rs`, `web/admin.html`, `web/listener.html`, `clients/android/.../SecureTokenStore.kt`, `clients/ios/.../KeychainTokenStore.swift`
+- **Fix:** Implemented `Require pairing PIN` (ON by default) covering WebSocket `/ws/audio`, UDP `:48292`, HTTP `/stream.mp3`, and the web listener with per-IP (`5/60s`) + global (`20/60s`) rate limits, persistent kicked-device blocking until explicitly allowed on desktop, persistent remembered devices across restarts and IP changes (`AndroidKeyStore` AES-256-GCM / iOS Keychain / `HttpOnly; SameSite=Strict` cookie + host SHA-256 `token_hash` only), `Forget all devices`, strict `Origin`/`Sec-Fetch-Site`/`Referer` validation on cookie-authenticated requests, clean legacy `v0.3.0` `"please update to v0.4.0+"` notice, and `v0.4.0` version bump. Explicitly documented across README, ARCHITECTURE, desktop UI, and mobile/web prompts that **Pairing PIN is access control only, NOT encryption** (local LAN audio traffic stays unencrypted for low-latency Wi-Fi sync).
+- **Status:** Host & Android access-control paths (missing/wrong/valid/revoked tokens, rate limits, Origin checks, QR `#pin=`, MP3 auth, AndroidKeyStore restart persistence, kick-block/allow, Forget All, legacy notice): `VERIFIED` (`40/40` Rust tests, `19/19` Android tests, live R8 release APK E2E) · iOS Keychain & SwiftUI PIN sheet, physical camera optical QR scan, and interactive desktop `web/admin.html` / mobile browser `web/listener.html` visual flow: `FIXED-UNTESTED` / `NEEDS-MANUAL-TEST` · Unencrypted LAN audio transport: `BY-DESIGN` (documented as access control only).

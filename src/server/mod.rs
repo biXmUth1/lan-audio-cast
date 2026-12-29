@@ -1576,4 +1576,540 @@ mod tests {
             StatusCode::OK
         );
     }
+
+    async fn spawn_test_server(state: Arc<AppState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (addr, handle)
+    }
+
+    async fn raw_ws_handshake(
+        addr: SocketAddr,
+        extra_headers: &str,
+    ) -> (u16, String, tokio::net::TcpStream, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws/audio HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             {extra_headers}\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading WS response headers")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before HTTP header end");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let status_code = head_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let leftover = buf[header_end..].to_vec();
+        (status_code, head_str, stream, leftover)
+    }
+
+    async fn read_first_ws_text_frame(
+        stream: &mut tokio::net::TcpStream,
+        leftover: &mut Vec<u8>,
+    ) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut tmp = [0u8; 2048];
+        loop {
+            if leftover.len() >= 2 {
+                let opcode = leftover[0] & 0x0F;
+                let len7 = (leftover[1] & 0x7F) as usize;
+                let (hdr_len, payload_len) = if len7 < 126 {
+                    (2, len7)
+                } else if len7 == 126 && leftover.len() >= 4 {
+                    (4, u16::from_be_bytes([leftover[2], leftover[3]]) as usize)
+                } else {
+                    (usize::MAX, 0)
+                };
+                if hdr_len != usize::MAX && leftover.len() >= hdr_len + payload_len {
+                    let payload = leftover[hdr_len..hdr_len + payload_len].to_vec();
+                    leftover.drain(0..hdr_len + payload_len);
+                    if opcode == 0x1 {
+                        return String::from_utf8(payload).unwrap();
+                    }
+                    continue;
+                }
+            }
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+                .await
+                .expect("timed out reading WS text frame")
+                .unwrap();
+            assert!(n > 0, "EOF waiting for WS text frame");
+            leftover.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_audio_and_udp_fast_path_enforce_missing_wrong_valid_revoked_and_origin() {
+        let state = AppState::new(0);
+        let udp_sock = crate::server::udp_audio::bind_udp_audio_socket(&state)
+            .await
+            .expect("bind test UDP audio socket");
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        let _udp_task =
+            crate::server::udp_audio::spawn_udp_audio_service(Arc::clone(&state), Some(udp_sock));
+        let (addr, server_handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let pin = state.pairing.current_pin();
+
+        // 1. Missing token (current v0.4.0 UA) -> 401 before WS upgrade
+        let (st_missing, head_missing, _, _) =
+            raw_ws_handshake(addr, "User-Agent: LanAudioCast-Android/0.4.0\r\n").await;
+        assert_eq!(st_missing, 401);
+        assert!(head_missing
+            .to_ascii_lowercase()
+            .contains("x-lanaudiocast-min-version: 0.4.0"));
+
+        // 2. Missing token (legacy v0.3.0 UA) -> 101 ONLY to send update_required notice, zero clients registered
+        let (st_legacy, _, mut legacy_stream, mut legacy_left) =
+            raw_ws_handshake(addr, "User-Agent: LanAudioCast-Android/0.3.0 (Pixel 8)\r\n").await;
+        assert_eq!(st_legacy, 101);
+        let notice_txt = read_first_ws_text_frame(&mut legacy_stream, &mut legacy_left).await;
+        let notice: serde_json::Value = serde_json::from_str(&notice_txt).unwrap();
+        assert_eq!(notice["type"], "kicked");
+        assert_eq!(notice["code"], "update_required");
+        assert!(notice["reason"].as_str().unwrap().contains("update"));
+        assert!(state.list_clients().is_empty());
+        drop(legacy_stream);
+
+        // 3. Wrong token -> 401 even with legacy UA
+        let (st_wrong, _, _, _) = raw_ws_handshake(
+            addr,
+            "User-Agent: LanAudioCast-Android/0.3.0\r\nX-Listener-Token: deadbeef\r\n",
+        )
+        .await;
+        assert_eq!(st_wrong, 401);
+
+        // Pair a valid device via PairingManager (loopback IP 127.0.0.1)
+        let valid_token = match state.pairing.try_pair(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            &pin,
+            Some("ws-phone-1"),
+            Some("Pixel 9"),
+        ) {
+            crate::server::auth::PairOutcome::Paired { token, .. } => token,
+            other => panic!("expected Paired, got {other:?}"),
+        };
+
+        // 4. Cookie auth WITHOUT Origin -> 403 Forbidden
+        let (st_no_origin, _, _, _) = raw_ws_handshake(
+            addr,
+            &format!("Cookie: {SESSION_COOKIE_NAME}={valid_token}\r\n"),
+        )
+        .await;
+        assert_eq!(st_no_origin, 403);
+
+        // 5. Cookie auth WITH mismatched Origin -> 403 Forbidden
+        let (st_bad_origin, _, _, _) = raw_ws_handshake(
+            addr,
+            &format!(
+                "Origin: http://evil.example\r\nCookie: {SESSION_COOKIE_NAME}={valid_token}\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(st_bad_origin, 403);
+
+        // 6. Cookie auth WITH matching Origin -> 101 + sync_config
+        let (st_cookie_ok, _, mut cookie_ws, mut cookie_left) = raw_ws_handshake(
+            addr,
+            &format!("Origin: http://{addr}\r\nCookie: {SESSION_COOKIE_NAME}={valid_token}\r\n"),
+        )
+        .await;
+        assert_eq!(st_cookie_ok, 101);
+        let cfg_cookie: serde_json::Value =
+            serde_json::from_str(&read_first_ws_text_frame(&mut cookie_ws, &mut cookie_left).await)
+                .unwrap();
+        assert_eq!(cfg_cookie["type"], "sync_config");
+        drop(cookie_ws);
+
+        // 7. Valid header token -> 101 + sync_config containing real udp_token
+        let (st_hdr_ok, _, mut hdr_ws, mut hdr_left) = raw_ws_handshake(
+            addr,
+            &format!(
+                "User-Agent: LanAudioCast-Android/0.4.0\r\nX-Listener-Token: {valid_token}\r\nX-Device-Id: ws-phone-1\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(st_hdr_ok, 101);
+        let cfg_hdr: serde_json::Value =
+            serde_json::from_str(&read_first_ws_text_frame(&mut hdr_ws, &mut hdr_left).await)
+                .unwrap();
+        assert_eq!(cfg_hdr["type"], "sync_config");
+        let udp_token_hex = cfg_hdr["udp_token"].as_str().expect("udp_token present");
+        let udp_token = u64::from_str_radix(udp_token_hex, 16).unwrap();
+
+        // 8. UDP :48292 tests: missing/malformed, wrong token, valid token, then revoked token!
+        let udp_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_target = SocketAddr::from(([127, 0, 0, 1], udp_port));
+        let mut rbuf = [0u8; 1500];
+
+        // 8a. Missing/malformed UDP heartbeat -> no ACK
+        udp_client.send_to(b"NOPE", udp_target).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), udp_client.recv_from(&mut rbuf))
+                .await
+                .is_err()
+        );
+
+        // 8b. Wrong UDP token -> no ACK
+        let mut bad_hb = [0u8; 12];
+        bad_hb[..4].copy_from_slice(b"LACU");
+        bad_hb[4..12].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        udp_client.send_to(&bad_hb, udp_target).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), udp_client.recv_from(&mut rbuf))
+                .await
+                .is_err()
+        );
+
+        // 8c. Valid UDP token -> receives 12-byte LACA ACK AND receives broadcasted 5ms PCM datagrams!
+        let mut good_hb = [0u8; 12];
+        good_hb[..4].copy_from_slice(b"LACU");
+        good_hb[4..12].copy_from_slice(&udp_token.to_le_bytes());
+        udp_client.send_to(&good_hb, udp_target).await.unwrap();
+        let (ack_len, _) =
+            tokio::time::timeout(Duration::from_secs(2), udp_client.recv_from(&mut rbuf))
+                .await
+                .expect("valid UDP token should receive LACA ACK")
+                .unwrap();
+        assert_eq!(ack_len, 12);
+        assert_eq!(&rbuf[..4], b"LACA");
+        assert_eq!(
+            u64::from_le_bytes(rbuf[4..12].try_into().unwrap()),
+            udp_token
+        );
+
+        // Push a synthetic 10ms PCM chunk and confirm UDP client receives two 976-byte 5ms sub-packets
+        let _ = state.pcm_tx.send(crate::audio::capture::PcmChunk {
+            seq: 7,
+            sample_rate: 48_000,
+            capture_ts_us: 123_456,
+            pcm_bytes: Bytes::from(vec![0x11u8; 1920]),
+        });
+        let (p0_len, _) =
+            tokio::time::timeout(Duration::from_secs(2), udp_client.recv_from(&mut rbuf))
+                .await
+                .expect("UDP client should receive PCM packet 0")
+                .unwrap();
+        assert_eq!(p0_len, 976);
+        let (p1_len, _) =
+            tokio::time::timeout(Duration::from_secs(2), udp_client.recv_from(&mut rbuf))
+                .await
+                .expect("UDP client should receive PCM packet 1")
+                .unwrap();
+        assert_eq!(p1_len, 976);
+
+        // 9. Forget all devices -> active WS gets pairing_reset, UDP token is immediately revoked,
+        //    and reconnecting WS with the revoked token gets 401 Unauthorized!
+        state.forget_all_devices();
+        let reset_txt = read_first_ws_text_frame(&mut hdr_ws, &mut hdr_left).await;
+        let reset_msg: serde_json::Value = serde_json::from_str(&reset_txt).unwrap();
+        assert_eq!(reset_msg["type"], "pairing_reset");
+        drop(hdr_ws);
+
+        // Revoked UDP token must NOT receive LACA ACK
+        udp_client.send_to(&good_hb, udp_target).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), udp_client.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "Revoked UDP token must not receive ACK after forget_all_devices"
+        );
+
+        // Revoked WS token -> 401 Unauthorized
+        let (st_revoked, _, _, _) = raw_ws_handshake(
+            addr,
+            &format!(
+                "User-Agent: LanAudioCast-Android/0.4.0\r\nX-Listener-Token: {valid_token}\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(st_revoked, 401);
+
+        state.trigger_shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pair_endpoint_enforces_origin_and_per_ip_plus_global_rate_limits_and_qr_pin() {
+        let state = AppState::new(8080);
+        let desktop_token = state.desktop_token.clone();
+        let pin = state.pairing.current_pin();
+        let wrong_pin = if pin == "000000" { "999999" } else { "000000" };
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Cross-origin POST /api/pair -> 403 Forbidden
+        let mut xorigin = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://evil.example")
+            .body(Body::from(format!(r#"{{"pin":"{pin}"}}"#)))
+            .unwrap();
+        xorigin
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 41000))));
+        assert_eq!(
+            app.clone().oneshot(xorigin).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Per-IP limit (5 wrong attempts -> 6th returns 429 + Retry-After)
+        for i in 0..5u16 {
+            let mut bad = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/pair")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"pin":"{wrong_pin}"}}"#)))
+                .unwrap();
+            bad.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 21], 41001 + i))));
+            assert_eq!(
+                app.clone().oneshot(bad).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let mut ip_limited = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"pin":"{pin}"}}"#)))
+            .unwrap();
+        ip_limited
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 21], 41010))));
+        let resp_ip = app.clone().oneshot(ip_limited).await.unwrap();
+        assert_eq!(resp_ip.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp_ip.headers().contains_key(header::RETRY_AFTER));
+
+        // 3. Global limit (15 more wrong attempts across 3 other IPs -> 20 total -> fresh IP gets 429)
+        for octet in 22..25u8 {
+            for i in 0..5u16 {
+                let mut bad = HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"pin":"{wrong_pin}"}}"#)))
+                    .unwrap();
+                bad.extensions_mut().insert(ConnectInfo(SocketAddr::from((
+                    [192, 168, 1, octet],
+                    42000 + i,
+                ))));
+                assert_eq!(
+                    app.clone().oneshot(bad).await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+        let mut global_limited = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"pin":"{pin}"}}"#)))
+            .unwrap();
+        global_limited
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 99], 42100))));
+        let resp_global = app.clone().oneshot(global_limited).await.unwrap();
+        assert_eq!(resp_global.status(), StatusCode::TOO_MANY_REQUESTS);
+        let gbody = resp_global.into_body().collect().await.unwrap().to_bytes();
+        let gjson: serde_json::Value = serde_json::from_slice(&gbody).unwrap();
+        assert_eq!(gjson["scope"], "global");
+
+        // 4. QR URL includes #pin= when pin_required=true and omits it when disabled
+        let mut qr_on = HttpRequest::builder()
+            .uri("/api/admin/qr?ip=192.168.1.42")
+            .header("x-desktop-token", &desktop_token)
+            .body(Body::empty())
+            .unwrap();
+        qr_on
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42200))));
+        let qr_on_body = app
+            .clone()
+            .oneshot(qr_on)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let qr_on_json: serde_json::Value = serde_json::from_slice(&qr_on_body).unwrap();
+        assert_eq!(qr_on_json["listener_url"], "http://192.168.1.42:8080");
+        assert_eq!(
+            qr_on_json["qr_url"],
+            format!("http://192.168.1.42:8080/#pin={pin}")
+        );
+
+        let mut disable_pin = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/admin/pairing/config")
+            .header("content-type", "application/json")
+            .header("x-desktop-token", &desktop_token)
+            .body(Body::from(r#"{"pin_required":false}"#))
+            .unwrap();
+        disable_pin
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42201))));
+        assert_eq!(
+            app.clone().oneshot(disable_pin).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let mut qr_off = HttpRequest::builder()
+            .uri("/api/admin/qr?ip=192.168.1.42")
+            .header("x-desktop-token", &desktop_token)
+            .body(Body::empty())
+            .unwrap();
+        qr_off
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42202))));
+        let qr_off_body = app
+            .oneshot(qr_off)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let qr_off_json: serde_json::Value = serde_json::from_slice(&qr_off_body).unwrap();
+        assert_eq!(qr_off_json["qr_url"], "http://192.168.1.42:8080");
+    }
+
+    #[tokio::test]
+    async fn mp3_cookie_auth_rejects_missing_origin_and_cross_site_fetch_metadata() {
+        let state = AppState::new(8080);
+        state.enable_test_mp3_stream(true);
+        let pin = state.pairing.current_pin();
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 61));
+        let token = match state.pairing.try_pair(ip, &pin, Some("web-61"), Some("Chrome")) {
+            crate::server::auth::PairOutcome::Paired { token, .. } => token,
+            other => panic!("expected Paired, got {other:?}"),
+        };
+        let app = build_router(Arc::clone(&state));
+
+        // Missing Origin, Referer, and Sec-Fetch-Site on cookie auth -> 403
+        let mut bare_cookie = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("host", "192.168.1.10:8080")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
+            .body(Body::empty())
+            .unwrap();
+        bare_cookie
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 56001)));
+        assert_eq!(
+            app.clone().oneshot(bare_cookie).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Sec-Fetch-Site: cross-site on cookie auth -> 403
+        let mut cross_site = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("host", "192.168.1.10:8080")
+            .header("sec-fetch-site", "cross-site")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
+            .body(Body::empty())
+            .unwrap();
+        cross_site
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 56002)));
+        assert_eq!(
+            app.clone().oneshot(cross_site).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Same-origin Referer on cookie auth -> 200 OK
+        let mut same_referer = HttpRequest::builder()
+            .uri("/stream.mp3")
+            .header("host", "192.168.1.10:8080")
+            .header("referer", "http://192.168.1.10:8080/")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
+            .body(Body::empty())
+            .unwrap();
+        same_referer
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 56003)));
+        assert_eq!(
+            app.clone().oneshot(same_referer).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // /api/status reports paired=true for valid cookie on same-origin and paired=false on cross-origin
+        let mut st_same = HttpRequest::builder()
+            .uri("/api/status")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://192.168.1.10:8080")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
+            .body(Body::empty())
+            .unwrap();
+        st_same
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 56004)));
+        let st_same_body = app
+            .clone()
+            .oneshot(st_same)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let st_same_json: serde_json::Value = serde_json::from_slice(&st_same_body).unwrap();
+        assert_eq!(st_same_json["paired"], true);
+
+        let mut st_xorig = HttpRequest::builder()
+            .uri("/api/status")
+            .header("host", "192.168.1.10:8080")
+            .header("origin", "http://evil.example")
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
+            .body(Body::empty())
+            .unwrap();
+        st_xorig
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 56005)));
+        let st_xorig_body = app
+            .oneshot(st_xorig)
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let st_xorig_json: serde_json::Value = serde_json::from_slice(&st_xorig_body).unwrap();
+        assert_eq!(st_xorig_json["paired"], false);
+    }
 }

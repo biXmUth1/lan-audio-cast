@@ -24,8 +24,10 @@
   - Measures real physical DAC & Bluetooth pipeline delay via Android `AudioTrack.getTimestamp(AudioTimestamp)` (`PERFORMANCE_MODE_LOW_LATENCY`) and iOS `AVAudioSession.outputLatency`.
   - Automatically detects output switches (`Speaker` / `Wired` / `USB DAC` / `Bluetooth`), re-anchors the clock, and remembers per-device fine-tune offsets.
   - Runs as a true background media service (`ForegroundService` + `PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY` on Android; `UIBackgroundModes: audio` on iOS) so screen-off playback stays rock-solid.
-- **Zero-Config LAN Auto-Discovery + QR Fallback:**
-  - Windows host broadcasts lightweight UDP beacons on port `48291` — native phones discover your laptop in `< 200 ms` with one-tap connect, plus an offline in-app QR scanner and upgraded browser fallback at `http://<LAN-IP>:8080`.
+- **Zero-Config LAN Auto-Discovery + Pairing PIN & QR Access Control:**
+  - Windows host broadcasts lightweight UDP beacons on port `48291` — native phones discover your laptop in `< 200 ms`.
+  - **Require pairing PIN (ON by default):** Protects WebSocket `/ws/audio`, UDP `:48292`, HTTP `/stream.mp3`, and the browser receiver with a 6-digit desktop PIN (or one-tap QR `#pin=` scan), per-IP (`5/60s`) + global (`20/60s`) brute-force rate limits, persistent kicked-device blocking until allowed on desktop, secure per-host token storage (`AndroidKeyStore` AES-256-GCM / iOS Keychain / `HttpOnly; SameSite=Strict` cookie + `Origin` validation), and a **Forget all devices** reset button.
+  - **Security Note:** Pairing PIN provides **LAN access control only — it does NOT encrypt audio or control traffic** (local Wi-Fi PCM/UDP/MP3 stays unencrypted for sub-millisecond low-latency playback; use on trusted local networks).
 - **0.0 ms Laptop + Phone Sync & Seamless Output Hot-Swap:**
   - **Silent Laptop Mode + Sync Laptop Speakers:** Routes Windows audio through a virtual sink while playing a delayed local WASAPI monitor to your laptop's physical speakers so laptop and phones stay in exact acoustic lockstep with zero echo.
   - **Auto-Follow Output (Direct Loopback):** Switching Windows playback between Laptop Headphones ↔ Laptop Speakers seamlessly hot-swaps WASAPI capture without dropping phones.
@@ -161,8 +163,10 @@ lan-audio-cast/
 │   │   ├── devices.rs          # Windows Core Audio endpoint enumeration
 │   │   └── policy.rs           # Safe default-endpoint switching & emergency speaker restore
 │   ├── server/
-│   │   ├── mod.rs              # Axum HTTP/WS router, loopback/token auth, NTP & kick code 4000
+│   │   ├── mod.rs              # Axum HTTP/WS router, pairing & Origin auth, NTP & kick codes
+│   │   ├── auth.rs             # Pairing PIN manager, SHA-256 token hashes, rate limits & blocklist
 │   │   ├── discovery.rs        # UDP port 48291 LAN auto-discovery beacon & probe responder
+│   │   ├── udp_audio.rs        # UDP port 48292 low-latency 5ms PCM fast-path
 │   │   └── network.rs          # LAN interface scoring & SVG QR code generator
 │   └── stream/
 │       ├── hub.rs              # AppState, broadcast lifecycle, client registry & telemetry
@@ -182,10 +186,10 @@ lan-audio-cast/
 ## Running Tests
 
 ```powershell
-# Rust backend & audio DSP tests (20 tests)
+# Rust backend, pairing auth, and audio DSP tests (40 tests)
 cargo test --locked
 
-# Android protocol, NTP sync, and ring-buffer unit tests (5 tests)
+# Android protocol, pairing, NTP sync, and ring-buffer unit tests
 cd clients\android
 .\gradlew.bat testDebugUnitTest
 ```
