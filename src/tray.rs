@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -37,7 +37,14 @@ impl TrayBundle {
         self.item_quit.id()
     }
 
-    pub fn sync_status(&self, live: bool, client_count: usize, window_visible: bool) {
+    pub fn sync_status(
+        &self,
+        live: bool,
+        silent_mode: bool,
+        has_virtual_sink: bool,
+        client_count: usize,
+        window_visible: bool,
+    ) {
         let _ = self.tray.set_icon(Some(if live {
             self.icon_live.clone()
         } else {
@@ -61,17 +68,28 @@ impl TrayBundle {
             "Show LAN Audio Cast"
         });
         self.item_toggle.set_text(if live {
-            "Stop Broadcast (Restore Speakers)"
-        } else {
+            if silent_mode {
+                "Stop Broadcast (Restore Speakers)"
+            } else {
+                "Stop Broadcast"
+            }
+        } else if has_virtual_sink {
             "Start Broadcast (Silent Mode)"
+        } else {
+            "Start Broadcast"
         });
     }
 }
 
-pub fn create_tray() -> Result<TrayBundle> {
+pub fn create_tray(has_virtual_sink: bool) -> Result<TrayBundle> {
     let menu = Menu::new();
-    let item_show = MenuItem::new("Show LAN Audio Cast", true, None);
-    let item_toggle = MenuItem::new("Start Broadcast (Silent Mode)", true, None);
+    let item_show = MenuItem::new("Focus LAN Audio Cast", true, None);
+    let initial_toggle_label = if has_virtual_sink {
+        "Start Broadcast (Silent Mode)"
+    } else {
+        "Start Broadcast"
+    };
+    let item_toggle = MenuItem::new(initial_toggle_label, true, None);
     let item_copy = MenuItem::new("Copy Phone Listener URL", true, None);
     let item_quit = MenuItem::new("Quit LAN Audio Cast", true, None);
 
@@ -152,7 +170,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let byte_len = utf16.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        OpenClipboard(HWND::default()).context("OpenClipboard failed")?;
+        OpenClipboard(None).context("OpenClipboard failed")?;
         let res = (|| -> Result<()> {
             EmptyClipboard().context("EmptyClipboard failed")?;
             let hmem: HGLOBAL =
@@ -163,7 +181,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
             }
             std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
             let _ = GlobalUnlock(hmem);
-            SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0))
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)))
                 .context("SetClipboardData failed")?;
             Ok(())
         })();

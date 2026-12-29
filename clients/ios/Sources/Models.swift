@@ -5,11 +5,19 @@ struct HostEndpoint: Identifiable, Codable, Equatable, Hashable {
     let ip: String
     let port: Int
     var hostName: String
+    var hostId: String? = nil
+    var pinRequired: Bool = true
     var live: Bool
     var sampleRate: Int
     var channels: Int
     var lastSeenEpoch: TimeInterval
     var isRecentOnly: Bool
+    /// Transient QR-scanned PIN — intentionally omitted from CodingKeys so it is never persisted.
+    var pairingPin: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case ip, port, hostName, hostId, pinRequired, live, sampleRate, channels, lastSeenEpoch, isRecentOnly
+    }
 
     var httpBaseURL: URL? { URL(string: "http://\(ip):\(port)") }
     var wsAudioURL: URL? { URL(string: "ws://\(ip):\(port)/ws/audio") }
@@ -19,6 +27,9 @@ struct HostEndpoint: Identifiable, Codable, Equatable, Hashable {
 struct DiscoveryBeaconDTO: Codable {
     let app: String
     let version: String?
+    let protocol_version: Int?
+    let host_id: String?
+    let pin_required: Bool?
     let host_name: String?
     let ip: String?
     let port: Int?
@@ -28,6 +39,12 @@ struct DiscoveryBeaconDTO: Codable {
 }
 
 struct PublicStatusDTO: Codable {
+    let version: String?
+    let protocol_version: Int?
+    let host_id: String?
+    let pin_required: Bool?
+    let paired: Bool?
+    let blocked: Bool?
     let live: Bool
     let sample_rate: Int
     let channels: Int
@@ -108,6 +125,7 @@ enum PcmFrameParser {
     static func parse(_ data: Data) -> DecodedAudioFrame? {
         guard data.count > headerBytes else { return nil }
         let pcmByteLen = data.count - headerBytes
+        guard pcmByteLen % 4 == 0 else { return nil }
         let stereoFrames = pcmByteLen / 4
         guard stereoFrames > 0 else { return nil }
 
@@ -117,9 +135,18 @@ enum PcmFrameParser {
         let srRaw: UInt32 = data.withUnsafeBytes { raw in
             UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
         }
+        let sampleRate: Int
+        if srRaw == 0 {
+            sampleRate = 48_000
+        } else if (8_000...192_000).contains(srRaw) {
+            sampleRate = Int(srRaw)
+        } else {
+            return nil
+        }
         let captureTsUs: Int64 = data.withUnsafeBytes { raw in
             Int64(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: Int64.self))
         }
+        guard captureTsUs >= 0 else { return nil }
 
         var samples = [Int16](repeating: 0, count: stereoFrames * 2)
         data.withUnsafeBytes { raw in
@@ -131,7 +158,7 @@ enum PcmFrameParser {
 
         return DecodedAudioFrame(
             seq: seq,
-            sampleRate: srRaw > 0 ? Int(srRaw) : 48_000,
+            sampleRate: sampleRate,
             captureTsUs: captureTsUs,
             samples: samples,
             stereoFrames: stereoFrames
@@ -140,26 +167,67 @@ enum PcmFrameParser {
 }
 
 enum HostUrlParser {
+    private static func isValidIpv4(_ candidate: String) -> Bool {
+        let octets = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        for part in octets {
+            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0.isNumber }),
+                  let val = Int(part), (0...255).contains(val) else {
+                return false
+            }
+        }
+        return true
+    }
+
     static func parse(_ raw: String) -> HostEndpoint? {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extractedPin: String? = nil
+        if let hashIdx = trimmedRaw.firstIndex(of: "#") {
+            let fragment = String(trimmedRaw[trimmedRaw.index(after: hashIdx)...])
+            for pair in fragment.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2,
+                   kv[0].lowercased() == "pin",
+                   kv[1].count == 6,
+                   kv[1].allSatisfy({ $0.isNumber }) {
+                    extractedPin = String(kv[1])
+                    break
+                }
+            }
+        }
+
+        var cleaned = trimmedRaw
         for prefix in ["http://", "https://", "ws://", "wss://", "lan-audio-cast://"] {
             if cleaned.lowercased().hasPrefix(prefix) {
                 cleaned = String(cleaned.dropFirst(prefix.count))
+                break
             }
         }
-        if let slash = cleaned.firstIndex(of: "/") {
-            cleaned = String(cleaned[..<slash])
+        if let hash = cleaned.firstIndex(of: "#") {
+            cleaned = String(cleaned[..<hash])
         }
         if let query = cleaned.firstIndex(of: "?") {
             cleaned = String(cleaned[..<query])
         }
+        if let slash = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slash])
+        }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
 
-        let parts = cleaned.split(separator: ":", maxSplits: 1)
+        let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
         let host = String(parts[0]).trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, host.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
-            return nil
+        guard !host.isEmpty else { return nil }
+
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            guard isValidIpv4(host) else { return nil }
+        } else {
+            guard host.contains(where: { $0.isLetter }),
+                  !host.contains(".."),
+                  host.range(of: "^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$", options: .regularExpression) != nil else {
+                return nil
+            }
         }
 
         var port = 8080
@@ -172,11 +240,14 @@ enum HostUrlParser {
             ip: host,
             port: port,
             hostName: host,
+            hostId: nil,
+            pinRequired: true,
             live: false,
             sampleRate: 48_000,
             channels: 2,
             lastSeenEpoch: Date().timeIntervalSince1970,
-            isRecentOnly: false
+            isRecentOnly: false,
+            pairingPin: extractedPin
         )
     }
 }

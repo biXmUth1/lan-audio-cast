@@ -102,6 +102,32 @@ impl MonitorSyncRing {
             if delta == 0 {
                 return;
             }
+            if delta > 0x8000_0000 {
+                let back_steps = prev.wrapping_sub(chunk.seq);
+                if (1..=25).contains(&back_steps) {
+                    let slot_start =
+                        self.write_frame_total - (back_steps as i64 + 1) * frames as i64;
+                    let min_unread = if self.synced_started {
+                        self.read_pos_frames.ceil() as i64 + 3
+                    } else {
+                        0
+                    };
+                    let oldest_valid = (self.write_frame_total - RING_FRAMES as i64 + 64).max(0);
+                    if slot_start >= min_unread.max(oldest_valid)
+                        && slot_start + frames as i64 <= self.write_frame_total
+                    {
+                        const INV: f32 = 1.0 / 32768.0;
+                        for (i, frame_bytes) in chunk.pcm_bytes.as_chunks::<4>().0.iter().enumerate()
+                        {
+                            let l = i16::from_le_bytes([frame_bytes[0], frame_bytes[1]]) as f32 * INV;
+                            let r = i16::from_le_bytes([frame_bytes[2], frame_bytes[3]]) as f32 * INV;
+                            let idx = ((slot_start + i as i64) as usize) & RING_MASK;
+                            self.ring[idx] = [l, r];
+                        }
+                    }
+                }
+                return;
+            }
             if delta > 1 && delta <= 25 {
                 let missing = (delta - 1) as usize * frames;
                 for _ in 0..missing {
@@ -495,5 +521,42 @@ mod tests {
         // Small offset should adjust PI-PLL smoothly rather than hard-snapping
         ring.render_into(&mut out, 108_000);
         assert!((ring.pll_rate - 1.0).abs() > 1e-6);
+    }
+
+    #[test]
+    fn monitor_ring_backfills_out_of_order_chunks() {
+        let mut ring = MonitorSyncRing::new();
+        let make_chunk = |seq: u32, amp: i16| {
+            let mut pcm = Vec::with_capacity(480 * 4);
+            for _ in 0..480 {
+                pcm.extend_from_slice(&amp.to_le_bytes());
+                pcm.extend_from_slice(&amp.to_le_bytes());
+            }
+            PcmChunk {
+                seq,
+                sample_rate: TARGET_SAMPLE_RATE,
+                capture_ts_us: (seq as i64 - 1) * 10_000,
+                pcm_bytes: Bytes::from(pcm),
+            }
+        };
+
+        for seq in 1..=5u32 {
+            ring.push_chunk(&make_chunk(seq, 4_000));
+        }
+        // Deliver seq 7 before seq 6, then backfill seq 6 with strong amplitude
+        ring.push_chunk(&make_chunk(7, 4_000));
+        ring.push_chunk(&make_chunk(6, 20_000));
+        for seq in 8..=12u32 {
+            ring.push_chunk(&make_chunk(seq, 4_000));
+        }
+
+        // Render starting at seq 6's capture timestamp (50_000 us)
+        let mut out = vec![0i16; 480 * 2];
+        ring.render_into(&mut out, 50_000);
+        let max_sample = out.iter().map(|s| s.abs()).max().unwrap_or(0);
+        assert!(
+            max_sample > 15_000,
+            "expected backfilled seq 6 amplitude > 15000, got {max_sample}"
+        );
     }
 }

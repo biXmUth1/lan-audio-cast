@@ -21,6 +21,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Physical-phone-safe UDP LAN host discovery:
@@ -54,10 +55,13 @@ class LanDiscoveryClient(
                 cleanSender != null -> cleanSender
                 else -> return null
             }
+            val validPort = dto.port.takeIf { it in 1..65535 } ?: return null
             return HostEndpoint(
                 ip = resolvedIp,
-                port = dto.port.coerceIn(1, 65535),
+                port = validPort,
                 hostName = dto.hostName.trim().ifEmpty { resolvedIp },
+                hostId = dto.hostId.trim().takeIf { it.isNotEmpty() },
+                pinRequired = dto.pinRequired,
                 live = dto.live,
                 sampleRate = dto.sampleRate,
                 channels = dto.channels,
@@ -74,6 +78,7 @@ class LanDiscoveryClient(
     val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
 
     private var listenJob: Job? = null
+    private val activeSocketRef = AtomicReference<DatagramSocket?>(null)
     private val discoveredMap = LinkedHashMap<String, HostEndpoint>()
 
     fun start(scope: CoroutineScope) {
@@ -96,6 +101,7 @@ class LanDiscoveryClient(
                     runCatching { bind(InetSocketAddress(DISCOVERY_PORT)) }
                         .onFailure { bind(InetSocketAddress(0)) }
                 }
+                activeSocketRef.set(socket)
 
                 val probeJob = launch {
                     while (isActive) {
@@ -124,6 +130,7 @@ class LanDiscoveryClient(
                     } catch (_: SocketTimeoutException) {
                         // Expected poll timeout for clean cancellation & pruning
                     } catch (_: Throwable) {
+                        if (!isActive || socket.isClosed) break
                         delay(200)
                     }
 
@@ -141,6 +148,7 @@ class LanDiscoveryClient(
 
                 probeJob.cancel()
             } finally {
+                activeSocketRef.compareAndSet(socket, null)
                 runCatching { socket?.close() }
                 runCatching {
                     if (multicastLock?.isHeld == true) multicastLock.release()
@@ -151,19 +159,20 @@ class LanDiscoveryClient(
     }
 
     fun triggerProbe(scope: CoroutineScope) {
+        val activeSock = activeSocketRef.get()
+        if (activeSock == null || activeSock.isClosed) {
+            start(scope)
+            return
+        }
         scope.launch(Dispatchers.IO) {
-            runCatching {
-                DatagramSocket().use { s ->
-                    s.broadcast = true
-                    sendDiscoveryProbes(s)
-                }
-            }
+            runCatching { sendDiscoveryProbes(activeSock) }
         }
     }
 
     fun stop() {
         listenJob?.cancel()
         listenJob = null
+        runCatching { activeSocketRef.getAndSet(null)?.close() }
         _scanning.value = false
     }
 

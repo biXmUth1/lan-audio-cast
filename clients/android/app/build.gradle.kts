@@ -12,27 +12,41 @@ android {
     applicationId = "com.lanaudiocast"
     minSdk = 26
     targetSdk = 36
-    versionCode = 2
-    versionName = "0.3.0"
+    versionCode = 3
+    versionName = "0.4.0"
   }
 
   signingConfigs {
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     if (!keystorePath.isNullOrBlank()) {
+      val ksPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+      val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
+      val keyPass = System.getenv("ANDROID_KEY_PASSWORD")
+      if (ksPassword.isNullOrBlank() || ksAlias.isNullOrBlank() || keyPass.isNullOrBlank()) {
+        throw org.gradle.api.GradleException(
+          "ANDROID_KEYSTORE_PATH is set, but ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD is missing."
+        )
+      }
       create("release") {
         storeFile = file(keystorePath)
-        storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-        keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
-        keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+        storePassword = ksPassword
+        keyAlias = ksAlias
+        keyPassword = keyPass
       }
     }
   }
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfigs.findByName("release")?.let { signingConfig = it }
+      val releaseSigning = signingConfigs.findByName("release")
+      if (releaseSigning != null) {
+        signingConfig = releaseSigning
+      } else if (project.findProperty("signReleaseWithDebug")?.toString()?.toBoolean() == true) {
+        signingConfig = signingConfigs.getByName("debug")
+      }
     }
   }
 
@@ -66,13 +80,12 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.runtime.compose)
-  implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.activity.compose)
 
   implementation(libs.androidx.compose.ui)
-  implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.extended)
+  debugImplementation(libs.androidx.compose.ui.tooling.preview)
   debugImplementation(libs.androidx.compose.ui.tooling)
 
   implementation(libs.androidx.datastore.preferences)

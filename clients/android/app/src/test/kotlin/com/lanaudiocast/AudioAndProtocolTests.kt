@@ -1,16 +1,23 @@
 package com.lanaudiocast
 
+import com.lanaudiocast.audio.AudioCastService
 import com.lanaudiocast.audio.ChirpMatchedFilter
 import com.lanaudiocast.audio.ChirpScheduleDto
 import com.lanaudiocast.audio.NtpClockSync
 import com.lanaudiocast.audio.RingPcmBuffer
+import com.lanaudiocast.model.AudioRouteInfo
 import com.lanaudiocast.model.HostUrlParser
+import com.lanaudiocast.model.OutputRouteType
 import com.lanaudiocast.model.PcmFrameParser
 import com.lanaudiocast.net.AudioUdpClient
+import com.lanaudiocast.net.AudioWebSocketClient
 import com.lanaudiocast.net.LanDiscoveryClient
 import com.lanaudiocast.ui.components.YuvLuminanceExtractor
 import com.lanaudiocast.update.GitHubReleaseParser
 import com.lanaudiocast.update.SemVer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -23,6 +30,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 class AudioAndProtocolTests {
+    private val testJson = Json { ignoreUnknownKeys = true }
 
     @Test
     fun ntpClockSyncLocksWithin3PingsAndRejectsWifiSpikes() {
@@ -289,5 +297,238 @@ class AudioAndProtocolTests {
         assertEquals('A'.code.toByte(), pkt[1])
         assertEquals('C'.code.toByte(), pkt[2])
         assertEquals('U'.code.toByte(), pkt[3])
+    }
+
+    @Test
+    fun ringPcmBufferBackfillsOutOfOrderUdpPacketsWithoutSilenceGap() {
+        val ring = RingPcmBuffer(sampleRate = 48_000)
+        val chunkFrames = 240 // 5ms UDP packet
+        val steady = ShortArray(chunkFrames * 2) { 10_000 }
+        val lateAccent = ShortArray(chunkFrames * 2) { 22_000 }
+
+        // Push 10..=19 (50ms), skip 20, push 21..=30 (so chunk 20 sits at 50..55ms unread)
+        for (seq in 10L..19L) {
+            ring.pushChunk(seq = seq, captureTsUs = (seq - 10L) * 5_000L, pcmStereo = steady, stereoFrames = chunkFrames, fromUdp = true)
+        }
+        // Packet 21 arrives before packet 20 -> pre-zeroes slot 20
+        ring.pushChunk(seq = 21L, captureTsUs = 11L * 5_000L, pcmStereo = steady, stereoFrames = chunkFrames, fromUdp = true)
+        // Late packet 20 arrives while still far ahead of read head -> backfills slot 20 in-place
+        ring.pushChunk(seq = 20L, captureTsUs = 10L * 5_000L, pcmStereo = lateAccent, stereoFrames = chunkFrames, fromUdp = true)
+        // Push 22..=30 so sync window has plenty of audio
+        for (seq in 22L..30L) {
+            ring.pushChunk(seq = seq, captureTsUs = (seq - 10L) * 5_000L, pcmStereo = steady, stereoFrames = chunkFrames, fromUdp = true)
+        }
+
+        // Render starting right at capture time 50.0ms (chunk 20's backfilled slot):
+        // targetCaptureMs = speakerOutputTimeMs + clockOffset - syncDelay = 130 + 0 - 80 = 50.0ms
+        val out = ShortArray(chunkFrames * 2)
+        val res = ring.renderBlock(
+            outBuf = out,
+            outFrames = chunkFrames,
+            speakerOutputTimeMs = 130.0,
+            clockOffsetMs = 0.0,
+            clockLocked = true,
+            syncDelayMs = 80,
+            manualOffsetMs = 0,
+            gain = 1.0f,
+        )
+        assertTrue(res.synced)
+        // Expected RMS of 22000/32768 = ~0.67 (vs 0.0 if dropped as silence)
+        assertTrue("Expected backfilled UDP chunk energy > 0.45, got ${res.rms}", res.rms > 0.45f)
+    }
+
+    @Test
+    fun ringPcmBufferDeduplicatesWsToUdpHandoffOverlap() {
+        val ring = RingPcmBuffer(sampleRate = 48_000)
+        val wsFrames = 480 // 10ms WS chunk
+        val udpFrames = 240 // 5ms UDP sub-chunk
+        val wsPcm = ShortArray(wsFrames * 2) { 8_000 }
+        val udpPcm = ShortArray(udpFrames * 2) { 8_000 }
+
+        // WS delivers 0..10ms (seq 1) and 10..20ms (seq 2) -> 960 frames buffered
+        ring.pushChunk(seq = 1L, captureTsUs = 0L, pcmStereo = wsPcm, stereoFrames = wsFrames, fromUdp = false)
+        ring.pushChunk(seq = 2L, captureTsUs = 10_000L, pcmStereo = wsPcm, stereoFrames = wsFrames, fromUdp = false)
+        assertEquals(960, ring.availableFrames())
+
+        // UDP activates and delivers overlapping [10..15ms] and [15..20ms], then fresh [20..25ms]
+        ring.pushChunk(seq = 2L, captureTsUs = 10_000L, pcmStereo = udpPcm, stereoFrames = udpFrames, fromUdp = true)
+        ring.pushChunk(seq = 3L, captureTsUs = 15_000L, pcmStereo = udpPcm, stereoFrames = udpFrames, fromUdp = true)
+        assertEquals("Overlapping UDP chunks must not duplicate buffered frames", 960, ring.availableFrames())
+
+        ring.pushChunk(seq = 4L, captureTsUs = 20_000L, pcmStereo = udpPcm, stereoFrames = udpFrames, fromUdp = true)
+        assertEquals("Only fresh 5ms UDP chunk should advance ring by 240 frames", 1200, ring.availableFrames())
+    }
+
+    @Test
+    fun pcmBinaryFrameParserRejectsMalformedAlignmentSampleRateAndNegativeTimestamp() {
+        // Odd byte length (19 bytes) -> not 4-byte stereo frame aligned
+        assertNull(PcmFrameParser.parseBinaryFrame(ByteArray(19)))
+        // 18 bytes -> 2 bytes payload (not stereo 4-byte aligned)
+        assertNull(PcmFrameParser.parseBinaryFrame(ByteArray(18)))
+
+        fun makeFrame(rate: Int, tsUs: Long): ByteArray =
+            ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(1)
+                putInt(rate)
+                putLong(tsUs)
+                putShort(100)
+                putShort(-100)
+            }.array()
+
+        assertNull(PcmFrameParser.parseBinaryFrame(makeFrame(rate = 1, tsUs = 1000L)))
+        assertNull(PcmFrameParser.parseBinaryFrame(makeFrame(rate = 999_999, tsUs = 1000L)))
+        assertNull(PcmFrameParser.parseBinaryFrame(makeFrame(rate = 48_000, tsUs = -10L)))
+
+        val defaulted = PcmFrameParser.parseBinaryFrame(makeFrame(rate = 0, tsUs = 1000L))
+        assertNotNull(defaulted)
+        assertEquals(48_000, defaulted!!.sampleRate)
+    }
+
+    @Test
+    fun hostUrlParserHandlesCaseInsensitiveSchemesStrictIpv4AndIpv6() {
+        val upper = HostUrlParser.parse("HTTP://192.168.1.14:8080/")
+        assertNotNull(upper)
+        assertEquals("192.168.1.14", upper!!.ip)
+        assertEquals(8080, upper.port)
+
+        val custom = HostUrlParser.parse("LAN-AUDIO-CAST://10.0.0.5:9090?foo=bar")
+        assertNotNull(custom)
+        assertEquals("10.0.0.5", custom!!.ip)
+        assertEquals(9090, custom.port)
+
+        val mdns = HostUrlParser.parse("studio-pc.local:8080")
+        assertNotNull(mdns)
+        assertEquals("studio-pc.local", mdns!!.ip)
+
+        val ipv6 = HostUrlParser.parse("[fe80::1]:8080")
+        assertNotNull(ipv6)
+        assertEquals("[fe80::1]", ipv6!!.ip)
+        assertEquals(8080, ipv6.port)
+
+        assertNull(HostUrlParser.parse("999.999.999.999"))
+        assertNull(HostUrlParser.parse("192.168.1"))
+        assertNull(HostUrlParser.parse("192.168.1.1:8080:9999"))
+        assertNull(HostUrlParser.parse("192.168.1.1:0"))
+        assertNull(HostUrlParser.parse("192.168.1.1:70000"))
+        assertNull(HostUrlParser.parse(""))
+    }
+
+    @Test
+    fun gitHubReleaseParserRejectsNonHttpsAndSanitizesAssetFilename() {
+        val insecureJson = """
+        {
+          "tag_name": "v0.9.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {"name": "app.apk", "size": 1000, "browser_download_url": "http://insecure.example/app.apk"}
+          ]
+        }
+        """.trimIndent()
+        assertNull(GitHubReleaseParser.parseLatestApkRelease(insecureJson, "0.3.0"))
+
+        val traversalJson = """
+        {
+          "tag_name": "v0.9.0",
+          "html_url": "https://github.com/biXmUth1/lan-audio-cast/releases/tag/v0.9.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {"name": "../../weird name.apk", "size": 1000, "browser_download_url": "https://github.com/releases/app.apk"}
+          ]
+        }
+        """.trimIndent()
+        val parsed = GitHubReleaseParser.parseLatestApkRelease(traversalJson, "0.3.0")
+        assertNotNull(parsed)
+        assertEquals("weird_name.apk", parsed!!.apkFileName)
+    }
+
+    @Test
+    fun reconnectBackoffProgressesExponentiallyAndCapsAtFiveSeconds() {
+        assertEquals(1_000L, AudioCastService.computeReconnectDelayMs(-1))
+        assertEquals(1_000L, AudioCastService.computeReconnectDelayMs(0))
+        assertEquals(1_600L, AudioCastService.computeReconnectDelayMs(1))
+        assertEquals(2_560L, AudioCastService.computeReconnectDelayMs(2))
+        assertEquals(4_096L, AudioCastService.computeReconnectDelayMs(3))
+        assertEquals(5_000L, AudioCastService.computeReconnectDelayMs(4))
+        assertEquals(5_000L, AudioCastService.computeReconnectDelayMs(15))
+    }
+
+    @Test
+    fun discoveryBeaconRejectsOutOfRangePortAndTelemetryEscapesControlChars() {
+        assertNull(
+            LanDiscoveryClient.parseBeacon(
+                """{"app":"lan-audio-cast","host_name":"PC","ip":"192.168.1.10","port":0,"live":true}""",
+                senderIp = "192.168.1.10",
+            )
+        )
+        assertNull(
+            LanDiscoveryClient.parseBeacon(
+                """{"app":"lan-audio-cast","host_name":"PC","ip":"192.168.1.10","port":70000,"live":true}""",
+                senderIp = "192.168.1.10",
+            )
+        )
+
+        val encoded = AudioWebSocketClient.encodeTelemetryJson(
+            deviceName = "Pixel \"8\"\nLine2\tTab",
+            snap = AudioWebSocketClient.TelemetrySnapshot(
+                route = AudioRouteInfo(
+                    type = OutputRouteType.BLUETOOTH,
+                    name = "BT\r\nHeadset\\Pro",
+                    deviceKey = "bt:headset",
+                ),
+                hwLatencyMs = 172.34f,
+                syncErrorMs = -0.45f,
+                rttMs = Float.NaN,
+            ),
+        )
+        val parsed = Json.parseToJsonElement(encoded).jsonObject
+        assertEquals("client_telemetry", parsed["type"]?.jsonPrimitive?.content)
+        assertEquals("Pixel \"8\"\nLine2\tTab", parsed["device_name"]?.jsonPrimitive?.content)
+        assertEquals("BT\r\nHeadset\\Pro", parsed["output_name"]?.jsonPrimitive?.content)
+        assertEquals("0.0", parsed["rtt_ms"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun hostUrlParserExtractsQrPinFragmentWithoutLeakingIntoUrlsOrSerialization() {
+        val parsed = HostUrlParser.parse("http://192.168.1.44:8080/#pin=482910")
+        assertNotNull(parsed)
+        assertEquals("192.168.1.44", parsed!!.ip)
+        assertEquals(8080, parsed.port)
+        assertEquals("482910", parsed.pairingPin)
+        assertEquals("http://192.168.1.44:8080", parsed.httpBaseUrl)
+        assertEquals("ws://192.168.1.44:8080/ws/audio", parsed.wsAudioUrl)
+        assertEquals("http://192.168.1.44:8080/stream.mp3", parsed.mp3StreamUrl)
+
+        // @Transient guarantees pairingPin is NEVER serialized into persistent recent_hosts storage.
+        val encoded = Json.encodeToString(com.lanaudiocast.model.HostEndpoint.serializer(), parsed)
+        assertFalse("pairingPin must never be serialized to disk", encoded.contains("482910"))
+
+        // Non-6-digit or missing PIN fragment returns null pairingPin.
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080/#pin=12345")!!.pairingPin)
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080/#pin=abcdef")!!.pairingPin)
+        assertNull(HostUrlParser.parse("http://192.168.1.44:8080")!!.pairingPin)
+    }
+
+    @Test
+    fun discoveryBeaconAndPublicStatusDecodeV040PairingFields() {
+        val beacon = LanDiscoveryClient.parseBeacon(
+            """{"app":"lan-audio-cast","version":"0.4.0","protocol_version":2,"host_id":"host-uuid-42","pin_required":true,"host_name":"STUDIO-PC","ip":"192.168.1.14","port":8080,"live":true,"sample_rate":48000,"channels":2}""",
+            senderIp = "192.168.1.14",
+        )
+        assertNotNull(beacon)
+        assertEquals("host-uuid-42", beacon!!.hostId)
+        assertTrue(beacon.pinRequired)
+
+        val status = testJson.decodeFromString(
+            com.lanaudiocast.model.PublicStatusDto.serializer(),
+            """{"version":"0.4.0","protocol_version":2,"host_id":"host-uuid-42","pin_required":true,"paired":true,"blocked":false,"live":true,"sample_rate":48000,"channels":2,"sync_delay_ms":80,"auto_sync_delay":true,"master_delay_ms":0,"mp3_available":true,"client_count":1,"kicked":false}""",
+        )
+        assertEquals("0.4.0", status.version)
+        assertEquals(2, status.protocolVersion)
+        assertEquals("host-uuid-42", status.hostId)
+        assertTrue(status.pinRequired)
+        assertTrue(status.paired)
+        assertFalse(status.blocked)
     }
 }

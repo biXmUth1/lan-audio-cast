@@ -130,7 +130,10 @@ final class AudioSyncEngine {
         defer { bufferLock.unlock() }
 
         let captureTsMs = Double(frame.captureTsUs) / 1000.0
-        if let wasUdp = lastSourceWasUdp, wasUdp != fromUdp {
+        let chunkDurMs = Double(frame.stereoFrames) * 1000.0 / Self.sampleRate
+        let chunkEndCaptureMs = captureTsMs + chunkDurMs
+        let transportSwitched = (lastSourceWasUdp != nil && lastSourceWasUdp != fromUdp)
+        if transportSwitched {
             lastSeq = nil
         }
         lastSourceWasUdp = fromUdp
@@ -138,7 +141,24 @@ final class AudioSyncEngine {
         if let prev = lastSeq {
             let delta = frame.seq &- prev
             if delta == 0 { return }
-            if delta > 0x8000_0000 { return }
+            if delta > 0x8000_0000 {
+                let backSteps = prev &- frame.seq
+                if backSteps >= 1 && backSteps <= 25 {
+                    let slotStart = writeFrameTotal - Int64(backSteps + 1) * Int64(frame.stereoFrames)
+                    let minUnread: Int64 = syncedStarted ? (Int64(ceil(readPosFrames)) + 3) : 0
+                    let oldestValid = max(Int64(0), writeFrameTotal - Int64(Self.ringFrames) + 64)
+                    if slotStart >= max(minUnread, oldestValid) &&
+                        slotStart + Int64(frame.stereoFrames) <= writeFrameTotal {
+                        let inv: Float = 1.0 / 32768.0
+                        for i in 0..<frame.stereoFrames {
+                            let idx = Int((slotStart + Int64(i)) & Int64(Self.ringMask)) * 2
+                            ring[idx] = Float(frame.samples[i * 2]) * inv
+                            ring[idx + 1] = Float(frame.samples[i * 2 + 1]) * inv
+                        }
+                    }
+                }
+                return
+            }
             if delta > 1 && delta <= 25 {
                 let missing = Int(delta - 1) * frame.stereoFrames
                 for _ in 0..<missing {
@@ -154,18 +174,59 @@ final class AudioSyncEngine {
                 smoothedErrorMs = 0
                 integralErrTerm = 0
                 currentPllRate = 1.0
+                writeEndCaptureMs = 0
+            }
+        } else if transportSwitched && hasAudio && writeFrameTotal > 0 {
+            let gapMs = captureTsMs - writeEndCaptureMs
+            if gapMs > 0.5 && gapMs <= 125.0 {
+                let gapFrames = Int((gapMs * Self.sampleRate / 1000.0).rounded())
+                if gapFrames > 0 {
+                    for _ in 0..<gapFrames {
+                        let idx = Int(writeFrameTotal & Int64(Self.ringMask)) * 2
+                        ring[idx] = 0
+                        ring[idx + 1] = 0
+                        writeFrameTotal += 1
+                    }
+                }
+            } else if gapMs > 125.0 || gapMs < -500.0 {
+                writeFrameTotal = 0
+                readPosFrames = 0
+                syncedStarted = false
+                smoothedErrorMs = 0
+                integralErrTerm = 0
+                currentPllRate = 1.0
+                writeEndCaptureMs = 0
+            }
+        }
+
+        var startFrameOffset = 0
+        if hasAudio && writeFrameTotal > 0 && writeEndCaptureMs > 0 {
+            let overlapMs = writeEndCaptureMs - captureTsMs
+            if overlapMs > 0.05 && overlapMs < 500.0 {
+                if chunkEndCaptureMs <= writeEndCaptureMs + 0.05 {
+                    lastSeq = frame.seq
+                    return
+                }
+                startFrameOffset = min(
+                    frame.stereoFrames,
+                    max(0, Int((overlapMs * Self.sampleRate / 1000.0).rounded()))
+                )
+                if startFrameOffset >= frame.stereoFrames {
+                    lastSeq = frame.seq
+                    return
+                }
             }
         }
         lastSeq = frame.seq
 
         let inv: Float = 1.0 / 32768.0
-        for i in 0..<frame.stereoFrames {
+        for i in startFrameOffset..<frame.stereoFrames {
             let idx = Int(writeFrameTotal & Int64(Self.ringMask)) * 2
             ring[idx] = Float(frame.samples[i * 2]) * inv
             ring[idx + 1] = Float(frame.samples[i * 2 + 1]) * inv
             writeFrameTotal += 1
         }
-        writeEndCaptureMs = captureTsMs + (Double(frame.stereoFrames) * 1000.0 / Self.sampleRate)
+        writeEndCaptureMs = chunkEndCaptureMs
         hasAudio = true
     }
 

@@ -51,6 +51,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -71,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -152,7 +155,7 @@ fun SquashToggle(
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
+                .offset { IntOffset(thumbOffset.roundToPx(), 0) }
                 .size(22.dp)
                 .graphicsLayer {
                     this.scaleX = scaleX
@@ -173,8 +176,8 @@ fun GlidingPillSegmentedControl(
     options: List<Pair<String, String>>, // Pair(title, subtitle)
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    disabledIndices: Set<Int> = emptySet(),
     modifier: Modifier = Modifier,
+    disabledIndices: Set<Int> = emptySet(),
 ) {
     val haptics = LocalHapticFeedback.current
     BoxWithConstraints(
@@ -196,7 +199,7 @@ fun GlidingPillSegmentedControl(
         // Sliding pill indicator
         Box(
             modifier = Modifier
-                .offset(x = pillOffset)
+                .offset { IntOffset(pillOffset.roundToPx(), 0) }
                 .width(segmentWidth)
                 .height(48.dp)
                 .clip(RoundedCornerShape(10.dp))
@@ -282,7 +285,7 @@ fun LiquidSyncHeroControl(
         targetValue = when (phase) {
             PlaybackPhase.LIVE -> 1f
             PlaybackPhase.BUFFERING -> 0.88f
-            PlaybackPhase.LOCKING_CLOCK -> (lockSamples.coerceIn(1, 8) / 8f) * 0.82f
+            PlaybackPhase.LOCKING_CLOCK -> (lockSamples.coerceIn(1, 12) / 12f) * 0.82f
             PlaybackPhase.CONNECTING, PlaybackPhase.RECONNECTING -> 0.25f
             else -> 0f
         },
@@ -450,7 +453,7 @@ fun LiquidSyncHeroControl(
                         }
                         else -> {
                             val label = when (currentPhase) {
-                                PlaybackPhase.LOCKING_CLOCK -> "Lock ${lockSamples.coerceAtMost(8)}/8"
+                                PlaybackPhase.LOCKING_CLOCK -> "Lock ${lockSamples.coerceAtMost(12)}/12"
                                 PlaybackPhase.BUFFERING -> "Buffering"
                                 PlaybackPhase.RECONNECTING -> "Retrying"
                                 else -> "Linking"
@@ -476,10 +479,10 @@ fun LiquidSyncHeroControl(
 @Composable
 fun HoldToConfirmButton(
     label: String,
-    holdingLabel: String = "Hold…",
-    holdDurationMs: Int = 600,
     onConfirmed: () -> Unit,
     modifier: Modifier = Modifier,
+    holdingLabel: String = "Hold…",
+    holdDurationMs: Int = 600,
 ) {
     val haptics = LocalHapticFeedback.current
     val progress = remember { Animatable(0f) }
@@ -617,6 +620,11 @@ fun SearchExpandBar(
             enter = expandHorizontally(spring(dampingRatio = 0.78f, stiffness = 420f)) + fadeIn(),
             exit = shrinkHorizontally(spring(dampingRatio = 0.82f, stiffness = 460f)) + fadeOut(),
         ) {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                delay(120)
+                runCatching { focusRequester.requestFocus() }
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.width(210.dp),
@@ -644,8 +652,26 @@ fun SearchExpandBar(
                             imeAction = ImeAction.Go,
                         ),
                         keyboardActions = KeyboardActions(onGo = { onSubmit() }),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
                     )
+                }
+                if (query.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSubmit()
+                        },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = "Connect to IP",
+                            tint = ObsidianColors.Ink,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
                 IconButton(
                     onClick = {
@@ -675,9 +701,9 @@ fun VelocityTiltFader(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
     centerZero: Boolean = false,
     accentColor: Color = ObsidianColors.Signal,
-    modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val tiltDeg = remember { Animatable(0f) }

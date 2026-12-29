@@ -179,6 +179,76 @@ struct ReceiverView: View {
             HardwareInspectorSheet(vm: vm)
                 .presentationDetents([.medium])
         }
+        .sheet(isPresented: Binding(
+            get: { vm.pinPromptRequired },
+            set: { if !$0 { vm.dismissPinPrompt() } }
+        )) {
+            PairingPinSheet(vm: vm)
+                .presentationDetents([.height(320)])
+        }
+    }
+}
+
+private struct PairingPinSheet: View {
+    @ObservedObject var vm: CastViewModel
+    @State private var pinText = ""
+
+    var body: some View {
+        ZStack {
+            ObsidianColors.plate.ignoresSafeArea()
+            VStack(spacing: 14) {
+                Text("Enter pairing PIN")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(ObsidianColors.ink)
+                Text("Enter the 6-digit PIN shown in LAN Audio Cast on your desktop.")
+                    .font(.system(size: 13))
+                    .foregroundColor(ObsidianColors.inkMuted)
+                    .multilineTextAlignment(.center)
+
+                TextField("000000", text: $pinText)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.center)
+                    .font(.system(size: 24, weight: .bold, design: .monospaced))
+                    .foregroundColor(ObsidianColors.ink)
+                    .padding(12)
+                    .background(ObsidianColors.well, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(ObsidianColors.signal, lineWidth: 1.5))
+                    .onChange(of: pinText) { val in
+                        pinText = String(val.filter { $0.isNumber }.prefix(6))
+                    }
+
+                if let err = vm.pinErrorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundColor(ObsidianColors.signal)
+                        .multilineTextAlignment(.center)
+                }
+
+                HStack(spacing: 10) {
+                    Button("Cancel") { vm.dismissPinPrompt() }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(ObsidianColors.control, in: Capsule())
+                        .foregroundColor(ObsidianColors.inkSecondary)
+
+                    Button(vm.pairingInProgress ? "Pairing…" : "Pair & Listen") {
+                        vm.submitPairingPin(pinText)
+                    }
+                    .disabled(pinText.count != 6 || vm.pairingInProgress)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(ObsidianColors.signal, in: Capsule())
+                    .foregroundColor(ObsidianColors.chassis)
+                    .font(.system(size: 14, weight: .bold))
+                }
+
+                Text("Access control only — LAN audio traffic is not encrypted.")
+                    .font(.system(size: 11))
+                    .foregroundColor(ObsidianColors.inkMuted)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(20)
+        }
     }
 }
 

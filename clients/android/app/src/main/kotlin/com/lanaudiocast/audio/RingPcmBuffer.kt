@@ -1,9 +1,11 @@
 package com.lanaudiocast.audio
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -91,7 +93,10 @@ class RingPcmBuffer(
             if (stereoFrames <= 0 || pcmStereo.size < stereoFrames * 2) return
 
             val captureTsMs = captureTsUs / 1000.0
-            if (lastSourceWasUdp != null && lastSourceWasUdp != fromUdp) {
+            val chunkDurMs = stereoFrames * 1000.0 / sampleRate
+            val chunkEndCaptureMs = captureTsMs + chunkDurMs
+            val transportSwitched = lastSourceWasUdp != null && lastSourceWasUdp != fromUdp
+            if (transportSwitched) {
                 // Smoothly transition seq namespaces when switching between UDP 5ms and WS 10ms
                 lastSeq = null
             }
@@ -101,8 +106,27 @@ class RingPcmBuffer(
             if (prevSeq != null) {
                 val delta = (seq - prevSeq) and 0xFFFF_FFFFL
                 if (delta == 0L) return
-                // Drop stale out-of-order UDP datagram silently without rewinding clock
-                if (delta > 0x8000_0000L) return
+                // Backfill late out-of-order UDP datagram into its pre-zeroed gap slot if still ahead of read head
+                if (delta > 0x8000_0000L) {
+                    val backSteps = (prevSeq - seq) and 0xFFFF_FFFFL
+                    if (backSteps in 1L..MAX_GAP_FILL_CHUNKS) {
+                        val slotStart = writeFrameTotal - (backSteps + 1L) * stereoFrames.toLong()
+                        val minUnread = if (syncedStarted) ceil(readPosFrames).toLong() + 3L else 0L
+                        val oldestValid = max(0L, writeFrameTotal - RING_FRAMES + 64L)
+                        if (slotStart >= max(minUnread, oldestValid) &&
+                            slotStart + stereoFrames <= writeFrameTotal
+                        ) {
+                            var pos = slotStart
+                            for (i in 0 until stereoFrames) {
+                                val idx = ((pos and RING_MASK.toLong()).toInt()) * 2
+                                ring[idx] = pcmStereo[i * 2]
+                                ring[idx + 1] = pcmStereo[i * 2 + 1]
+                                pos++
+                            }
+                        }
+                    }
+                    return
+                }
                 if (delta in 2L..MAX_GAP_FILL_CHUNKS) {
                     val missingFrames = ((delta - 1L) * stereoFrames).toInt()
                     writeSilenceLocked(missingFrames)
@@ -114,19 +138,55 @@ class RingPcmBuffer(
                     smoothedErrorMs = 0.0
                     integralErrTerm = 0.0
                     currentPllRate = 1.0
+                    writeEndCaptureMs = 0.0
+                }
+            } else if (transportSwitched && hasAudio && writeFrameTotal > 0L) {
+                val gapMs = captureTsMs - writeEndCaptureMs
+                if (gapMs > 0.5 && gapMs <= 125.0) {
+                    val gapFrames = ((gapMs * sampleRate) / 1000.0).roundToInt()
+                    if (gapFrames > 0) {
+                        writeSilenceLocked(gapFrames)
+                    }
+                } else if (gapMs > 125.0 || gapMs < -500.0) {
+                    writeFrameTotal = 0L
+                    readPosFrames = 0.0
+                    syncedStarted = false
+                    smoothedErrorMs = 0.0
+                    integralErrTerm = 0.0
+                    currentPllRate = 1.0
+                    writeEndCaptureMs = 0.0
+                }
+            }
+
+            // Guard against WS-to-UDP or UDP-to-WS overlap so buffered frames are never appended twice
+            var startFrameOffset = 0
+            if (hasAudio && writeFrameTotal > 0L && writeEndCaptureMs > 0.0) {
+                val overlapMs = writeEndCaptureMs - captureTsMs
+                if (overlapMs > 0.05 && overlapMs < 500.0) {
+                    if (chunkEndCaptureMs <= writeEndCaptureMs + 0.05) {
+                        lastSeq = seq
+                        return
+                    }
+                    startFrameOffset = ((overlapMs * sampleRate) / 1000.0)
+                        .roundToInt()
+                        .coerceIn(0, stereoFrames)
+                    if (startFrameOffset >= stereoFrames) {
+                        lastSeq = seq
+                        return
+                    }
                 }
             }
             lastSeq = seq
 
             var w = writeFrameTotal
-            for (i in 0 until stereoFrames) {
+            for (i in startFrameOffset until stereoFrames) {
                 val idx = ((w and RING_MASK.toLong()).toInt()) * 2
                 ring[idx] = pcmStereo[i * 2]
                 ring[idx + 1] = pcmStereo[i * 2 + 1]
                 w++
             }
             writeFrameTotal = w
-            writeEndCaptureMs = captureTsMs + (stereoFrames * 1000.0 / sampleRate)
+            writeEndCaptureMs = chunkEndCaptureMs
             hasAudio = true
 
             // Prevent write head from lapping read cursor

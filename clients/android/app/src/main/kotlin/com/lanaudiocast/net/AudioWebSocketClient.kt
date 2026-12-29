@@ -17,14 +17,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -33,9 +37,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+sealed class PairResult {
+    data class Success(val token: String, val hostId: String, val deviceId: String) : PairResult()
+    data class InvalidPin(val message: String) : PairResult()
+    data class Blocked(val message: String) : PairResult()
+    data class RateLimited(val retryAfterSecs: Int, val message: String) : PairResult()
+    data class NetworkError(val message: String) : PairResult()
+}
+
 data class SyncConfigPayload(
     val syncDelayMs: Int,
-    val autoSyncDelay: Boolean = true,
+    val autoSyncDelay: Boolean? = null,
     val udpAudioPort: Int? = null,
     val udpToken: String? = null,
 )
@@ -45,6 +57,7 @@ data class SyncConfigPayload(
  * - Handles 16-byte LE binary PCM frames (fallback when UDP fast-path unavailable)
  * - Runs rapid 12-ping NTP burst on connect, then 1.0s steady-state sync probes
  * - Coordinates UDP :48292 fast-path handoff, Auto Fleet Sync updates, and acoustic chirps
+ * - Authenticates via X-Listener-Token / X-Device-Id headers and handles PIN / blocked responses
  */
 class AudioWebSocketClient(
     private val clockSync: NtpClockSync,
@@ -55,10 +68,27 @@ class AudioWebSocketClient(
     private val onChirpBusy: () -> Unit = {},
     private val onConnected: () -> Unit,
     private val onKicked: (String) -> Unit,
+    private val onAuthRequired: (String) -> Unit = {},
+    private val onBlocked: (String) -> Unit = {},
     private val onDisconnected: (String) -> Unit,
 ) {
     companion object {
         const val CLOSE_CODE_KICKED = 4000
+        const val CLOSE_CODE_PAIRING_RESET = 4001
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        internal fun encodeTelemetryJson(deviceName: String, snap: TelemetrySnapshot): String {
+            return buildJsonObject {
+                put("type", "client_telemetry")
+                put("client_kind", "android_native")
+                put("device_name", deviceName)
+                put("output_route", snap.route.type.protocolKey)
+                put("output_name", snap.route.name)
+                put("hw_latency_ms", if (snap.hwLatencyMs.isFinite()) (snap.hwLatencyMs * 10.0).toInt() / 10.0 else 0.0)
+                put("sync_error_ms", if (snap.syncErrorMs.isFinite()) (snap.syncErrorMs * 100.0).toInt() / 100.0 else 0.0)
+                put("rtt_ms", if (snap.rttMs.isFinite()) (snap.rttMs * 10.0).toInt() / 10.0 else 0.0)
+            }.toString()
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -73,19 +103,29 @@ class AudioWebSocketClient(
     private var pingJob: Job? = null
     private var telemetryJob: Job? = null
 
-    fun fetchHostStatus(host: HostEndpoint, checkKick: Boolean = false): PublicStatusDto? {
+    fun fetchHostStatus(
+        host: HostEndpoint,
+        checkKick: Boolean = false,
+        listenerToken: String? = null,
+        deviceId: String? = null,
+    ): PublicStatusDto? {
         val url = if (checkKick) {
             "${host.httpBaseUrl}/api/status?check_kick=1"
         } else {
             "${host.httpBaseUrl}/api/status"
         }
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .header("Cache-Control", "no-store")
             .header("User-Agent", userAgent())
-            .build()
+        if (!listenerToken.isNullOrBlank()) {
+            reqBuilder.header("X-Listener-Token", listenerToken)
+        }
+        if (!deviceId.isNullOrBlank()) {
+            reqBuilder.header("X-Device-Id", deviceId)
+        }
         return runCatching {
-            httpClient.newCall(req).execute().use { resp ->
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string() ?: return null
                 json.decodeFromString<PublicStatusDto>(body)
@@ -93,19 +133,81 @@ class AudioWebSocketClient(
         }.getOrNull()
     }
 
+    fun pairWithPin(
+        host: HostEndpoint,
+        pin: String,
+        deviceId: String,
+        deviceName: String = Build.MODEL ?: "Android Phone",
+    ): PairResult {
+        val payload = buildJsonObject {
+            put("pin", pin.trim())
+            put("device_id", deviceId)
+            put("device_name", deviceName)
+        }.toString()
+        val req = Request.Builder()
+            .url("${host.httpBaseUrl}/api/pair")
+            .header("User-Agent", userAgent())
+            .header("X-Device-Id", deviceId)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                val parsed = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
+                val errText = parsed?.get("error")?.jsonPrimitive?.content
+                when (resp.code) {
+                    200 -> {
+                        val tok = parsed?.get("token")?.jsonPrimitive?.content
+                        val hostId = parsed?.get("host_id")?.jsonPrimitive?.content ?: host.hostId ?: host.addressKey
+                        val devId = parsed?.get("device_id")?.jsonPrimitive?.content ?: deviceId
+                        if (tok.isNullOrBlank()) {
+                            PairResult.NetworkError("Host returned an empty pairing token")
+                        } else {
+                            PairResult.Success(token = tok, hostId = hostId, deviceId = devId)
+                        }
+                    }
+                    401 -> PairResult.InvalidPin(errText ?: "Incorrect pairing PIN.")
+                    403 -> PairResult.Blocked(
+                        errText ?: "This device was blocked by the host. Allow it on the desktop app first."
+                    )
+                    429 -> {
+                        val retry = resp.header("Retry-After")?.toIntOrNull()
+                            ?: parsed?.get("retry_after_secs")?.jsonPrimitive?.intOrNull
+                            ?: 60
+                        PairResult.RateLimited(
+                            retryAfterSecs = retry,
+                            message = errText ?: "Too many incorrect PIN attempts. Wait ${retry}s and try again.",
+                        )
+                    }
+                    else -> PairResult.NetworkError(errText ?: "Pairing failed (HTTP ${resp.code})")
+                }
+            }
+        }.getOrElse { err ->
+            PairResult.NetworkError(err.message ?: "Could not reach host to pair")
+        }
+    }
+
     fun connect(
         host: HostEndpoint,
         scope: CoroutineScope,
+        listenerToken: String? = null,
+        deviceId: String? = null,
         telemetryProvider: () -> TelemetrySnapshot,
     ) {
         disconnect()
         clockSync.reset()
         kickedByHost.set(false)
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(host.wsAudioUrl)
             .header("User-Agent", userAgent())
-            .build()
+        if (!listenerToken.isNullOrBlank()) {
+            reqBuilder.header("X-Listener-Token", listenerToken)
+        }
+        if (!deviceId.isNullOrBlank()) {
+            reqBuilder.header("X-Device-Id", deviceId)
+        }
+        val req = reqBuilder.build()
 
         val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -127,11 +229,19 @@ class AudioWebSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == CLOSE_CODE_PAIRING_RESET || reason == "pairing_reset") {
+                    if (kickedByHost.compareAndSet(false, true) && activeSocket.compareAndSet(webSocket, null)) {
+                        stopLoops()
+                        webSocket.close(1000, null)
+                        onAuthRequired("Host forgot all paired devices — enter the new pairing PIN.")
+                        return
+                    }
+                }
                 if (code == CLOSE_CODE_KICKED || reason == "kicked_by_host") {
                     if (kickedByHost.compareAndSet(false, true) && activeSocket.compareAndSet(webSocket, null)) {
                         stopLoops()
                         webSocket.close(1000, null)
-                        onKicked("Disconnected by host")
+                        onKicked("Blocked by host — allow this device on the desktop app to reconnect.")
                         return
                     }
                 }
@@ -139,11 +249,19 @@ class AudioWebSocketClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code == CLOSE_CODE_PAIRING_RESET || reason == "pairing_reset") {
+                    val wasActive = activeSocket.compareAndSet(webSocket, null)
+                    if (kickedByHost.compareAndSet(false, true) || wasActive) {
+                        stopLoops()
+                        if (wasActive) onAuthRequired("Host forgot all paired devices — enter the new pairing PIN.")
+                    }
+                    return
+                }
                 if (code == CLOSE_CODE_KICKED || reason == "kicked_by_host" || kickedByHost.get()) {
                     val wasActive = activeSocket.compareAndSet(webSocket, null)
                     if (kickedByHost.compareAndSet(false, true) || wasActive) {
                         stopLoops()
-                        if (wasActive) onKicked("Disconnected by host")
+                        if (wasActive) onKicked("Blocked by host — allow this device on the desktop app to reconnect.")
                     }
                     return
                 }
@@ -161,7 +279,14 @@ class AudioWebSocketClient(
                 }
                 if (activeSocket.compareAndSet(webSocket, null)) {
                     stopLoops()
-                    onDisconnected(t.message ?: "Connection lost")
+                    val code = response?.code
+                    if (code == 401) {
+                        onAuthRequired("Pairing PIN required.")
+                    } else if (code == 403) {
+                        onBlocked("Blocked by host — allow this device on the desktop app to reconnect.")
+                    } else {
+                        onDisconnected(t.message ?: "Connection lost")
+                    }
                 }
             }
         })
@@ -218,19 +343,8 @@ class AudioWebSocketClient(
             delay(500L)
             while (isActive && activeSocket.get() === ws) {
                 val snap = provider()
-                val deviceName = escapeJson(Build.MODEL ?: "Android Phone")
-                val outName = escapeJson(snap.route.name)
-                val payload = buildString {
-                    append("""{"type":"client_telemetry",""")
-                    append(""""client_kind":"android_native",""")
-                    append(""""device_name":"$deviceName",""")
-                    append(""""output_route":"${snap.route.type.protocolKey}",""")
-                    append(""""output_name":"$outName",""")
-                    append(""""hw_latency_ms":${"%.1f".format(java.util.Locale.US, snap.hwLatencyMs)},""")
-                    append(""""sync_error_ms":${"%.2f".format(java.util.Locale.US, snap.syncErrorMs)},""")
-                    append(""""rtt_ms":${"%.1f".format(java.util.Locale.US, snap.rttMs)}}""")
-                }
-                ws.send(payload)
+                val deviceName = Build.MODEL ?: "Android Phone"
+                ws.send(encodeTelemetryJson(deviceName, snap))
                 delay(1_000L)
             }
         }
@@ -282,12 +396,22 @@ class AudioWebSocketClient(
             }
             "acoustic_chirp_busy" -> onChirpBusy()
             "kicked" -> {
-                val reason = obj["reason"]?.jsonPrimitive?.content ?: "Disconnected by host"
+                val reason = obj["reason"]?.jsonPrimitive?.content ?: "Blocked by host"
                 if (kickedByHost.compareAndSet(false, true)) {
                     val old = activeSocket.getAndSet(null)
                     stopLoops()
                     runCatching { old?.close(1000, "kicked") }
                     onKicked(reason)
+                }
+            }
+            "pairing_reset" -> {
+                val reason = obj["reason"]?.jsonPrimitive?.content
+                    ?: "Host forgot all paired devices — enter the new pairing PIN."
+                if (kickedByHost.compareAndSet(false, true)) {
+                    val old = activeSocket.getAndSet(null)
+                    stopLoops()
+                    runCatching { old?.close(1000, "pairing_reset") }
+                    onAuthRequired(reason)
                 }
             }
         }
@@ -302,9 +426,6 @@ class AudioWebSocketClient(
 
     private fun monotonicNowMs(): Double = System.nanoTime() / 1_000_000.0
 
-    private fun userAgent(): String =
+    fun userAgent(): String =
         "LanAudioCast-Android/${BuildConfig.VERSION_NAME} (${Build.MODEL}; Android ${Build.VERSION.RELEASE})"
-
-    private fun escapeJson(raw: String): String =
-        raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }

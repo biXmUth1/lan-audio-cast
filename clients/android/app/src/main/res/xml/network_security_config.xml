@@ -2,4 +2,11 @@
 <network-security-config>
     <!-- Permits local LAN HTTP & WebSocket (ws://192.168.x.x:8080) connections to the Windows host -->
     <base-config cleartextTrafficPermitted="true" />
+
+    <!-- Strictly enforce TLS/HTTPS for all GitHub Releases API & APK download endpoints -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">api.github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+    </domain-config>
 </network-security-config>

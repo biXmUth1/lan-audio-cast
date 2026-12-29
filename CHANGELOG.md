@@ -2,6 +2,21 @@
 
 All notable changes to **LAN Audio Cast** are documented in this file.
 
+## [0.4.0] — 2026-12-29
+
+> **Important Notice:** **`v0.3.0` Android users must uninstall the old app once before installing `v0.4.0`**, and **real-device testing is still in progress**. Starting with `v0.4.0`, Android release APKs are signed with a permanent release key (previous `v0.3.0` builds used an ephemeral debug key, so Android blocks in-place signature changes). All future updates from `v0.4.0` onward will install in-place via the in-app updater.
+
+### Added
+- **Pairing PIN Access Control Across Every Listener Path (`src/server/auth.rs`, `src/server/mod.rs`, `web/`, Android, iOS):**
+  - **Require pairing PIN (ON by default):** Protects `/ws/audio`, UDP `:48292`, `/stream.mp3`, and the browser receiver. Note: access control only — LAN audio traffic remains unencrypted for sub-millisecond Wi-Fi sync.
+  - **Dual Brute-Force Rate Limiting:** Per-IP (`5` failed attempts / `60 s`) AND global (`20` failed attempts / `60 s` across all IPs) rate limits on `POST /api/pair` returning `429 Too Many Requests` + `Retry-After`.
+  - **Persistent Kicked-Device Blocking & Desktop Allow:** Kicking a device revokes its token and blocks both its `device_id` and IP from reconnecting or re-pairing until explicitly **Allowed** on the desktop app (`POST /api/admin/pairing/allow/{id}`).
+  - **Remembered Paired Devices + Forget All:** Host persists SHA-256 token hashes (never plaintext) and `host_id` across restarts and IP changes; Android encrypts per-host tokens via `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit); iOS uses Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`); Web listener uses `HttpOnly; SameSite=Strict` cookies (`lac_session`). Desktop **Hold to forget all** revokes all paired devices and rotates the PIN while keeping kicked devices blocked.
+  - **QR `#pin=` Auto-Pairing:** Desktop QR codes embed `/#pin=<6digits>` when PIN mode is active so mobile apps and browsers pair automatically without exposing the PIN in HTTP request lines or saved recent-host lists.
+  - **Strict `Origin` Header Enforcement on Cookie Auth:** Rejects missing or cross-origin `Origin` / `Sec-Fetch-Site` / `Referer` on cookie-authenticated `/ws/audio`, `/stream.mp3`, and `POST /api/pair` requests (`403 Forbidden`).
+  - **Clean Legacy Client Handling (`v0.3.0` and older):** Legacy mobile apps connecting to `/ws/audio` without a token receive an explicit `"please update LAN Audio Cast to v0.4.0+"` notice and disconnect cleanly without receiving audio or UDP access.
+- **Full Audit & Hardening (`AUD-01`–`AUD-29`):** Enabled Android R8 code & resource shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`, `proguard-rules.pro`), stateful exact-rational WASAPI resampler, crash-safe virtual-sink speaker restoration marker, ephemeral UDP fallback, WebSocket send timeouts & half-open eviction, HTTPS-only in-app updater checks, Android `AudioFocusRequest` handling, and comprehensive automated tests across Rust and Android.
+
 ## [0.3.0] — 2026-12-17
 
 ### Added

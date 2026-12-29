@@ -12,7 +12,9 @@ use std::sync::Arc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::audio::policy::emergency_restore_default_device;
+use crate::audio::policy::{
+    emergency_restore_default_device, recover_stale_virtual_sink_on_startup,
+};
 use crate::server::build_router;
 use crate::server::network::primary_lan_ip;
 use crate::stream::hub::AppState;
@@ -73,6 +75,25 @@ fn parse_cli() -> CliOptions {
     opts
 }
 
+fn show_startup_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        use windows_core::{HSTRING, PCWSTR};
+
+        let wide_title = HSTRING::from(title);
+        let wide_msg = HSTRING::from(message);
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(wide_msg.as_ptr()),
+                PCWSTR(wide_title.as_ptr()),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     attach_parent_console_if_present();
 
@@ -90,7 +111,35 @@ fn main() -> Result<()> {
     }));
 
     let opts = parse_cli();
-    let state = AppState::new(opts.port);
+    let headless = opts.headless;
+    let port = opts.port;
+
+    if let Err(err) = run_app(opts) {
+        error!("Startup failed: {err:#}");
+        if !headless {
+            let is_addr_in_use = err
+                .chain()
+                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                .any(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse);
+            let msg = if is_addr_in_use {
+                format!(
+                    "Port {port} is already in use.\n\n\
+                     LAN Audio Cast may already be running in your Windows System Tray \
+                     (near the clock in the taskbar). Click the tray icon to open the window, \
+                     or launch with --port <PORT>."
+                )
+            } else {
+                format!("LAN Audio Cast could not start:\n\n{err:#}")
+            };
+            show_startup_error_dialog("LAN Audio Cast", &msg);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_app(opts: CliOptions) -> Result<()> {
+    let state = AppState::new_persistent(opts.port);
 
     // Ctrl+C handler: stop broadcast & restore Windows speakers cleanly.
     {
@@ -121,6 +170,9 @@ fn main() -> Result<()> {
         })
     })?;
 
+    // Now that we own the host port (no live tray instance running), recover any crashed virtual-sink switch.
+    recover_stale_virtual_sink_on_startup();
+
     let lan_ip = primary_lan_ip();
     let listener_url = format!("http://{}:{}", lan_ip, opts.port);
 
@@ -132,6 +184,8 @@ fn main() -> Result<()> {
     }
     info!("========================================================");
 
+    let udp_socket = rt.block_on(crate::server::udp_audio::bind_udp_audio_socket(&state));
+
     let discovery_state = Arc::clone(&state);
     let _discovery_handle = rt.spawn(async move {
         let _ = crate::server::discovery::spawn_discovery_service(discovery_state).await;
@@ -139,7 +193,7 @@ fn main() -> Result<()> {
 
     let udp_audio_state = Arc::clone(&state);
     let _udp_audio_handle = rt.spawn(async move {
-        let _ = crate::server::udp_audio::spawn_udp_audio_service(udp_audio_state).await;
+        let _ = crate::server::udp_audio::spawn_udp_audio_service(udp_audio_state, udp_socket).await;
     });
 
     let mut shutdown_rx = state.subscribe_shutdown();

@@ -2,9 +2,9 @@ package com.lanaudiocast.ui.screens
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -30,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BluetoothAudio
@@ -38,14 +40,21 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +64,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,6 +102,8 @@ fun ReceiverScreen(
     onStartAcousticCalibration: () -> Unit,
     onOpenUpdates: () -> Unit,
     onResetAllCalibrations: () -> Unit,
+    onSubmitPairingPin: (String) -> Unit,
+    onDismissPinPrompt: () -> Unit,
 ) {
     var showInspector by remember { mutableStateOf(false) }
     val host = session.host
@@ -440,6 +453,108 @@ fun ReceiverScreen(
         Spacer(Modifier.height(24.dp))
     }
 
+    if (session.pinPromptRequired) {
+        var pinDigits by remember { mutableStateOf("") }
+        LaunchedEffect(session.pinPromptRequired) {
+            if (session.pinPromptRequired) pinDigits = ""
+        }
+        AlertDialog(
+            onDismissRequest = onDismissPinPrompt,
+            containerColor = ObsidianColors.Plate,
+            titleContentColor = ObsidianColors.Ink,
+            textContentColor = ObsidianColors.InkSecondary,
+            title = {
+                Text(
+                    text = "Enter pairing PIN",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 18.sp,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter the 6-digit PIN shown in LAN Audio Cast on your desktop.",
+                        color = ObsidianColors.InkMuted,
+                        fontSize = 13.sp,
+                    )
+                    OutlinedTextField(
+                        value = pinDigits,
+                        onValueChange = { raw ->
+                            pinDigits = raw.filter { it.isDigit() }.take(6)
+                        },
+                        singleLine = true,
+                        enabled = !session.pairingInProgress,
+                        placeholder = {
+                            Text(
+                                text = "000000",
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = TextAlign.Center,
+                                style = TelemetryMonoStyle.copy(fontSize = 20.sp, color = ObsidianColors.InkMuted),
+                            )
+                        },
+                        textStyle = TelemetryMonoStyle.copy(
+                            fontSize = 22.sp,
+                            color = ObsidianColors.Ink,
+                            textAlign = TextAlign.Center,
+                            letterSpacing = 6.sp,
+                        ),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (pinDigits.length == 6 && !session.pairingInProgress) {
+                                    onSubmitPairingPin(pinDigits)
+                                }
+                            },
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ObsidianColors.Signal,
+                            unfocusedBorderColor = ObsidianColors.HairlineStrong,
+                            focusedContainerColor = ObsidianColors.Well,
+                            unfocusedContainerColor = ObsidianColors.Well,
+                            cursorColor = ObsidianColors.Signal,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!session.pinErrorMessage.isNullOrBlank()) {
+                        Text(
+                            text = session.pinErrorMessage,
+                            color = ObsidianColors.Signal,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Text(
+                        text = "Access control only — LAN audio traffic is not encrypted.",
+                        color = ObsidianColors.InkMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onSubmitPairingPin(pinDigits) },
+                    enabled = pinDigits.length == 6 && !session.pairingInProgress,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ObsidianColors.Signal,
+                        contentColor = ObsidianColors.Chassis,
+                    ),
+                ) {
+                    Text(
+                        text = if (session.pairingInProgress) "Pairing…" else "Pair & Listen",
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPinPrompt) {
+                    Text("Cancel", color = ObsidianColors.InkSecondary)
+                }
+            },
+        )
+    }
+
     // Origin-Aware Hardware Latency Inspector Sheet
     if (showInspector) {
         ModalBottomSheet(
@@ -599,7 +714,7 @@ private fun HardwareInspectorSheet(
                         .border(1.dp, ObsidianColors.Signal, RoundedCornerShape(12.dp))
                         .clickable {
                             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = Uri.parse("package:${context.packageName}")
+                                data = "package:${context.packageName}".toUri()
                             }
                             runCatching { batteryLauncher.launch(intent) }
                                 .onFailure { runCatching { context.startActivity(intent) } }
@@ -685,8 +800,8 @@ private fun HardwareInspectorSheet(
 private fun MetricCell(
     label: String,
     value: String,
-    highlight: Boolean = false,
     modifier: Modifier = Modifier,
+    highlight: Boolean = false,
 ) {
     Column(modifier = modifier) {
         Text(text = label, color = ObsidianColors.InkMuted, fontSize = 11.sp)
