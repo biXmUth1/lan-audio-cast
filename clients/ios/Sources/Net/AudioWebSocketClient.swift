@@ -11,7 +11,7 @@ final class AudioWebSocketClient {
     private var burstCount = 0
 
     var onAudioFrame: ((DecodedAudioFrame) -> Void)?
-    var onSyncConfig: ((_ syncDelayMs: Int, _ autoSyncDelay: Bool, _ udpPort: UInt16?, _ udpToken: String?) -> Void)?
+    var onSyncConfig: ((_ syncDelayMs: Int, _ autoSyncDelay: Bool?, _ udpPort: UInt16?, _ udpToken: String?) -> Void)?
     var onClockUpdated: ((NtpClockSync.Snapshot) -> Void)?
     var onKicked: ((String) -> Void)?
     var onDisconnected: ((String) -> Void)?
@@ -150,13 +150,13 @@ final class AudioWebSocketClient {
            let t3 = obj["t3"] as? Double {
             let t4 = CACurrentMediaTime() * 1000.0
             if let delayMs = obj["sync_delay_ms"] as? Int {
-                onSyncConfig?(delayMs, true, nil, nil)
+                onSyncConfig?(delayMs, nil, nil, nil)
             }
             let snap = clockSync.onPong(t1Ms: t1, t2Ms: t2, t3Ms: t3, t4Ms: t4)
             onClockUpdated?(snap)
         } else if type == "sync_config", let delayMs = obj["sync_delay_ms"] as? Int {
-            let autoSync = obj["auto_sync_delay"] as? Bool ?? true
-            let udpPort = (obj["udp_audio_port"] as? Int).map { UInt16($0) }
+            let autoSync = obj["auto_sync_delay"] as? Bool
+            let udpPort = (obj["udp_audio_port"] as? Int).flatMap { (1...65535).contains($0) ? UInt16($0) : nil }
             let udpToken = obj["udp_token"] as? String
             onSyncConfig?(delayMs, autoSync, udpPort, udpToken)
         } else if type == "kicked" {

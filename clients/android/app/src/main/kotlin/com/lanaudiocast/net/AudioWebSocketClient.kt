@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 data class SyncConfigPayload(
     val syncDelayMs: Int,
-    val autoSyncDelay: Boolean = true,
+    val autoSyncDelay: Boolean? = null,
     val udpAudioPort: Int? = null,
     val udpToken: String? = null,
 )

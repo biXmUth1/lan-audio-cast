@@ -606,7 +606,7 @@ class AudioCastService : Service() {
                     it.copy(
                         telemetry = it.telemetry.copy(
                             syncDelayMs = cfg.syncDelayMs,
-                            autoSyncDelay = cfg.autoSyncDelay,
+                            autoSyncDelay = cfg.autoSyncDelay ?: it.telemetry.autoSyncDelay,
                         )
                     )
                 }

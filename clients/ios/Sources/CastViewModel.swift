@@ -99,7 +99,9 @@ final class CastViewModel: ObservableObject {
                 guard let self else { return }
                 self.audioEngine.syncDelayMs = delayMs
                 self.telemetry.syncDelayMs = delayMs
-                self.telemetry.autoSyncDelay = autoSync
+                if let autoSync {
+                    self.telemetry.autoSyncDelay = autoSync
+                }
                 if let port = udpPort, let tok = udpToken, let hostIp = self.selectedHost?.ip, self.wantsPlayback {
                     self.udpClient.start(hostIp: hostIp, udpPort: port, tokenHex: tok)
                 }
